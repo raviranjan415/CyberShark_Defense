@@ -1,0 +1,190 @@
+import React from 'react';
+import { Routes, Route, Navigate } from 'react-router-dom';
+import { ProtectedRoute } from './ProtectedRoute';
+import { RBACRoute } from './RBACRoute';
+import { AppShell } from '../components/layout/AppShell';
+
+// Auth Pages
+import { LoginPage } from '../pages/auth/LoginPage';
+import { RegisterPage } from '../pages/auth/RegisterPage';
+import { ForgotPasswordPage } from '../pages/auth/ForgotPasswordPage';
+
+// SOC Pages
+import { DashboardPage } from '../pages/dashboard/DashboardPage';
+import { LiveMonitorPage } from '../pages/live-monitor/LiveMonitorPage';
+import { LogsExplorerPage } from '../pages/logs/LogsExplorerPage';
+import { DetectionsPage } from '../pages/detections/DetectionsPage';
+import { IncidentsPage } from '../pages/incidents/IncidentsPage';
+import { IncidentDetailsPage } from '../pages/incidents/IncidentDetailsPage';
+
+// Security Pages
+import { AssetsPage } from '../pages/assets/AssetsPage';
+import { AssetDetailsPage } from '../pages/assets/AssetDetailsPage';
+import { VulnerabilitiesPage } from '../pages/vulnerabilities/VulnerabilitiesPage';
+import { VulnerabilityDetailsPage } from '../pages/vulnerabilities/VulnerabilityDetailsPage';
+import { ThreatIntelligencePage } from '../pages/threat-intelligence/ThreatIntelligencePage';
+import { ThreatDetailsPage } from '../pages/threat-intelligence/ThreatDetailsPage';
+
+// Intelligence & Evidence Pages
+import { EvidencePage } from '../pages/evidence/EvidencePage';
+import { EvidenceDetailsPage } from '../pages/evidence/EvidenceDetailsPage';
+import { EvidenceGraphPage } from '../pages/evidence-graph/EvidenceGraphPage';
+import { AISearchPage } from '../pages/ai-search/AISearchPage';
+import { AIAnalystPage } from '../pages/ai-analyst/AIAnalystPage';
+
+// Response & SOAR Pages
+import { AISoarPage } from '../pages/ai-soar/AISoarPage';
+import { PlaybooksPage } from '../pages/playbooks/PlaybooksPage';
+import { AutomationPage } from '../pages/automation/AutomationPage';
+
+// Governance & Settings
+import { PolicyLabPage } from '../pages/policy-lab/PolicyLabPage';
+import { AuditPage } from '../pages/audit/AuditPage';
+import { ReportsPage } from '../pages/reports/ReportsPage';
+import { UsersPage } from '../pages/users/UsersPage';
+import { SettingsPage } from '../pages/settings/SettingsPage';
+
+// Errors
+import { NotFoundPage, UnauthorizedPage } from '../pages/errors/NotFoundPage';
+
+export const AppRoutes: React.FC = () => {
+  return (
+    <Routes>
+      {/* Public Auth Routes */}
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+
+      {/* Protected SOC Application Shell */}
+      <Route
+        path="/"
+        element={
+          <ProtectedRoute>
+            <AppShell />
+          </ProtectedRoute>
+        }
+      >
+        <Route index element={<Navigate to="/dashboard" replace />} />
+        <Route path="dashboard" element={<DashboardPage />} />
+        <Route path="live-monitor" element={<LiveMonitorPage />} />
+        
+        <Route
+          path="logs"
+          element={
+            <RBACRoute requiredPermission="VIEW_LOGS">
+              <LogsExplorerPage />
+            </RBACRoute>
+          }
+        />
+        
+        <Route
+          path="detections"
+          element={
+            <RBACRoute requiredPermission="VIEW_ALERTS">
+              <DetectionsPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route
+          path="incidents"
+          element={
+            <RBACRoute requiredPermission="INVESTIGATE_INCIDENTS">
+              <IncidentsPage />
+            </RBACRoute>
+          }
+        />
+        
+        <Route
+          path="incidents/:id"
+          element={
+            <RBACRoute requiredPermission="INVESTIGATE_INCIDENTS">
+              <IncidentDetailsPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route path="assets" element={<AssetsPage />} />
+        <Route path="assets/:id" element={<AssetDetailsPage />} />
+        
+        <Route path="vulnerabilities" element={<VulnerabilitiesPage />} />
+        <Route path="vulnerabilities/:id" element={<VulnerabilityDetailsPage />} />
+        
+        <Route
+          path="threat-intelligence"
+          element={
+            <RBACRoute requiredPermission="THREAT_HUNTING">
+              <ThreatIntelligencePage />
+            </RBACRoute>
+          }
+        />
+        <Route
+          path="threat-intelligence/:id"
+          element={
+            <RBACRoute requiredPermission="THREAT_HUNTING">
+              <ThreatDetailsPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route path="evidence" element={<EvidencePage />} />
+        <Route path="evidence/:id" element={<EvidenceDetailsPage />} />
+        <Route path="evidence-graph" element={<EvidenceGraphPage />} />
+
+        <Route
+          path="ai-search"
+          element={
+            <RBACRoute requiredPermission="BASIC_AI_QUERY">
+              <AISearchPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route
+          path="ai-analyst"
+          element={
+            <RBACRoute requiredPermission="BASIC_AI_QUERY">
+              <AIAnalystPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route path="ai-soar" element={<AISoarPage />} />
+        <Route path="playbooks" element={<PlaybooksPage />} />
+        <Route path="automation" element={<AutomationPage />} />
+        <Route path="policy-lab" element={<PolicyLabPage />} />
+        
+        <Route
+          path="audit"
+          element={
+            <RBACRoute requiredPermission="VIEW_AUDIT">
+              <AuditPage />
+            </RBACRoute>
+          }
+        />
+        
+        <Route
+          path="reports"
+          element={
+            <RBACRoute requiredPermission="GENERATE_REPORTS">
+              <ReportsPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route
+          path="users"
+          element={
+            <RBACRoute requiredPermission="MANAGE_USERS">
+              <UsersPage />
+            </RBACRoute>
+          }
+        />
+
+        <Route path="settings" element={<SettingsPage />} />
+        <Route path="unauthorized" element={<UnauthorizedPage />} />
+        <Route path="*" element={<NotFoundPage />} />
+      </Route>
+    </Routes>
+  );
+};
