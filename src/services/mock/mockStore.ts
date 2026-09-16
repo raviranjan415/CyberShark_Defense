@@ -1,5 +1,6 @@
 import {
   User,
+  Permission,
   SecurityEvent,
   Incident,
   Asset,
@@ -104,6 +105,66 @@ function getStorage(): Storage | null {
   return null;
 }
 
+export const PERSISTENT_RBAC_MATRIX_STORAGE_KEY = 'csds_mock_persistent_rbac_matrix_v2';
+
+export interface RBACMatrixRow {
+  key: Permission;
+  label: string;
+  l1: boolean;
+  l2: boolean;
+  l3: boolean;
+  auditor: boolean;
+  employee: boolean;
+  admin: boolean;
+}
+
+export const DEFAULT_RBAC_MATRIX: RBACMatrixRow[] = [
+  { key: 'VIEW_ALERTS', label: 'View Alerts & Live Telemetry', l1: true, l2: true, l3: true, auditor: false, employee: true, admin: true },
+  { key: 'VIEW_LOGS', label: 'Query Historical Logs Explorer', l1: true, l2: true, l3: true, auditor: true, employee: false, admin: true },
+  { key: 'BASIC_AI_QUERY', label: 'Execute AI Search & Basic Investigation', l1: true, l2: true, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'INVESTIGATE_INCIDENTS', label: 'Perform Deep Incident Triage', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'ASSIGN_INCIDENTS', label: 'Assign & Reassign Security Incidents', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'THREAT_HUNTING', label: 'Advanced Threat Hunting & IOC Ingestion', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'SOAR_EXECUTE_ACTION', label: 'Execute Containment & SOAR Playbooks', l1: false, l2: false, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'SOAR_APPROVE_ACTION', label: 'Dual-Custody SOAR Response Sign-off', l1: false, l2: false, l3: true, auditor: false, employee: false, admin: true },
+  { key: 'VIEW_AUDIT', label: 'Inspect SHA-256 Ledger & Forensic Graph', l1: false, l2: false, l3: true, auditor: true, employee: false, admin: true },
+  { key: 'VIEW_PROVENANCE', label: 'Verify Cryptographic Asset Provenance', l1: false, l2: true, l3: true, auditor: true, employee: false, admin: true },
+  { key: 'GENERATE_REPORTS', label: 'Export Executive SOC & Compliance Briefs', l1: false, l2: false, l3: true, auditor: true, employee: false, admin: true },
+  { key: 'MANAGE_USERS', label: 'Provision Users & Reset Credentials', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
+  { key: 'MANAGE_POLICIES', label: 'Create & Modify Zero-Trust Policies', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
+  { key: 'MANAGE_SETTINGS', label: 'Configure Global Platform Parameters', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
+  { key: 'MANAGE_CONNECTORS', label: 'Ingest SIEM / EDR Stream Connectors', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
+];
+
+export function loadStoredRBACMatrix(): RBACMatrixRow[] {
+  try {
+    const storage = getStorage();
+    if (storage) {
+      const raw = storage.getItem(PERSISTENT_RBAC_MATRIX_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Failed to parse persistent RBAC matrix from localStorage', e);
+  }
+  return DEFAULT_RBAC_MATRIX;
+}
+
+export function savePersistentRBACMatrix(matrix: RBACMatrixRow[]) {
+  try {
+    const storage = getStorage();
+    if (storage) {
+      storage.setItem(PERSISTENT_RBAC_MATRIX_STORAGE_KEY, JSON.stringify(matrix));
+    }
+  } catch (e) {
+    console.error('Failed to save persistent RBAC matrix', e);
+  }
+}
+
 export function loadStoredUsers(): User[] {
   try {
     const storage = getStorage();
@@ -112,19 +173,7 @@ export function loadStoredUsers(): User[] {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const userMap = new Map<string, User>();
-          // 1. Seed with all standard default mock users
-          for (const u of MOCK_USERS) {
-            userMap.set(u.id.toUpperCase(), { ...u });
-          }
-          // 2. Overlay any stored persistent modifications or new accounts
-          for (const u of parsed) {
-            if (u && u.id) {
-              const existing = userMap.get(u.id.toUpperCase());
-              userMap.set(u.id.toUpperCase(), { ...(existing || {}), ...u });
-            }
-          }
-          return Array.from(userMap.values());
+          return parsed;
         }
       }
     }
@@ -197,20 +246,24 @@ class MockStateStore {
 
   getUserPassword(identifier: string): string | undefined {
     const norm = identifier.trim().toLowerCase();
-    const stored = loadStoredPasswords();
-    this.userPasswords = { ...INITIAL_PASSWORDS, ...this.userPasswords, ...stored };
+    this.userPasswords = loadStoredPasswords();
     this.users = loadStoredUsers();
 
     if (this.userPasswords[norm]) return this.userPasswords[norm];
 
     const matchedUser = this.users.find(
-      (u) => u.id.toLowerCase() === norm || u.email.toLowerCase() === norm
+      (u) =>
+        u.id.toLowerCase() === norm ||
+        u.email.toLowerCase() === norm ||
+        u.name.toLowerCase() === norm
     );
     if (matchedUser) {
       const idKey = matchedUser.id.toLowerCase();
       const emailKey = matchedUser.email.toLowerCase();
+      const nameKey = matchedUser.name.toLowerCase();
       if (this.userPasswords[idKey]) return this.userPasswords[idKey];
       if (this.userPasswords[emailKey]) return this.userPasswords[emailKey];
+      if (this.userPasswords[nameKey]) return this.userPasswords[nameKey];
     }
     return undefined;
   }
@@ -221,16 +274,19 @@ class MockStateStore {
     initialPassword: string
   ): User {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) has user provisioning authority.');
+      throw new Error('Unauthorized: Only Super Administrator has user provisioning authority.');
     }
+
+    this.users = loadStoredUsers();
+    this.userPasswords = loadStoredPasswords();
 
     const userId = userData.id || `USR-${(this.users.length + 1).toString().padStart(3, '0')}`;
     const newUser: User = {
       id: userId,
-      name: userData.name,
-      email: userData.email,
+      name: userData.name.trim(),
+      email: userData.email.trim(),
       role: userData.role || 'L1_ANALYST',
-      department: userData.department || 'SOC Operations',
+      department: userData.department?.trim() || 'SOC Operations',
       lastLogin: new Date().toISOString(),
       status: 'ACTIVE',
       permissions: userData.permissions || ['VIEW_ALERTS', 'VIEW_LOGS', 'BASIC_AI_QUERY'],
@@ -239,6 +295,7 @@ class MockStateStore {
     this.users.push(newUser);
     this.userPasswords[newUser.id.toLowerCase()] = initialPassword;
     this.userPasswords[newUser.email.toLowerCase()] = initialPassword;
+    this.userPasswords[newUser.name.toLowerCase()] = initialPassword;
     this.savePersistentUsers();
     this.savePersistentPasswords();
 
@@ -262,10 +319,19 @@ class MockStateStore {
 
   adminUpdateUser(adminUser: User, targetUserId: string, updates: Partial<User>): User {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) has permission to update employee names and identities.');
+      throw new Error('Unauthorized: Only Super Administrator has permission to update employee names and identities.');
     }
 
-    const user = this.users.find((u) => u.id === targetUserId);
+    this.users = loadStoredUsers();
+    this.userPasswords = loadStoredPasswords();
+
+    const targetNorm = targetUserId.trim().toLowerCase();
+    const user = this.users.find(
+      (u) =>
+        u.id.toLowerCase() === targetNorm ||
+        u.email.toLowerCase() === targetNorm ||
+        u.name.toLowerCase() === targetNorm
+    );
     if (!user) {
       throw new Error(`User with ID "${targetUserId}" not found.`);
     }
@@ -273,21 +339,35 @@ class MockStateStore {
     const previousName = user.name;
     const previousEmail = user.email;
 
-    if (updates.name) user.name = updates.name.trim();
+    // Preserve password across name and email changes
+    const currentPwd =
+      this.userPasswords[user.id.toLowerCase()] ||
+      this.userPasswords[user.email.toLowerCase()] ||
+      this.userPasswords[user.name.toLowerCase()];
+
+    if (updates.name) {
+      const newName = updates.name.trim();
+      if (currentPwd) {
+        this.userPasswords[newName.toLowerCase()] = currentPwd;
+      }
+      user.name = newName;
+    }
+
     if (updates.email) {
       const oldEmailNorm = user.email.toLowerCase();
       const newEmailNorm = updates.email.trim().toLowerCase();
       if (oldEmailNorm !== newEmailNorm) {
-        if (this.userPasswords[oldEmailNorm]) {
-          this.userPasswords[newEmailNorm] = this.userPasswords[oldEmailNorm];
-          delete this.userPasswords[oldEmailNorm];
+        if (currentPwd) {
+          this.userPasswords[newEmailNorm] = currentPwd;
         }
         user.email = updates.email.trim();
       }
     }
+
     if (updates.department) user.department = updates.department.trim();
     if (updates.role) user.role = updates.role;
     if (updates.status) user.status = updates.status;
+    if (updates.permissions) user.permissions = [...updates.permissions];
 
     this.savePersistentUsers();
     this.savePersistentPasswords();
@@ -318,18 +398,28 @@ class MockStateStore {
 
   adminDeleteUser(adminUser: User, targetUserId: string): boolean {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) can delete or deactivate user identities.');
+      throw new Error('Unauthorized: Only Super Administrator can delete or deactivate user identities.');
     }
     if (targetUserId === 'CSDS-ADMIN1011') {
-      throw new Error('Security Violation: Primary Root Administrator (CSDS-ADMIN1011) cannot be removed.');
+      throw new Error('Security Violation: Primary Root Administrator cannot be removed.');
     }
 
-    const index = this.users.findIndex((u) => u.id === targetUserId);
+    this.users = loadStoredUsers();
+    this.userPasswords = loadStoredPasswords();
+
+    const targetNorm = targetUserId.trim().toLowerCase();
+    const index = this.users.findIndex(
+      (u) =>
+        u.id.toLowerCase() === targetNorm ||
+        u.email.toLowerCase() === targetNorm ||
+        u.name.toLowerCase() === targetNorm
+    );
     if (index === -1) return false;
 
     const removed = this.users.splice(index, 1)[0];
     delete this.userPasswords[removed.id.toLowerCase()];
     delete this.userPasswords[removed.email.toLowerCase()];
+    delete this.userPasswords[removed.name.toLowerCase()];
     this.savePersistentUsers();
     this.savePersistentPasswords();
 
@@ -352,27 +442,33 @@ class MockStateStore {
 
   adminChangeUserPassword(adminUser: User, targetUserId: string, newPassword: string): boolean {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) has permission to reset/change analyst credentials.');
+      throw new Error('Unauthorized: Only Super Administrator has permission to reset/change analyst credentials.');
     }
 
     this.users = loadStoredUsers();
-    const stored = loadStoredPasswords();
-    this.userPasswords = { ...INITIAL_PASSWORDS, ...this.userPasswords, ...stored };
+    this.userPasswords = loadStoredPasswords();
 
     const targetNorm = targetUserId.trim().toLowerCase();
-    const user = this.users.find((u) => u.id.toLowerCase() === targetNorm || u.email.toLowerCase() === targetNorm);
+    const user = this.users.find(
+      (u) =>
+        u.id.toLowerCase() === targetNorm ||
+        u.email.toLowerCase() === targetNorm ||
+        u.name.toLowerCase() === targetNorm
+    );
     if (!user) {
       throw new Error(`Target user account "${targetUserId}" not found.`);
     }
 
     this.userPasswords[user.id.toLowerCase()] = newPassword;
     this.userPasswords[user.email.toLowerCase()] = newPassword;
+    this.userPasswords[user.name.toLowerCase()] = newPassword;
     this.userPasswords[targetNorm] = newPassword;
     this.savePersistentPasswords();
 
     // Clear failed login attempts / lockouts for this user
     clearFailedLoginAttempts(user.id);
     clearFailedLoginAttempts(user.email);
+    clearFailedLoginAttempts(user.name);
     clearFailedLoginAttempts(targetUserId);
 
     this.auditLogs.unshift({
@@ -393,10 +489,18 @@ class MockStateStore {
 
   adminUpdateUserPermissions(adminUser: User, targetUserId: string, permissions: any[]): User | null {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) can modify RBAC capability matrices.');
+      throw new Error('Unauthorized: Only Super Administrator can modify RBAC capability matrices.');
     }
 
-    const user = this.users.find((u) => u.id === targetUserId);
+    this.users = loadStoredUsers();
+
+    const targetNorm = targetUserId.trim().toLowerCase();
+    const user = this.users.find(
+      (u) =>
+        u.id.toLowerCase() === targetNorm ||
+        u.email.toLowerCase() === targetNorm ||
+        u.name.toLowerCase() === targetNorm
+    );
     if (!user) return null;
 
     user.permissions = [...permissions];
@@ -417,6 +521,32 @@ class MockStateStore {
     });
 
     return user;
+  }
+
+  adminSyncMatrixWithUsers(adminUser: User, matrix: RBACMatrixRow[]): void {
+    if (adminUser.role !== 'SUPER_ADMIN') {
+      throw new Error('Unauthorized: Only Super Administrator can sync matrix.');
+    }
+
+    this.users = loadStoredUsers();
+
+    const roleToPerms: Record<string, Permission[]> = {
+      L1_ANALYST: matrix.filter((m) => m.l1).map((m) => m.key),
+      L2_ANALYST: matrix.filter((m) => m.l2).map((m) => m.key),
+      L3_ANALYST: matrix.filter((m) => m.l3).map((m) => m.key),
+      AUDITOR: matrix.filter((m) => m.auditor).map((m) => m.key),
+      EMPLOYEE: matrix.filter((m) => m.employee).map((m) => m.key),
+      SUPER_ADMIN: matrix.filter((m) => m.admin).map((m) => m.key),
+    };
+
+    for (const u of this.users) {
+      if (roleToPerms[u.role]) {
+        u.permissions = [...roleToPerms[u.role]];
+      }
+    }
+
+    this.savePersistentUsers();
+    savePersistentRBACMatrix(matrix);
   }
 
   // Helper methods

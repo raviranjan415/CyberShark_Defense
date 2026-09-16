@@ -6,14 +6,24 @@ import { User } from '../types';
 
 /**
  * Character Blacklist Definitions (Injection & XSS Prevention - OWASP A03)
- * Password prohibition: "-", "?", "--", "#", "<", ">"
- * User ID prohibition: "?", "--", "#", "<", ">"
+ * Prohibited in Passwords: "-", "?", "--", "#", "<", ">", plus quotes and semicolons
+ * Prohibited in User IDs: "?", "--", "#", "<", ">", plus quotes, semicolons, and SQL comments
  */
-export const PROHIBITED_PASSWORD_PATTERNS = ['--', '<', '>'];
-export const PROHIBITED_USER_ID_PATTERNS = ['--', '<', '>'];
+export const PROHIBITED_PASSWORD_PATTERNS = ['--', '/*', '*/', '-', '?', '#', '<', '>', "'", '"', ';'];
+export const PROHIBITED_USER_ID_PATTERNS = ['--', '/*', '*/', '?', '#', '<', '>', "'", '"', ';', '\\'];
+
+// SQL Injection heuristics regex (OWASP A03 Injection defense)
+const SQLI_SIGNATURES: RegExp[] = [
+  /\b(union(\s+all)?\s+select)\b/i,
+  /\b(select\s+.+\s+from)\b/i,
+  /\b(insert\s+into|delete\s+from|drop\s+table|alter\s+table|update\s+\w+\s+set)\b/i,
+  /\b(exec(\s+execute)?|benchmark\s*\(|sleep\s*\()\b/i,
+  /\b(or|and)\s+['"]?\d+['"]?\s*=\s*['"]?\d+/i,
+  /\b(or|and)\s+['"][^'"]+['"]\s*=\s*['"]/i,
+];
 
 /**
- * Validates a User ID / Email against prohibited injection characters and format
+ * Validates a User ID / Email against prohibited injection characters and format (OWASP A03)
  */
 export function validateUserId(userId: string): { valid: boolean; error?: string; matchedProhibited?: string } {
   if (!userId || userId.trim().length === 0) {
@@ -22,7 +32,7 @@ export function validateUserId(userId: string): { valid: boolean; error?: string
 
   const trimmed = userId.trim();
 
-  // Check for forbidden SQL comment sequence "--" or HTML script tags "<", ">"
+  // 1. Check multi-character comment sequences first
   if (trimmed.includes('--')) {
     return {
       valid: false,
@@ -31,12 +41,44 @@ export function validateUserId(userId: string): { valid: boolean; error?: string
     };
   }
 
-  for (const char of ['<', '>']) {
+  if (trimmed.includes('/*') || trimmed.includes('*/')) {
+    return {
+      valid: false,
+      error: 'Prohibited sequence detected: Block comment "/* */" is forbidden for security.',
+      matchedProhibited: '/*',
+    };
+  }
+
+  // 2. Check prohibited characters ("?", "#", "<", ">", quotes, semicolon, backslash)
+  for (const char of ['?', '#', '<', '>', "'", '"', ';', '\\']) {
     if (trimmed.includes(char)) {
+      const label =
+        char === '?'
+          ? 'Question mark "?"'
+          : char === '#'
+          ? 'Hash "#" (SQL comment)'
+          : char === '<' || char === '>'
+          ? `Bracket "${char}" (XSS prevention)`
+          : char === "'" || char === '"'
+          ? `Quote ${char} (SQLi breakout prevention)`
+          : char === ';'
+          ? 'Semicolon ";" (SQL query stacking prevention)'
+          : `Character "${char}"`;
       return {
         valid: false,
-        error: `Prohibited character detected: "${char}" is forbidden in User ID for security.`,
+        error: `Prohibited character detected: ${label} is forbidden in User ID.`,
         matchedProhibited: char,
+      };
+    }
+  }
+
+  // 3. Heuristic SQL Injection signature detection
+  for (const pattern of SQLI_SIGNATURES) {
+    if (pattern.test(trimmed)) {
+      return {
+        valid: false,
+        error: 'Prohibited SQL injection signature detected. Access denied per OWASP A03 security policy.',
+        matchedProhibited: 'SQLI_PAYLOAD',
       };
     }
   }
@@ -49,7 +91,7 @@ export function validateUserId(userId: string): { valid: boolean; error?: string
 }
 
 /**
- * Validates a Password against security policy and strength scoring
+ * Validates a Password against security policy and strength scoring (OWASP A03 & A07)
  */
 export function validatePassword(password: string): {
   valid: boolean;
@@ -61,7 +103,7 @@ export function validatePassword(password: string): {
     return { valid: false, error: 'Password is required.', strengthScore: 0 };
   }
 
-  // Check for forbidden dangerous sequences
+  // 1. Check multi-character comment sequences
   if (password.includes('--')) {
     return {
       valid: false,
@@ -71,11 +113,33 @@ export function validatePassword(password: string): {
     };
   }
 
-  for (const char of ['<', '>']) {
+  if (password.includes('/*') || password.includes('*/')) {
+    return {
+      valid: false,
+      error: 'Prohibited sequence: Block comment "/* */" is forbidden in password.',
+      matchedProhibited: '/*',
+      strengthScore: 0,
+    };
+  }
+
+  // 2. Check prohibited characters: "-", "?", "#", "<", ">", quotes, semicolon
+  for (const char of ['-', '?', '#', '<', '>', "'", '"', ';']) {
     if (password.includes(char)) {
+      const label =
+        char === '-'
+          ? 'Hyphen "-"'
+          : char === '?'
+          ? 'Question mark "?"'
+          : char === '#'
+          ? 'Hash "#"'
+          : char === '<' || char === '>'
+          ? `Tag delimiter "${char}"`
+          : char === "'" || char === '"'
+          ? `Quote ${char}`
+          : 'Semicolon ";"';
       return {
         valid: false,
-        error: `Prohibited character: "${char}" is not permitted in passwords.`,
+        error: `Prohibited character: ${label} is not permitted in passwords per security policy.`,
         matchedProhibited: char,
         strengthScore: 0,
       };
@@ -96,7 +160,7 @@ export function validatePassword(password: string): {
   if (/[A-Z]/.test(password)) score += 1;
   if (/[a-z]/.test(password)) score += 1;
   if (/[0-9]/.test(password)) score += 1;
-  if (/[@$!%*&_+=^~#\-]/.test(password)) score += 1;
+  if (/[@$!%*&_+=^~]/.test(password)) score += 1;
 
   return {
     valid: true,

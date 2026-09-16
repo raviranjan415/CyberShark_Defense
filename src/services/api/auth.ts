@@ -1,6 +1,6 @@
 import { apiClient, USE_MOCK_API } from './client';
 import { User, AuthSession, Permission, UserRole } from '../../types';
-import { mockStateStore, INITIAL_PASSWORDS } from '../mock/mockStore';
+import { mockStateStore, INITIAL_PASSWORDS, loadStoredUsers, loadStoredPasswords } from '../mock/mockStore';
 import {
   validateUserId,
   validatePassword,
@@ -12,7 +12,7 @@ import {
 } from '../../utils/security';
 
 export interface LoginCredentials {
-  identifier: string; // Supports CSDS-ADMIN1011, USR-xxx, or email
+  identifier: string; // Supports Security ID, Analyst ID, or email
   password: string;
   rememberDevice?: boolean;
 }
@@ -54,29 +54,35 @@ export const authApi = {
       await new Promise((r) => setTimeout(r, 450));
       const normId = identifier.trim().toLowerCase();
 
+      // Refresh mock store state from persistent storage
+      mockStateStore.users = loadStoredUsers();
+      mockStateStore.userPasswords = loadStoredPasswords();
+
       // Retrieve expected custom/persisted password (internally syncs persistent storage)
       const customPassword = mockStateStore.getUserPassword(normId);
 
-      // Find user by ID or Email
+      // Find user by ID, Email, or Name
       const user = mockStateStore.users.find(
         (u) =>
           u.id.toLowerCase() === normId ||
-          u.email.toLowerCase() === normId
+          u.email.toLowerCase() === normId ||
+          u.name.toLowerCase() === normId
       );
 
       // Default baseline password for this account
       const defaultPassword =
         INITIAL_PASSWORDS[normId] ||
         (user ? INITIAL_PASSWORDS[user.id.toLowerCase()] : undefined) ||
-        (user ? INITIAL_PASSWORDS[user.email.toLowerCase()] : undefined);
+        (user ? INITIAL_PASSWORDS[user.email.toLowerCase()] : undefined) ||
+        (user ? INITIAL_PASSWORDS[user.name.toLowerCase()] : undefined);
+
+      // If user has a custom edited password, that is authoritative; otherwise default baseline
+      const expectedPassword = customPassword || defaultPassword;
 
       const isPasswordValid = Boolean(
-        user && (
-          password === customPassword ||
-          password === defaultPassword ||
-          (customPassword && password.trim() === customPassword.trim()) ||
-          (defaultPassword && password.trim() === defaultPassword.trim())
-        )
+        user &&
+        expectedPassword &&
+        (password === expectedPassword || password.trim() === expectedPassword.trim())
       );
 
       // Check user existence and password
@@ -169,6 +175,7 @@ export const authApi = {
         return null;
       }
 
+      mockStateStore.users = loadStoredUsers();
       const user = mockStateStore.users.find((u) => u.id === verification.payload?.id);
       return user || null;
     }
@@ -200,7 +207,7 @@ export const authApi = {
   async adminCreateUser(adminUser: User, data: AdminCreateUserData, initialPassword: string): Promise<User> {
     // 1. Verify caller is Super Admin
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) is permitted to provision new users.');
+      throw new Error('Unauthorized: Only Super Administrator is permitted to provision new users.');
     }
 
     // 2. Validate User ID / Email
@@ -230,7 +237,7 @@ export const authApi = {
 
   async adminUpdateUser(adminUser: User, targetUserId: string, updates: Partial<User>): Promise<User> {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) has permission to edit employee names and profiles.');
+      throw new Error('Unauthorized: Only Super Administrator has permission to edit employee names and profiles.');
     }
 
     if (updates.email) {
@@ -249,7 +256,7 @@ export const authApi = {
 
   async adminDeleteUser(adminUser: User, targetUserId: string): Promise<boolean> {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) can remove users.');
+      throw new Error('Unauthorized: Only Super Administrator can remove users.');
     }
 
     if (USE_MOCK_API) {
@@ -263,7 +270,7 @@ export const authApi = {
 
   async adminChangePassword(adminUser: User, targetUserId: string, newPassword: string): Promise<boolean> {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) can change user passwords.');
+      throw new Error('Unauthorized: Only Super Administrator can change user passwords.');
     }
 
     const passValidation = validatePassword(newPassword);
@@ -282,7 +289,7 @@ export const authApi = {
 
   async adminUpdatePermissions(adminUser: User, targetUserId: string, permissions: Permission[]): Promise<User | null> {
     if (adminUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only SUPER_ADMIN (CSDS-ADMIN1011) can modify permissions.');
+      throw new Error('Unauthorized: Only Super Administrator can modify permissions.');
     }
 
     if (USE_MOCK_API) {
@@ -302,7 +309,7 @@ export const authApi = {
       await new Promise((r) => setTimeout(r, 400));
       return {
         success: true,
-        message: `Password reset request logged. Per Zero Trust Governance, contact Super Administrator (CSDS-ADMIN1011) for credential rotation.`,
+        message: `Password reset request logged. Per Zero Trust Governance, contact your Security Administrator for credential rotation.`,
       };
     }
     const response = await apiClient.post('/auth/forgot-password', { email });

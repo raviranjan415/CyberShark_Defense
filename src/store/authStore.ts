@@ -74,7 +74,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   adminCreateUser: async (userData: AdminCreateUserData, initialPassword: string) => {
     const currentUser = get().user;
     if (!currentUser || currentUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only Super Administrator (CSDS-ADMIN1011) can provision accounts.');
+      throw new Error('Unauthorized: Only Super Administrator can provision accounts.');
     }
     return await authApi.adminCreateUser(currentUser, userData, initialPassword);
   },
@@ -82,7 +82,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   adminUpdateUser: async (targetUserId: string, updates: Partial<User>) => {
     const currentUser = get().user;
     if (!currentUser || currentUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only Super Administrator (CSDS-ADMIN1011) can update user profiles.');
+      throw new Error('Unauthorized: Only Super Administrator can update user profiles.');
     }
     const updated = await authApi.adminUpdateUser(currentUser, targetUserId, updates);
     // If the admin edited themselves, sync the current user in state
@@ -95,7 +95,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   adminDeleteUser: async (userId: string) => {
     const currentUser = get().user;
     if (!currentUser || currentUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only Super Administrator (CSDS-ADMIN1011) can remove accounts.');
+      throw new Error('Unauthorized: Only Super Administrator can remove accounts.');
     }
     return await authApi.adminDeleteUser(currentUser, userId);
   },
@@ -103,7 +103,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   adminChangePassword: async (targetUserId: string, newPassword: string) => {
     const currentUser = get().user;
     if (!currentUser || currentUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only Super Administrator (CSDS-ADMIN1011) can change user credentials.');
+      throw new Error('Unauthorized: Only Super Administrator can change user credentials.');
     }
     return await authApi.adminChangePassword(currentUser, targetUserId, newPassword);
   },
@@ -111,7 +111,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   adminUpdatePermissions: async (targetUserId: string, permissions: Permission[]) => {
     const currentUser = get().user;
     if (!currentUser || currentUser.role !== 'SUPER_ADMIN') {
-      throw new Error('Unauthorized: Only Super Administrator (CSDS-ADMIN1011) can modify access policies.');
+      throw new Error('Unauthorized: Only Super Administrator can modify access policies.');
     }
     return await authApi.adminUpdatePermissions(currentUser, targetUserId, permissions);
   },

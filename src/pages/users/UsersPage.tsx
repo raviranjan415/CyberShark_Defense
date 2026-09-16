@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { useAuthStore } from '../../store/authStore';
-import { mockStateStore } from '../../services/mock/mockStore';
+import {
+  mockStateStore,
+  loadStoredUsers,
+  loadStoredRBACMatrix,
+  savePersistentRBACMatrix,
+  DEFAULT_RBAC_MATRIX,
+  RBACMatrixRow,
+} from '../../services/mock/mockStore';
 import { User, UserRole, Permission } from '../../types';
 import { Button } from '../../components/ui/Button';
 import { StatusBadge } from '../../components/security/StatusBadge';
@@ -24,6 +31,24 @@ import {
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
+const PERMISSION_METADATA: Record<Permission, { label: string; desc: string; category: string }> = {
+  VIEW_ALERTS: { label: 'View Alerts & Live Telemetry', desc: 'Real-time SIEM event stream & alert observation', category: 'Telemetry & Alerts' },
+  VIEW_LOGS: { label: 'Query Historical Logs Explorer', desc: 'Deep search in indexed raw telemetry and audit events', category: 'Telemetry & Alerts' },
+  BASIC_AI_QUERY: { label: 'Execute AI Search & Copilot', desc: 'Prompt AI investigator for MITRE correlation & summaries', category: 'AI & Investigation' },
+  INVESTIGATE_INCIDENTS: { label: 'Perform Deep Incident Triage', desc: 'Inspect attack vectors, change incident severity & status', category: 'Incident Response' },
+  ASSIGN_INCIDENTS: { label: 'Assign & Dispatch Incidents', desc: 'Delegate security tickets to specific tier analysts', category: 'Incident Response' },
+  THREAT_HUNTING: { label: 'Advanced Threat Hunting & IOC Ingestion', desc: 'Create hunting queries, add custom threat indicators', category: 'Threat Intelligence' },
+  SOAR_EXECUTE_ACTION: { label: 'Execute SOAR Playbooks & Actions', desc: 'Trigger automated containment, IP bans, host isolation', category: 'SOAR Automation' },
+  SOAR_APPROVE_ACTION: { label: 'Dual-Custody SOAR Response Sign-off', desc: 'Authorize high-impact remediation requiring secondary review', category: 'SOAR Automation' },
+  VIEW_AUDIT: { label: 'Inspect SHA-256 Ledger & Logs', desc: 'Query cryptographic audit log of all system changes', category: 'Compliance & Audit' },
+  VIEW_PROVENANCE: { label: 'Verify Evidence & Blast Radius Graphs', desc: 'Explore forensic provenance and entity connection graphs', category: 'Compliance & Audit' },
+  GENERATE_REPORTS: { label: 'Export Executive & Compliance Briefs', desc: 'Produce PDF/CSV compliance dossiers and posture reports', category: 'Reporting' },
+  MANAGE_USERS: { label: 'Provision Users & Reset Credentials', desc: 'Add new analysts, modify identities, rotate passwords', category: 'Administration' },
+  MANAGE_POLICIES: { label: 'Create & Modify Zero-Trust Policies', desc: 'Define firewall, behavioral rules, and rate limits', category: 'Administration' },
+  MANAGE_SETTINGS: { label: 'Configure Global Platform Parameters', desc: 'Adjust enterprise SOC operational knobs and thresholds', category: 'Administration' },
+  MANAGE_CONNECTORS: { label: 'Ingest SIEM / EDR Stream Connectors', desc: 'Register API connectors, syslog collectors, and agents', category: 'Administration' },
+};
+
 export const UsersPage: React.FC = () => {
   const {
     user: currentUser,
@@ -35,8 +60,8 @@ export const UsersPage: React.FC = () => {
   } = useAuthStore();
   const isAdmin = currentUser?.role === 'SUPER_ADMIN';
 
-  const [activeTab, setActiveTab] = useState<'users' | 'matrix' | 'rules'>('users');
-  const [usersList, setUsersList] = useState<User[]>([...mockStateStore.users]);
+  const [activeTab, setActiveTab] = useState<'users' | 'matrix'>('users');
+  const [usersList, setUsersList] = useState<User[]>(() => loadStoredUsers());
   
   // Feedback Messages
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -56,6 +81,12 @@ export const UsersPage: React.FC = () => {
   const [editUserStatus, setEditUserStatus] = useState<'ACTIVE' | 'SUSPENDED' | 'LOCKED'>('ACTIVE');
   const [editError, setEditError] = useState<string | null>(null);
 
+  // User RBAC Rights / Permissions Modal State
+  const [permissionsModalOpen, setPermissionsModalOpen] = useState(false);
+  const [selectedUserForPermissions, setSelectedUserForPermissions] = useState<User | null>(null);
+  const [userSelectedPermissions, setUserSelectedPermissions] = useState<Permission[]>([]);
+  const [permsSaving, setPermsSaving] = useState(false);
+
   // New User Form State
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
@@ -68,31 +99,20 @@ export const UsersPage: React.FC = () => {
   const [newResetPassword, setNewResetPassword] = useState('');
   const [resetError, setResetError] = useState<string | null>(null);
 
-  // RBAC Matrix State
-  const [permissionsMatrix, setPermissionsMatrix] = useState<
-    Array<{ key: Permission; label: string; l1: boolean; l2: boolean; l3: boolean; auditor: boolean; employee: boolean; admin: boolean }>
-  >([
-    { key: 'VIEW_ALERTS', label: 'View Alerts & Live Telemetry', l1: true, l2: true, l3: true, auditor: false, employee: true, admin: true },
-    { key: 'VIEW_LOGS', label: 'Query Historical Logs Explorer', l1: true, l2: true, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'BASIC_AI_QUERY', label: 'Execute AI Search & Basic Investigation', l1: true, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'INVESTIGATE_INCIDENTS', label: 'Perform Deep Incident Triage', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'ASSIGN_INCIDENTS', label: 'Assign & Reassign Security Incidents', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'THREAT_HUNTING', label: 'Advanced Threat Hunting & IOC Ingestion', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'SOAR_APPROVE_ACTION', label: 'Authorize SOAR Containment (Gated Approval)', l1: false, l2: false, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'VIEW_AUDIT', label: 'Inspect Immutable Provenance & Ledger', l1: false, l2: false, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'GENERATE_REPORTS', label: 'Generate & Export Compliance Reports', l1: true, l2: true, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'MANAGE_USERS', label: 'Administer User Accounts & RBAC Matrix', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
-    { key: 'MANAGE_POLICIES', label: 'Configure Containment Policies & Rules', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
-  ]);
+  // RBAC Matrix State with persistent storage
+  const [permissionsMatrix, setPermissionsMatrix] = useState<RBACMatrixRow[]>(() => loadStoredRBACMatrix());
 
   const showNotification = (type: 'success' | 'error', message: string) => {
     setNotification({ type, message });
     setTimeout(() => setNotification(null), 5000);
   };
 
-  // Sync users from persistent store on mount/tab change
+  // Sync users and matrix from persistent storage on mount and tab change
   React.useEffect(() => {
-    setUsersList([...mockStateStore.users]);
+    const persistedUsers = loadStoredUsers();
+    mockStateStore.users = persistedUsers;
+    setUsersList(persistedUsers);
+    setPermissionsMatrix(loadStoredRBACMatrix());
   }, [activeTab]);
 
   // Open Edit User Modal
@@ -132,9 +152,9 @@ export const UsersPage: React.FC = () => {
         status: editUserStatus,
       });
 
-      setUsersList([...mockStateStore.users]);
+      setUsersList(loadStoredUsers());
       setEditModalOpen(false);
-      showNotification('success', `Analyst identity updated: "${updated.name}" (${updated.id}).`);
+      showNotification('success', `Analyst identity updated: "${updated.name}" (${updated.id}). Changes persisted.`);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'User update failed.');
     }
@@ -168,7 +188,7 @@ export const UsersPage: React.FC = () => {
         newUserPassword
       );
 
-      setUsersList([...mockStateStore.users]);
+      setUsersList(loadStoredUsers());
       setCreateModalOpen(false);
       setNewUserName('');
       setNewUserEmail('');
@@ -183,15 +203,15 @@ export const UsersPage: React.FC = () => {
   // Admin Handle Delete User
   const handleDeleteUser = async (u: User) => {
     if (!isAdmin) return;
-    if (u.id === 'CSDS-ADMIN1011') {
-      showNotification('error', 'Security Policy: Primary Root Administrator (CSDS-ADMIN1011) cannot be removed.');
+    if (u.id === 'CSDS-ADMIN1011' || u.role === 'SUPER_ADMIN') {
+      showNotification('error', 'Security Policy: Primary Root Administrator cannot be removed.');
       return;
     }
 
     if (window.confirm(`Confirm account removal for "${u.name}" (${u.email})? This action is logged to immutable audit ledger.`)) {
       try {
         await adminDeleteUser(u.id);
-        setUsersList([...mockStateStore.users]);
+        setUsersList(loadStoredUsers());
         showNotification('success', `User account ${u.id} (${u.email}) deactivated and removed.`);
       } catch (err) {
         showNotification('error', err instanceof Error ? err.message : 'User deletion failed.');
@@ -217,7 +237,7 @@ export const UsersPage: React.FC = () => {
       setResetError(null);
       showNotification(
         'success',
-        `Password updated for ${selectedUserForPassword.name} (${selectedUserForPassword.id}).`
+        `Password updated for ${selectedUserForPassword.name} (${selectedUserForPassword.id}). Stored in persistent identity vault.`
       );
     } catch (err) {
       setResetError(err instanceof Error ? err.message : 'Password update failed.');
@@ -231,15 +251,104 @@ export const UsersPage: React.FC = () => {
       return;
     }
 
-    setPermissionsMatrix((prev) =>
-      prev.map((item) => {
+    setPermissionsMatrix((prev) => {
+      const updated = prev.map((item) => {
         if (item.key === permKey) {
           return { ...item, [roleKey]: !item[roleKey] };
         }
         return item;
-      })
+      });
+      savePersistentRBACMatrix(updated);
+      return updated;
+    });
+    showNotification('success', `RBAC rule updated and saved for capability: ${permKey}.`);
+  };
+
+  // Admin Sync Matrix Rules to All Current Analysts by Role
+  const handleSyncMatrixWithUsers = () => {
+    if (!isAdmin || !currentUser) return;
+    try {
+      mockStateStore.adminSyncMatrixWithUsers(currentUser, permissionsMatrix);
+      setUsersList(loadStoredUsers());
+      showNotification('success', 'Global RBAC capability matrix applied to all analysts in directory.');
+    } catch (err) {
+      showNotification('error', err instanceof Error ? err.message : 'Failed to apply matrix.');
+    }
+  };
+
+  // Admin Reset Matrix Rules to Defaults
+  const handleResetMatrix = () => {
+    if (!isAdmin) return;
+    savePersistentRBACMatrix(DEFAULT_RBAC_MATRIX);
+    setPermissionsMatrix(DEFAULT_RBAC_MATRIX);
+    showNotification('success', 'RBAC capability matrix reset to NIST standard defaults.');
+  };
+
+  // Admin Handle Open User RBAC Rights Modal
+  const handleOpenPermissionsModal = (u: User) => {
+    setSelectedUserForPermissions(u);
+    setUserSelectedPermissions([...u.permissions]);
+    setPermissionsModalOpen(true);
+  };
+
+  // Admin Toggle Specific Capability for Analyst
+  const handleToggleUserPermission = (perm: Permission) => {
+    setUserSelectedPermissions((prev) =>
+      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
     );
-    showNotification('success', `RBAC rule updated for capability: ${permKey}. Audit hash generated.`);
+  };
+
+  // Admin Grant All Rights to Analyst
+  const handleGrantAllPermissions = () => {
+    const all = Object.keys(PERMISSION_METADATA) as Permission[];
+    setUserSelectedPermissions(all);
+  };
+
+  // Admin Reset Analyst Rights to Role Defaults
+  const handleResetToRolePermissions = () => {
+    if (!selectedUserForPermissions) return;
+    const role = selectedUserForPermissions.role;
+    const roleKey =
+      role === 'L3_ANALYST'
+        ? 'l3'
+        : role === 'L2_ANALYST'
+        ? 'l2'
+        : role === 'L1_ANALYST'
+        ? 'l1'
+        : role === 'AUDITOR'
+        ? 'auditor'
+        : role === 'EMPLOYEE'
+        ? 'employee'
+        : 'admin';
+    const defaults = permissionsMatrix
+      .filter((row) => (roleKey === 'admin' ? row.admin : (row as any)[roleKey]))
+      .map((row) => row.key);
+    setUserSelectedPermissions(defaults);
+  };
+
+  // Admin Clear All Rights
+  const handleClearAllPermissions = () => {
+    setUserSelectedPermissions([]);
+  };
+
+  // Admin Save Custom Assigned Rights
+  const handleSaveUserPermissions = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || !selectedUserForPermissions) return;
+    try {
+      setPermsSaving(true);
+      await adminUpdatePermissions(selectedUserForPermissions.id, userSelectedPermissions);
+      setUsersList(loadStoredUsers());
+      setPermissionsModalOpen(false);
+      showNotification(
+        'success',
+        `RBAC capability rights successfully granted to "${selectedUserForPermissions.name}" (${userSelectedPermissions.length} active capabilities).`
+      );
+    } catch (err) {
+      showNotification('error', err instanceof Error ? err.message : 'Failed to update user permissions.');
+    } finally {
+      setPermsSaving(false);
+    }
   };
 
   return (
@@ -325,7 +434,7 @@ export const UsersPage: React.FC = () => {
         <div className="flex items-center gap-2 text-slate-300">
           <Shield className="w-4 h-4 text-cyan-400" />
           <span>
-            Active Admin Identity: <strong className="text-cyan-300">CSDS-ADMIN1011 (SUPER_ADMIN)</strong>
+            Active Admin Identity: <strong className="text-cyan-300">{currentUser?.id || 'Enterprise Administrator'} ({currentUser?.role || 'SUPER_ADMIN'})</strong>
           </span>
         </div>
         <span className="text-[10px] text-slate-400 font-sans">
@@ -404,6 +513,16 @@ export const UsersPage: React.FC = () => {
                             <span>Change Pwd</span>
                           </button>
 
+                          {/* Pass / Assign RBAC Rights Button */}
+                          <button
+                            onClick={() => handleOpenPermissionsModal(u)}
+                            title="Admin Pass & Configure RBAC Rights for this User"
+                            className="flex items-center gap-1 px-2 py-1 bg-[#16223b] hover:bg-indigo-950 border border-[#233554] hover:border-indigo-500 text-indigo-300 rounded text-[10px] transition-colors"
+                          >
+                            <ShieldCheck className="w-3 h-3" />
+                            <span>RBAC Rights ({u.permissions.length})</span>
+                          </button>
+
                           {/* Delete User Button (disabled for root admin) */}
                           {!isRootAdmin && (
                             <button
@@ -431,12 +550,30 @@ export const UsersPage: React.FC = () => {
       {/* Tab: RBAC Permission Matrix Rule Editor */}
       {activeTab === 'matrix' && (
         <div className="bg-[#0c121e] border border-[#1f2d47] rounded-xl overflow-x-auto shadow-inner">
-          <div className="p-3 bg-[#090e18] border-b border-[#182235] flex items-center justify-between text-xs font-mono text-slate-300">
+          <div className="p-3 bg-[#090e18] border-b border-[#182235] flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-300">
             <span className="flex items-center gap-2">
               <Sliders className="w-4 h-4 text-cyan-400" />
               Interactive Rule Writer: Click capability switches to reconfigure role boundaries.
             </span>
-            <span className="text-[10px] text-cyan-400">Rules Auto-Audited</span>
+            {isAdmin && (
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleSyncMatrixWithUsers}
+                  title="Push updated matrix rules to all analysts according to their assigned roles"
+                  className="flex items-center gap-1 px-2.5 py-1 bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-800 text-cyan-300 rounded text-[11px] font-bold transition-colors"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Apply Matrix to Analysts</span>
+                </button>
+                <button
+                  onClick={handleResetMatrix}
+                  title="Reset matrix to standard NIST defaults"
+                  className="flex items-center gap-1 px-2.5 py-1 bg-[#16223b] hover:bg-slate-800 border border-[#233554] text-slate-300 rounded text-[11px] transition-colors"
+                >
+                  <span>Reset Matrix</span>
+                </button>
+              </div>
+            )}
           </div>
           <table className="w-full text-left font-mono text-xs border-collapse">
             <thead className="bg-[#080d17] border-b border-[#1f2d47] text-slate-400 uppercase text-[10px] tracking-wider">
@@ -900,6 +1037,163 @@ export const UsersPage: React.FC = () => {
                 </Button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* MODAL 4: ADMIN PASS & ASSIGN USER RBAC CAPABILITIES / PERMISSIONS   */}
+      {/* ==================================================================== */}
+      {permissionsModalOpen && selectedUserForPermissions && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-150">
+          <div className="bg-[#0c121e] border border-[#1f2d47] rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="p-4 border-b border-[#182235] bg-[#090e18] flex items-center justify-between flex-shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-indigo-950/80 border border-indigo-800/80 rounded-lg text-indigo-400">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold font-mono text-slate-100 uppercase">
+                    GRANT & PASS RBAC CAPABILITIES
+                  </h3>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    Direct Authorization Rights Assignment for {selectedUserForPermissions.name} ({selectedUserForPermissions.id})
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setPermissionsModalOpen(false)}
+                className="text-slate-400 hover:text-slate-200 text-lg px-2"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4 font-mono text-xs flex-1">
+              {/* User overview banner */}
+              <div className="p-3 bg-[#080d17] border border-[#182235] rounded-lg flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-slate-400 text-[10px] block">Target Identity:</span>
+                  <span className="text-slate-100 font-bold">{selectedUserForPermissions.name}</span>
+                  <span className="text-cyan-400 text-[11px] ml-2 font-mono">[{selectedUserForPermissions.email}]</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 bg-[#121b2f] border border-[#1e2d47] text-slate-300 rounded text-[10px]">
+                    Role: {selectedUserForPermissions.role}
+                  </span>
+                  <span className="px-2 py-0.5 bg-indigo-950/80 border border-indigo-800 text-indigo-300 rounded text-[10px] font-bold">
+                    {userSelectedPermissions.length} Active Rights
+                  </span>
+                </div>
+              </div>
+
+              {/* Quick actions bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0a101d] p-2.5 rounded-lg border border-[#182235]">
+                <span className="text-[11px] text-slate-400">Admin Presets:</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleGrantAllPermissions}
+                    className="px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 rounded text-[10px] font-bold transition-colors"
+                  >
+                    Grant All Rights
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetToRolePermissions}
+                    className="px-2.5 py-1 bg-cyan-950/60 hover:bg-cyan-900 border border-cyan-800 text-cyan-300 rounded text-[10px] font-bold transition-colors"
+                  >
+                    Apply Role Standard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearAllPermissions}
+                    className="px-2.5 py-1 bg-red-950/60 hover:bg-red-900 border border-red-800 text-red-300 rounded text-[10px] font-bold transition-colors"
+                  >
+                    Revoke All
+                  </button>
+                </div>
+              </div>
+
+              {/* Categorized Permissions Grid */}
+              <div className="space-y-3">
+                {Object.entries(
+                  Object.entries(PERMISSION_METADATA).reduce<Record<string, { key: Permission; label: string; desc: string }[]>>(
+                    (acc, [k, meta]) => {
+                      const cat = meta.category;
+                      if (!acc[cat]) acc[cat] = [];
+                      acc[cat].push({ key: k as Permission, label: meta.label, desc: meta.desc });
+                      return acc;
+                    },
+                    {}
+                  )
+                ).map(([category, perms]) => (
+                  <div key={category} className="bg-[#080d17] border border-[#182235] rounded-lg p-3">
+                    <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2 border-b border-[#182235] pb-1">
+                      {category}
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {perms.map((p) => {
+                        const isGranted = userSelectedPermissions.includes(p.key);
+                        return (
+                          <div
+                            key={p.key}
+                            onClick={() => handleToggleUserPermission(p.key)}
+                            className={`flex items-start gap-2.5 p-2 rounded cursor-pointer border transition-all ${
+                              isGranted
+                                ? 'bg-indigo-950/40 border-indigo-700/60 text-indigo-200'
+                                : 'bg-[#0a101d] border-[#182235] text-slate-400 hover:border-slate-600'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isGranted}
+                              onChange={() => {}} // handled by parent div click
+                              className="mt-0.5 rounded bg-[#080d17] border-[#223555] text-indigo-500 focus:ring-0 cursor-pointer"
+                            />
+                            <div className="min-w-0">
+                              <p className={`font-semibold text-[11px] ${isGranted ? 'text-indigo-200 font-sans' : 'text-slate-300 font-sans'}`}>
+                                {p.label}
+                              </p>
+                              <p className="text-[10px] text-slate-400 font-mono line-clamp-1">{p.desc}</p>
+                              <p className="text-[9px] text-slate-400 font-mono">{p.key}</p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-4 border-t border-[#182235] bg-[#090e18] flex items-center justify-between flex-shrink-0">
+              <span className="text-[11px] text-slate-400">
+                Granting <strong className="text-cyan-300">{userSelectedPermissions.length}</strong> permissions to {selectedUserForPermissions.name}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setPermissionsModalOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={permsSaving}
+                  onClick={handleSaveUserPermissions}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold"
+                >
+                  {permsSaving ? 'Committing...' : 'Authorize & Pass Rights'}
+                </Button>
+              </div>
+            </div>
           </div>
         </div>
       )}
