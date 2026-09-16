@@ -1,0 +1,2 @@
+yourfile.extension filter=lfs diff=lfs merge=lfs -text
+Capstone[[:space:]]Project filter=lfs diff=lfs merge=lfs -text
