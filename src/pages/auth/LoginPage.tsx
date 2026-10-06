@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
 import { Button } from '../../components/ui/Button';
+import { InteractiveCyberBackground } from '../../components/auth/InteractiveCyberBackground';
 import {
   validateUserId,
   validatePassword,
@@ -200,16 +201,9 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#070b14] text-slate-200 flex flex-col justify-between p-4 md:p-8 bg-grid-pattern relative overflow-x-hidden">
-      {/* Dynamic ambient cyber glow */}
-      <div 
-        className="absolute top-1/4 left-1/4 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] bg-gradient-to-br from-cyan-600/10 via-indigo-600/5 to-transparent rounded-full blur-3xl pointer-events-none" 
-        aria-hidden="true"
-      />
-      <div 
-        className="absolute bottom-1/4 right-1/4 translate-x-1/2 translate-y-1/2 w-[500px] h-[500px] bg-gradient-to-tl from-brand-600/10 via-cyan-600/5 to-transparent rounded-full blur-3xl pointer-events-none" 
-        aria-hidden="true"
-      />
+    <div className="min-h-screen w-full text-slate-200 flex flex-col justify-between p-4 md:p-8 relative overflow-x-hidden selection:bg-cyan-500/30 selection:text-cyan-200">
+      {/* Interactive Cursor-Reactive Cyber Background & Moving Glow Effect */}
+      <InteractiveCyberBackground />
 
       {/* Top Navbar / Platform Identification */}
       <header className="w-full max-w-7xl mx-auto flex items-center justify-between py-2 z-10">
