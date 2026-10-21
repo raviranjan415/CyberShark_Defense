@@ -61,12 +61,12 @@ The application will be accessible at: `http://localhost:3000/`
 
 | Role | Security ID | Security Email | Password | Capability |
 | :--- | :--- | :--- | :--- | :--- |
-| **Super Admin** | `CSDS-ADMIN1011` | `csds-admin1011@cybershark.defense` | `@lpucap1970` | Full Root & User Governance |
-| **L3 Analyst** | `USR-002` | `liam.vance@cybershark.defense` | `SecOps2026!L3` | Deep Triage, SOAR Approval, Threat Hunting |
-| **L2 Analyst** | `USR-003` | `sophia.miller@cybershark.defense` | `SecOps2026!L2` | Incident Triage, Threat Ingestion |
-| **L1 Analyst** | `USR-004` | `lucas.bennett@cybershark.defense` | `SecOps2026!L1` | Alerts, Logs Explorer, Telemetry |
-| **Auditor** | `USR-005` | `olivia.parker@cybershark.defense` | `Auditor2026!` | Audit Ledger & Compliance Reports |
-| **Employee** | `USR-006` | `noah.martinez@cybershark.defense` | `Employee2026!` | Basic Alert Telemetry |
+| **Super Admin** | `CSDS-ADMIN1011` | `csds-admin1011@cybershark.defense` || Full Root & User Governance |
+| **L3 Analyst** | `USR-002` | `liam.vance@cybershark.defense` |  | Deep Triage, SOAR Approval, Threat Hunting |
+| **L2 Analyst** | `USR-003` | `sophia.miller@cybershark.defense` |  | Incident Triage, Threat Ingestion |
+| **L1 Analyst** | `USR-004` | `lucas.bennett@cybershark.defense` |  | Alerts, Logs Explorer, Telemetry |
+| **Auditor** | `USR-005` | `olivia.parker@cybershark.defense` |  | Audit Ledger & Compliance Reports |
+| **Employee** | `USR-006` | `noah.martinez@cybershark.defense` |  | Basic Alert Telemetry |
 
 ---
 
