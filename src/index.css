@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+/* Custom Scrollbar for dense SOC operational interfaces */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070b14;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e2d47;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2d4166;
+}
+
+/* Monospace font utility for technical SOC identifiers */
+.font-mono-tech {
+  font-family: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace;
+  font-feature-settings: "zero" 1;
+}
+
+/* Grid background pattern for tactical SOC vibe */
+.bg-grid-pattern {
+  background-size: 32px 32px;
+  background-image: 
+    linear-gradient(to right, rgba(31, 45, 71, 0.2) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(31, 45, 71, 0.2) 1px, transparent 1px);
+}
+
+/* Subtle glowing pulse for critical events */
+@keyframes live-pulse {
+  0% { transform: scale(0.95); opacity: 0.8; }
+  50% { transform: scale(1.05); opacity: 1; filter: drop-shadow(0 0 6px #06b6d4); }
+  100% { transform: scale(0.95); opacity: 0.8; }
+}
+
+.live-indicator {
+  animation: live-pulse 2s infinite ease-in-out;
+}
+
+/* Status ring animation */
+@keyframes ping-slow {
+  75%, 100% {
+    transform: scale(2);
+    opacity: 0;
+  }
+}
+
+.animate-ping-slow {
+  animation: ping-slow 2.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* Custom table row styling */
+.soc-table-row {
+  transition: background-color 0.15s ease;
+}
+.soc-table-row:hover {
+  background-color: rgba(22, 34, 59, 0.7);
+}
+
+/* Glass panel subtle effect without blurring performance degradation */
+.soc-card {
+  background-color: #0e1526;
+  border: 1px solid #1f2d47;
+}
+
+.soc-card-interactive {
+  background-color: #0e1526;
+  border: 1px solid #1f2d47;
+  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
+}
+
+.soc-card-interactive:hover {
+  border-color: #2b3d60;
+  background-color: #121b2f;
+}

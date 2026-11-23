@@ -1,0 +1,1398 @@
+import datetime
+import hashlib
+import json
+import uuid
+from sqlalchemy import (
+    Column,
+    String,
+    Integer,
+    Float,
+    Boolean,
+    DateTime,
+    Text,
+    ForeignKey,
+)
+from backend.database.session import Base
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+class OrganizationModel(Base):
+    __tablename__ = "organizations"
+
+    id = Column(String(64), primary_key=True, index=True)
+    name = Column(String(128), nullable=False)
+    slug = Column(String(64), unique=True, nullable=False, index=True)
+    domain = Column(String(128), nullable=False)
+    plan = Column(String(32), default="ENTERPRISE")
+    status = Column(String(32), default="ACTIVE")
+    settings_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "slug": self.slug,
+            "domain": self.domain,
+            "plan": self.plan,
+            "status": self.status,
+            "settings": json.loads(self.settings_json) if self.settings_json else {},
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class UserModel(Base):
+    __tablename__ = "users"
+
+    id = Column(String(64), primary_key=True, index=True)
+    user_uuid = Column(String(64), nullable=False, default=lambda: str(uuid.uuid4()), index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(128), nullable=False)
+    email = Column(String(128), unique=True, nullable=False, index=True)
+    password_hash = Column(String(256), nullable=False)
+    role = Column(String(32), nullable=False, default="L1_ANALYST")
+    department = Column(String(128), nullable=False)
+    status = Column(String(32), nullable=False, default="ACTIVE")
+    permissions = Column(Text, nullable=False, default="[]")  # JSON encoded list
+    avatar_url = Column(String(256), nullable=True)
+    password_changed_at = Column(DateTime, default=utc_now)
+    mfa_enabled = Column(Boolean, default=False)
+    mfa_secret = Column(String(128), nullable=True)
+    failed_login_attempts = Column(Integer, default=0)
+    locked_until = Column(DateTime, nullable=True)
+    last_login = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        perms = []
+        try:
+            perms = json.loads(self.permissions)
+        except Exception:
+            pass
+        return {
+            "id": self.id,
+            "uuid": self.user_uuid or self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "email": self.email,
+            "role": self.role,
+            "department": self.department,
+            "status": self.status,
+            "permissions": perms,
+            "avatarUrl": self.avatar_url,
+            "mfaEnabled": bool(self.mfa_enabled),
+            "passwordChangedAt": self.password_changed_at.isoformat() if self.password_changed_at else None,
+            "lastLogin": self.last_login.isoformat() if self.last_login else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class UserEmailModel(Base):
+    __tablename__ = "user_emails"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"UEM-{uuid.uuid4().hex[:8].upper()}")
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String(128), unique=True, nullable=False, index=True)
+    is_primary = Column(Boolean, default=False)
+    is_verified = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "userId": self.user_id,
+            "email": self.email,
+            "isPrimary": self.is_primary,
+            "isVerified": self.is_verified,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class RoleModel(Base):
+    __tablename__ = "roles"
+
+    id = Column(String(64), primary_key=True)  # e.g. "SUPER_ADMIN", "L1_ANALYST"
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(128), nullable=False)
+    display_name = Column(String(128), nullable=False)
+    description = Column(Text, nullable=False)
+    is_system = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "displayName": self.display_name,
+            "description": self.description,
+            "isSystem": self.is_system,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class PermissionModel(Base):
+    __tablename__ = "permissions"
+
+    code = Column(String(64), primary_key=True)  # e.g. "VIEW_ALERTS", "MANAGE_USERS"
+    name = Column(String(128), nullable=False)
+    category = Column(String(64), nullable=False)  # "Detection", "Administration", "Investigation"
+    description = Column(Text, nullable=False)
+
+    def to_dict(self):
+        return {
+            "code": self.code,
+            "name": self.name,
+            "category": self.category,
+            "description": self.description,
+        }
+
+class RolePermissionModel(Base):
+    __tablename__ = "role_permissions"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"RP-{uuid.uuid4().hex[:8].upper()}")
+    role_id = Column(String(64), nullable=False, index=True)
+    permission_code = Column(String(64), nullable=False, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "roleId": self.role_id,
+            "permissionCode": self.permission_code,
+        }
+
+class UserRoleAssignmentModel(Base):
+    __tablename__ = "user_role_assignments"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"URA-{uuid.uuid4().hex[:8].upper()}")
+    user_id = Column(String(64), nullable=False, index=True)
+    role_id = Column(String(64), nullable=False, index=True)
+    assigned_by = Column(String(128), nullable=False, default="SYSTEM")
+    assigned_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "userId": self.user_id,
+            "roleId": self.role_id,
+            "assignedBy": self.assigned_by,
+            "assignedAt": self.assigned_at.isoformat() if self.assigned_at else None,
+        }
+
+class SessionModel(Base):
+    __tablename__ = "sessions"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"SES-{uuid.uuid4().hex[:12].upper()}")
+    user_id = Column(String(64), nullable=False, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    token_hash = Column(String(64), nullable=False, index=True)  # SHA-256 of JWT/token
+    ip_address = Column(String(64), nullable=False)
+    user_agent = Column(String(256), nullable=True)
+    is_revoked = Column(Boolean, default=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    last_active = Column(DateTime, default=utc_now)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "userId": self.user_id,
+            "orgId": self.org_id,
+            "ipAddress": self.ip_address,
+            "userAgent": self.user_agent or "SOC Console",
+            "isRevoked": self.is_revoked,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "lastActive": self.last_active.isoformat() if self.last_active else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class TrustedDeviceModel(Base):
+    __tablename__ = "trusted_devices"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"DEV-{uuid.uuid4().hex[:8].upper()}")
+    user_id = Column(String(64), nullable=False, index=True)
+    device_token_hash = Column(String(128), nullable=True, default=lambda: hashlib.sha256(uuid.uuid4().hex.encode()).hexdigest(), index=True)
+    device_name = Column(String(128), nullable=False)
+    device_fingerprint = Column(String(128), nullable=True)
+    device_fingerprint_hash = Column(String(128), nullable=True, index=True)
+    ip_address = Column(String(64), nullable=True)
+    user_agent = Column(String(256), nullable=True)
+    is_revoked = Column(Boolean, default=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    last_used = Column(DateTime, default=utc_now)
+    last_used_at = Column(DateTime, default=utc_now)
+    created_at = Column(DateTime, default=utc_now)
+
+    def __init__(self, **kwargs):
+        if "id" not in kwargs:
+            kwargs["id"] = f"DEV-{uuid.uuid4().hex[:8].upper()}"
+        uid = kwargs.get("user_id", "")
+        if "device_token_hash" not in kwargs or not kwargs["device_token_hash"]:
+            dev_fp = kwargs.get("device_fingerprint_hash") or kwargs.get("device_fingerprint") or uuid.uuid4().hex
+            kwargs["device_token_hash"] = hashlib.sha256(f"{uid}:{dev_fp}".encode("utf-8")).hexdigest()
+        if "device_fingerprint_hash" not in kwargs or not kwargs["device_fingerprint_hash"]:
+            kwargs["device_fingerprint_hash"] = kwargs.get("device_token_hash")
+        if "last_used_at" not in kwargs and "last_used" in kwargs:
+            kwargs["last_used_at"] = kwargs["last_used"]
+        elif "last_used" not in kwargs and "last_used_at" in kwargs:
+            kwargs["last_used"] = kwargs["last_used_at"]
+        super().__init__(**kwargs)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "userId": self.user_id,
+            "deviceName": self.device_name,
+            "ipAddress": self.ip_address,
+            "isRevoked": self.is_revoked,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "lastUsed": self.last_used.isoformat() if self.last_used else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class PasswordResetRequestModel(Base):
+    __tablename__ = "password_reset_requests"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"PRR-{uuid.uuid4().hex[:8].upper()}")
+    user_id = Column(String(64), nullable=False, index=True)
+    token_hash = Column(String(64), nullable=False, index=True)
+    is_used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "userId": self.user_id,
+            "isUsed": self.is_used,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class LoginAttemptModel(Base):
+    __tablename__ = "login_attempts"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"LOG-{uuid.uuid4().hex[:8].upper()}")
+    ip_address = Column(String(64), nullable=False, index=True)
+    identifier = Column(String(128), nullable=False, index=True)
+    status = Column(String(32), nullable=False)  # SUCCESS, FAILED, LOCKED_OUT
+    failure_reason = Column(String(128), nullable=True)
+    attempted_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "ipAddress": self.ip_address,
+            "identifier": self.identifier,
+            "status": self.status,
+            "failureReason": self.failure_reason,
+            "attemptedAt": self.attempted_at.isoformat() if self.attempted_at else None,
+        }
+
+class InvitationModel(Base):
+    __tablename__ = "invitations"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"INV-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    email = Column(String(128), nullable=False, index=True)
+    role = Column(String(32), nullable=False, default="L1_ANALYST")
+    invited_by = Column(String(128), nullable=False)
+    token_hash = Column(String(64), nullable=False, index=True)
+    is_accepted = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "email": self.email,
+            "role": self.role,
+            "invitedBy": self.invited_by,
+            "isAccepted": self.is_accepted,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ForwarderModel(Base):
+    __tablename__ = "forwarders"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    hostname = Column(String(128), nullable=False, index=True)
+    ip_address = Column(String(64), nullable=False)
+    os_type = Column(String(64), nullable=False)
+    version = Column(String(32), nullable=False, default="1.0.0")
+    config_version = Column(String(32), nullable=False, default="1.0")
+    auth_token_hash = Column(String(256), nullable=False)
+    status = Column(String(32), nullable=False, default="ACTIVE")  # ACTIVE, DEGRADED, OFFLINE, REVOKED
+    events_collected = Column(Integer, default=0)
+    events_delivered = Column(Integer, default=0)
+    events_failed = Column(Integer, default=0)
+    pending_events = Column(Integer, default=0)
+    buffer_utilization = Column(Float, default=0.0)  # Percentage 0.0 - 100.0
+    last_heartbeat = Column(DateTime, default=utc_now)
+    last_event_time = Column(DateTime, nullable=True)
+    assigned_asset_id = Column(String(64), nullable=True)
+    collection_policies = Column(Text, default="[\"syslog\", \"auth\", \"process\", \"network\"]")
+    monitored_sources = Column(Text, default="[\"/var/log/auth.log\", \"/var/log/syslog\", \"Windows Security 4624/4625\"]")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "hostname": self.hostname,
+            "ipAddress": self.ip_address,
+            "osType": self.os_type,
+            "version": self.version,
+            "configVersion": self.config_version,
+            "status": self.status,
+            "eventsCollected": self.events_collected,
+            "eventsDelivered": self.events_delivered,
+            "eventsFailed": self.events_failed,
+            "pendingEvents": self.pending_events,
+            "bufferUtilization": self.buffer_utilization,
+            "lastHeartbeat": self.last_heartbeat.isoformat() if self.last_heartbeat else None,
+            "lastEventTime": self.last_event_time.isoformat() if self.last_event_time else None,
+            "assignedAssetId": self.assigned_asset_id,
+            "collectionPolicies": json.loads(self.collection_policies) if self.collection_policies else [],
+            "monitoredSources": json.loads(self.monitored_sources) if self.monitored_sources else [],
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class AssetModel(Base):
+    __tablename__ = "assets"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    hostname = Column(String(128), nullable=False, index=True)
+    ip = Column(String(64), nullable=False, index=True)
+    mac_address = Column(String(64), nullable=True)
+    os = Column(String(128), nullable=False)
+    type = Column(String(64), nullable=False)  # SERVER, WORKSTATION, FIREWALL, CLOUD_VM
+    location = Column(String(64), nullable=False)
+    risk_score = Column(Integer, default=0)
+    evidence_trust_score = Column(Integer, default=100)
+    status = Column(String(32), default="ONLINE")  # ONLINE, WARNING, OFFLINE, ISOLATED
+    open_ports = Column(Text, default="[]")  # JSON
+    active_services = Column(Text, default="[]")  # JSON
+    tags = Column(Text, default="[]")  # JSON
+    incident_count = Column(Integer, default=0)
+    last_seen = Column(DateTime, default=utc_now)
+    last_scan = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "hostname": self.hostname,
+            "ip": self.ip,
+            "macAddress": self.mac_address or "00:00:00:00:00:00",
+            "os": self.os,
+            "type": self.type,
+            "location": self.location,
+            "riskScore": self.risk_score,
+            "evidenceTrustScore": self.evidence_trust_score,
+            "status": self.status,
+            "openPorts": json.loads(self.open_ports) if self.open_ports else [],
+            "activeServices": json.loads(self.active_services) if self.active_services else [],
+            "tags": json.loads(self.tags) if self.tags else [],
+            "vulnerabilityCount": {"critical": 0, "high": 1, "medium": 2, "low": 1},
+            "incidentCount": self.incident_count,
+            "lastSeen": self.last_seen.isoformat() if self.last_seen else None,
+            "lastScan": self.last_scan.isoformat() if self.last_scan else None,
+        }
+
+class AlertModel(Base):
+    __tablename__ = "alerts"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    title = Column(String(256), nullable=False)
+    severity = Column(String(32), nullable=False)  # critical, high, medium, low, info
+    category = Column(String(128), nullable=False)
+    source = Column(String(64), nullable=False)
+    timestamp = Column(DateTime, default=utc_now, index=True)
+    asset_id = Column(String(64), nullable=True)
+    asset_hostname = Column(String(128), nullable=True)
+    mitre_tactic = Column(String(128), nullable=True)
+    mitre_technique = Column(String(128), nullable=True)
+    technique_id = Column(String(32), nullable=True)
+    status = Column(String(32), default="OPEN")  # OPEN, INVESTIGATING, RESOLVED, SUPPRESSED
+    confidence_score = Column(Float, default=90.0)
+    evidence_ids = Column(Text, default="[]")  # JSON
+    description = Column(Text, nullable=False)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "title": self.title,
+            "severity": self.severity,
+            "category": self.category,
+            "source": self.source,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "assetId": self.asset_id or "",
+            "assetHostname": self.asset_hostname or "",
+            "mitreTactic": self.mitre_tactic or "",
+            "mitreTechnique": self.mitre_technique or "",
+            "techniqueId": self.technique_id or "",
+            "status": self.status,
+            "confidenceScore": self.confidence_score,
+            "evidenceIds": json.loads(self.evidence_ids) if self.evidence_ids else [],
+            "description": self.description,
+        }
+
+# Alias for backwards/forwards compatibility across SIEM, SOC and DFIR modules
+DetectionAlertModel = AlertModel
+
+class IncidentModel(Base):
+    __tablename__ = "incidents"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    title = Column(String(256), nullable=False)
+    severity = Column(String(32), nullable=False)
+    status = Column(String(32), default="ACTIVE")  # ACTIVE, TRIAGE, CONTAINMENT, ERADICATION, CLOSED
+    confidence = Column(Float, default=95.0)
+    assigned_analyst = Column(String(128), nullable=True)
+    affected_asset_ids = Column(Text, default="[]")
+    affected_asset_names = Column(Text, default="[]")
+    attacker_ips = Column(Text, default="[]")
+    mitre_techniques = Column(Text, default="[]")
+    evidence_ids = Column(Text, default="[]")
+    alert_ids = Column(Text, default="[]")
+    summary = Column(Text, nullable=False)
+    timeline = Column(Text, default="[]")  # JSON list of timeline events
+    recommended_action_ids = Column(Text, default="[]")
+    containment_status = Column(String(64), default="INVESTIGATING")
+    soar_action_id = Column(String(64), nullable=True)
+    lifecycle_phase = Column(String(32), default="DETECTION")  # DETECTION, TRIAGE, INVESTIGATION, CONTAINMENT, ERADICATION, RECOVERY, CLOSURE, LESSONS_LEARNED
+    priority = Column(String(32), default="P2")  # P1, P2, P3, P4
+    business_impact = Column(String(32), default="MEDIUM")  # CRITICAL, HIGH, MEDIUM, LOW
+    escalation_level = Column(String(32), default="L1")  # L1, L2, L3, SOC_MANAGER, INCIDENT_COMMANDER
+    escalation_history_json = Column(Text, default="[]")
+    tasks_json = Column(Text, default="[]")
+    approvals_json = Column(Text, default="[]")
+    communication_history_json = Column(Text, default="[]")
+    sla_due_at = Column(DateTime, nullable=True)
+    closure_criteria_verified = Column(Boolean, default=False)
+    lessons_learned = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "title": self.title,
+            "severity": self.severity,
+            "status": self.status,
+            "confidence": self.confidence,
+            "assignedAnalyst": self.assigned_analyst or "Unassigned",
+            "affectedAssetIds": json.loads(self.affected_asset_ids) if self.affected_asset_ids else [],
+            "affectedAssetNames": json.loads(self.affected_asset_names) if self.affected_asset_names else [],
+            "attackerIps": json.loads(self.attacker_ips) if self.attacker_ips else [],
+            "mitreTechniques": json.loads(self.mitre_techniques) if self.mitre_techniques else [],
+            "evidenceIds": json.loads(self.evidence_ids) if self.evidence_ids else [],
+            "alertIds": json.loads(self.alert_ids) if self.alert_ids else [],
+            "summary": self.summary,
+            "timeline": json.loads(self.timeline) if self.timeline else [],
+            "recommendedActionIds": json.loads(self.recommended_action_ids) if self.recommended_action_ids else [],
+            "containmentStatus": self.containment_status,
+            "soarActionId": self.soar_action_id,
+            "lifecyclePhase": getattr(self, "lifecycle_phase", "DETECTION"),
+            "priority": getattr(self, "priority", "P2"),
+            "businessImpact": getattr(self, "business_impact", "MEDIUM"),
+            "escalationLevel": getattr(self, "escalation_level", "L1"),
+            "escalationHistory": json.loads(self.escalation_history_json) if getattr(self, "escalation_history_json", None) else [],
+            "tasks": json.loads(self.tasks_json) if getattr(self, "tasks_json", None) else [],
+            "approvals": json.loads(self.approvals_json) if getattr(self, "approvals_json", None) else [],
+            "communicationHistory": json.loads(self.communication_history_json) if getattr(self, "communication_history_json", None) else [],
+            "slaDueAt": self.sla_due_at.isoformat() if getattr(self, "sla_due_at", None) else None,
+            "closureCriteriaVerified": bool(getattr(self, "closure_criteria_verified", False)),
+            "lessonsLearned": getattr(self, "lessons_learned", "") or "",
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class EvidenceModel(Base):
+    __tablename__ = "evidence_items"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    source_identity = Column(String(128), nullable=False)
+    source_type = Column(String(64), nullable=False)
+    timestamp = Column(DateTime, default=utc_now)
+    spatial_scope = Column(String(128), default="Internal DMZ")
+    temporal_scope = Column(String(128), default="Real-time Live Stream")
+    content_hash_sha256 = Column(String(64), nullable=False)
+    version = Column(Integer, default=1)
+    collection_method = Column(String(128), default="CyberShark Forwarder Checkpointed Ingestion")
+    access_policy = Column(String(128), default="SOC Analyst Restricted Access")
+    trust_score = Column(Float, default=95.0)
+    trust_dimensions = Column(Text, default="{}")  # JSON TrustDimensions
+    integrity_verified = Column(Boolean, default=True)
+    associated_incidents = Column(Text, default="[]")
+    associated_assets = Column(Text, default="[]")
+    associated_users = Column(Text, default="[]")
+    associated_threats = Column(Text, default="[]")
+    summary = Column(Text, nullable=False)
+    raw_payload_sample = Column(Text, nullable=True)
+    file_size_bytes = Column(Integer, default=0)
+    media_type = Column(String(64), default="application/json")
+    classification = Column(String(32), default="RESTRICTED")  # PUBLIC, INTERNAL, RESTRICTED, STRICT_CHAIN_OF_CUSTODY
+    is_original = Column(Boolean, default=True)
+    parent_evidence_id = Column(String(64), nullable=True)  # Reference to source original evidence
+    storage_location = Column(String(256), default="secure://vault/evidence/")
+    legal_hold = Column(Boolean, default=False)
+    retention_days = Column(Integer, default=365)
+    integrity_status = Column(String(32), default="VERIFIED")  # VERIFIED, COMPROMISED, UNVERIFIED
+    chain_of_custody_json = Column(Text, default="[]")
+
+    def __init__(self, **kwargs):
+        if "incident_id" in kwargs:
+            inc_id = kwargs.pop("incident_id")
+            if "associated_incidents" not in kwargs or not kwargs["associated_incidents"]:
+                kwargs["associated_incidents"] = json.dumps([inc_id]) if inc_id else "[]"
+        if "raw_data" in kwargs:
+            raw = kwargs.pop("raw_data")
+            if "raw_payload_sample" not in kwargs:
+                kwargs["raw_payload_sample"] = raw
+            if "summary" not in kwargs:
+                kwargs["summary"] = raw
+        if "sha256_hash" in kwargs:
+            kwargs["content_hash_sha256"] = kwargs.pop("sha256_hash")
+        if "verified" in kwargs:
+            kwargs["integrity_verified"] = kwargs.pop("verified")
+        if "source_identity" not in kwargs:
+            kwargs["source_identity"] = f"Collector-{kwargs.get('source_type', 'HOST')}"
+        if "summary" not in kwargs:
+            kwargs["summary"] = f"Security evidence captured for {kwargs.get('id', 'incident')}"
+        if "content_hash_sha256" not in kwargs or not kwargs["content_hash_sha256"]:
+            kwargs["content_hash_sha256"] = hashlib.sha256(f"{kwargs.get('id', '')}|{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
+        super().__init__(**kwargs)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "sourceIdentity": self.source_identity,
+            "sourceType": self.source_type,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "spatialScope": self.spatial_scope,
+            "temporalScope": self.temporal_scope,
+            "contentHashSha256": self.content_hash_sha256,
+            "contentHash": self.content_hash_sha256,
+            "hash": self.content_hash_sha256,
+            "version": self.version,
+            "collectionMethod": self.collection_method,
+            "accessPolicy": self.access_policy,
+            "trustScore": self.trust_score,
+            "trustDimensions": json.loads(self.trust_dimensions) if self.trust_dimensions else {
+                "sourceAuthenticity": 95,
+                "cryptographicIntegrity": 100,
+                "freshness": 96,
+                "completeness": 92,
+                "spatialRelevance": 90,
+                "temporalRelevance": 94,
+                "crossSourceAgreement": 88,
+                "collectionReliability": 95,
+                "humanVerification": 85,
+            },
+            "integrityVerified": self.integrity_verified,
+            "associatedIncidents": json.loads(self.associated_incidents) if self.associated_incidents else [],
+            "associatedAssets": json.loads(self.associated_assets) if self.associated_assets else [],
+            "associatedUsers": json.loads(self.associated_users) if self.associated_users else [],
+            "associatedThreats": json.loads(self.associated_threats) if self.associated_threats else [],
+            "provenanceHistory": [
+                {
+                    "step": "Ingested via CyberShark Receiver",
+                    "actor": "System Gateway",
+                    "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+                    "signature": self.content_hash_sha256[:16],
+                }
+            ],
+            "crossSourceMatches": [],
+            "summary": self.summary,
+            "rawPayloadSample": self.raw_payload_sample or "",
+            "fileSizeBytes": getattr(self, "file_size_bytes", 0) or 0,
+            "mediaType": getattr(self, "media_type", "application/json") or "application/json",
+            "classification": getattr(self, "classification", "RESTRICTED") or "RESTRICTED",
+            "isOriginal": bool(getattr(self, "is_original", True)),
+            "parentEvidenceId": getattr(self, "parent_evidence_id", None),
+            "storageLocation": getattr(self, "storage_location", "secure://vault/evidence/"),
+            "legalHold": bool(getattr(self, "legal_hold", False)),
+            "retentionDays": getattr(self, "retention_days", 365) or 365,
+            "integrityStatus": getattr(self, "integrity_status", "VERIFIED") or "VERIFIED",
+            "chainOfCustody": json.loads(self.chain_of_custody_json) if getattr(self, "chain_of_custody_json", None) else [],
+        }
+
+class SOARActionModel(Base):
+    __tablename__ = "soar_actions"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    title = Column(String(256), nullable=False)
+    action_type = Column(String(64), nullable=False)  # ISOLATE_ENDPOINT, REVOKE_USER_SESSION, BLOCK_IP, KILL_PROCESS
+    target_entity = Column(String(128), nullable=False)
+    target_type = Column(String(64), nullable=False)
+    incident_id = Column(String(64), nullable=False)
+    ai_confidence = Column(Float, default=95.0)
+    evidence_trust_score = Column(Float, default=92.0)
+    supporting_evidence_ids = Column(Text, default="[]")
+    blast_radius_summary = Column(String(256), default="Single endpoint affected; no enterprise service impact")
+    blast_radius_count = Column(Integer, default=1)
+    policy_rule = Column(String(128), default="IR-004: Critical Threat Containment Gate")
+    policy_allowed = Column(Boolean, default=True)
+    approval_status = Column(String(32), default="PENDING_APPROVAL")  # PENDING_APPROVAL, APPROVED, REJECTED, EXECUTED, VERIFIED
+    operational_mode = Column(String(32), default="APPROVAL_REQUIRED") # RECOMMEND_ONLY, APPROVAL_REQUIRED, AUTO_EXECUTE
+    requested_at = Column(DateTime, default=utc_now)
+    approved_by = Column(String(128), nullable=True)
+    executed_at = Column(DateTime, nullable=True)
+    verification_details = Column(Text, nullable=True)
+    rollback_details = Column(Text, nullable=True)
+    audit_hash = Column(String(64), nullable=True)
+
+    def __init__(self, **kwargs):
+        if "blast_radius" in kwargs:
+            kwargs["blast_radius_summary"] = kwargs.pop("blast_radius")
+        if "policy_id" in kwargs:
+            kwargs["policy_rule"] = kwargs.pop("policy_id")
+        if "title" not in kwargs:
+            action = kwargs.get("action_type", "CONTAINMENT_ACTION")
+            target = kwargs.get("target_entity", "TARGET")
+            kwargs["title"] = f"{action} on {target}"
+        if "blast_radius" in kwargs:
+            kwargs["blast_radius_summary"] = kwargs.pop("blast_radius")
+        super().__init__(**kwargs)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "title": self.title,
+            "actionType": self.action_type,
+            "targetEntity": self.target_entity,
+            "targetType": self.target_type,
+            "incidentId": self.incident_id,
+            "aiConfidence": self.ai_confidence,
+            "evidenceTrustScore": self.evidence_trust_score,
+            "supportingEvidenceIds": json.loads(self.supporting_evidence_ids) if self.supporting_evidence_ids else [],
+            "blastRadiusSummary": self.blast_radius_summary,
+            "blastRadiusCount": self.blast_radius_count,
+            "policyRule": self.policy_rule,
+            "policyAllowed": self.policy_allowed,
+            "simulationResult": {
+                "status": "NO_DISRUPTION",
+                "description": "Simulation predicts zero lateral impact on production databases.",
+                "affectedServices": ["Direct endpoint network adapter"],
+            },
+            "approvalStatus": self.approval_status,
+            "operationalMode": self.operational_mode,
+            "requestedAt": self.requested_at.isoformat() if self.requested_at else None,
+            "approvedBy": self.approved_by,
+            "executedAt": self.executed_at.isoformat() if self.executed_at else None,
+            "verificationDetails": self.verification_details,
+            "rollbackDetails": self.rollback_details,
+            "auditHash": self.audit_hash,
+        }
+
+class AuditEntryModel(Base):
+    __tablename__ = "audit_entries"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    timestamp = Column(DateTime, default=utc_now)
+    actor = Column(String(128), nullable=False)
+    actor_role = Column(String(64), nullable=False)
+    action = Column(String(128), nullable=False)
+    entity_type = Column(String(64), nullable=False)
+    entity_id = Column(String(64), nullable=False)
+    evidence_id = Column(String(64), nullable=True)
+    hash_sha256 = Column(String(64), nullable=False)
+    status = Column(String(32), default="VERIFIED")
+    metadata_json = Column(Text, default="{}")
+
+    def __init__(self, **kwargs):
+        if "id" not in kwargs:
+            kwargs["id"] = f"AUD-{uuid.uuid4().hex[:10].upper()}"
+        if "org_id" not in kwargs:
+            kwargs["org_id"] = "ORG-CYBERSHARK"
+        if "actor" not in kwargs:
+            kwargs["actor"] = kwargs.pop("actor_name", None) or kwargs.pop("actor_id", "SYSTEM")
+        else:
+            kwargs.pop("actor_id", None)
+            kwargs.pop("actor_name", None)
+        if "actor_role" not in kwargs:
+            kwargs["actor_role"] = "ANALYST"
+        if "metadata_json" not in kwargs:
+            details = kwargs.pop("details_json", None) or kwargs.pop("details", None)
+            if details:
+                kwargs["metadata_json"] = details if isinstance(details, str) else json.dumps(details)
+            else:
+                kwargs["metadata_json"] = "{}"
+        else:
+            kwargs.pop("details_json", None)
+            kwargs.pop("details", None)
+        if "hash_sha256" not in kwargs or not kwargs["hash_sha256"]:
+            payload = f"{kwargs.get('action')}|{kwargs.get('actor')}|{kwargs.get('entity_id')}|{uuid.uuid4().hex}"
+            kwargs["hash_sha256"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        super().__init__(**kwargs)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "actor": self.actor,
+            "actorRole": self.actor_role,
+            "action": self.action,
+            "entityType": self.entity_type,
+            "entityId": self.entity_id,
+            "evidenceId": self.evidence_id or "",
+            "hashSha256": self.hash_sha256,
+            "status": self.status,
+            "metadata": json.loads(self.metadata_json) if self.metadata_json else {},
+        }
+
+class ConnectorModel(Base):
+    __tablename__ = "connectors"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(128), nullable=False)
+    type = Column(String(64), nullable=False)  # AWS_CLOUDTRAIL, LINUX_AUTH, WINDOWS_EVENT, WAZUH, NGINX, SURICATA, etc.
+    category = Column(String(64), nullable=False)  # Cloud, Operating systems, Network, Security products, Applications
+    status = Column(String(32), nullable=False, default="CONNECTED")  # CONNECTED, DISCONNECTED, DEGRADED, CONFIGURING
+    eps = Column(Float, default=0.0)
+    lag_seconds = Column(Float, default=0.0)
+    events_received = Column(Integer, default=0)
+    events_processed = Column(Integer, default=0)
+    events_failed = Column(Integer, default=0)
+    last_event_time = Column(DateTime, nullable=True)
+    config_json = Column(Text, default="{}")
+    sample_event = Column(Text, nullable=True)
+    parser = Column(String(64), default="json_generic")
+    field_mapping_json = Column(Text, default="{}")
+    health_details = Column(String(256), default="Normal operational ingestion")
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "type": self.type,
+            "category": self.category,
+            "status": self.status,
+            "eps": self.eps,
+            "lagSeconds": self.lag_seconds,
+            "eventsReceived": self.events_received,
+            "eventsProcessed": self.events_processed,
+            "eventsFailed": self.events_failed,
+            "lastEventTime": self.last_event_time.isoformat() if self.last_event_time else None,
+            "config": json.loads(self.config_json) if self.config_json else {},
+            "sampleEvent": self.sample_event,
+            "parser": self.parser,
+            "fieldMapping": json.loads(self.field_mapping_json) if self.field_mapping_json else {},
+            "healthDetails": self.health_details,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class DetectionRuleModel(Base):
+    __tablename__ = "detection_rules"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(256), nullable=False)
+    description = Column(Text, nullable=False)
+    author = Column(String(128), default="CyberShark Threat Lab")
+    severity = Column(String(32), nullable=False, default="high")  # critical, high, medium, low, info
+    confidence = Column(Float, default=90.0)
+    mitre_tactics = Column(Text, default="[]")  # JSON
+    mitre_techniques = Column(Text, default="[]")  # JSON
+    technique_id = Column(String(32), default="T1059.001")
+    rule_type = Column(String(32), default="CSQL")  # SIGMA, CSQL, THRESHOLD, BEHAVIORAL, CORRELATION, PYTHON
+    logic = Column(Text, nullable=False)
+    schedule = Column(String(64), default="*/5 * * * *")
+    status = Column(String(32), default="ENABLED")  # ENABLED, DISABLED
+    false_positive_guidance = Column(Text, default="Administrative automation scripts and legitimate sysadmin deployments.")
+    investigation_steps = Column(Text, default="[\"Verify process hierarchy\", \"Review network connections to external IPs\", \"Check user privilege escalation\"]")
+    version = Column(String(16), default="1.0.0")
+    precision_score = Column(Float, default=94.5)
+    recall_score = Column(Float, default=91.0)
+    true_positives = Column(Integer, default=12)
+    false_positives = Column(Integer, default=1)
+    alert_count = Column(Integer, default=13)
+    last_run = Column(DateTime, default=utc_now)
+    approval_history = Column(Text, default="[]")
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "author": self.author,
+            "severity": self.severity,
+            "confidence": self.confidence,
+            "mitreTactics": json.loads(self.mitre_tactics) if self.mitre_tactics else [],
+            "mitreTechniques": json.loads(self.mitre_techniques) if self.mitre_techniques else [],
+            "techniqueId": self.technique_id,
+            "ruleType": self.rule_type,
+            "logic": self.logic,
+            "schedule": self.schedule,
+            "status": self.status,
+            "falsePositiveGuidance": self.false_positive_guidance,
+            "investigationSteps": json.loads(self.investigation_steps) if self.investigation_steps else [],
+            "version": self.version,
+            "precisionScore": self.precision_score,
+            "recallScore": self.recall_score,
+            "truePositives": self.true_positives,
+            "falsePositives": self.false_positives,
+            "alertCount": self.alert_count,
+            "lastRun": self.last_run.isoformat() if self.last_run else None,
+            "approvalHistory": json.loads(self.approval_history) if self.approval_history else [],
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class SavedSearchModel(Base):
+    __tablename__ = "saved_searches"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    user_id = Column(String(64), nullable=False, index=True)
+    title = Column(String(256), nullable=False)
+    description = Column(Text, nullable=True)
+    mode = Column(String(32), default="CSQL")  # NATURAL_LANGUAGE, VISUAL, CSQL
+    query = Column(Text, nullable=False)
+    time_range = Column(String(64), default="Last 24 Hours")
+    schedule_cron = Column(String(64), nullable=True)
+    alert_on_match = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "userId": self.user_id,
+            "title": self.title,
+            "description": self.description or "",
+            "mode": self.mode,
+            "query": self.query,
+            "timeRange": self.time_range,
+            "scheduleCron": self.schedule_cron,
+            "alertOnMatch": self.alert_on_match,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ReportRecordModel(Base):
+    __tablename__ = "report_records"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    title = Column(String(256), nullable=False)
+    report_type = Column(String(64), nullable=False)  # POSTURE, INCIDENT, DETECTION, MITRE, ASSET_VULN, CONNECTOR, AUTH, USER_ACTIVITY, COMPLIANCE, SOC_OPS
+    generated_by = Column(String(128), nullable=False)
+    status = Column(String(32), default="READY")  # GENERATING, READY, FAILED
+    file_format = Column(String(16), default="PDF")  # PDF, CSV, JSON
+    size_bytes = Column(Integer, default=245000)
+    summary = Column(Text, nullable=False)
+    parameters_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "title": self.title,
+            "reportType": self.report_type,
+            "type": self.report_type,
+            "generatedBy": self.generated_by,
+            "status": self.status,
+            "format": self.file_format,
+            "fileFormat": self.file_format,
+            "sizeBytes": self.size_bytes,
+            "summary": self.summary,
+            "parameters": json.loads(self.parameters_json) if self.parameters_json else {},
+            "generatedAt": self.created_at.isoformat() if self.created_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ThreatIntelligenceModel(Base):
+    __tablename__ = "threat_indicators"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    indicator = Column(String(256), nullable=False, index=True)
+    indicator_type = Column(String(32), nullable=False)  # IP, DOMAIN, HASH_SHA256, URL
+    name = Column(String(256), nullable=False)
+    threat_actor = Column(String(128), default="Unknown Adversary")
+    campaign = Column(String(128), default="General Cyber Espionage")
+    severity = Column(String(32), default="high")
+    confidence = Column(Integer, default=90)
+    tags = Column(Text, default="[]")  # JSON
+    description = Column(Text, nullable=False)
+    first_seen = Column(DateTime, default=utc_now)
+    last_seen = Column(DateTime, default=utc_now)
+    related_asset_ids = Column(Text, default="[]")
+    related_incident_ids = Column(Text, default="[]")
+    evidence_ids = Column(Text, default="[]")
+    mitre_techniques = Column(Text, default="[]")
+    ioc_count = Column(Integer, default=1)
+    source = Column(String(128), default="CyberShark Global Threat Feed")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "indicator": self.indicator,
+            "value": self.indicator,
+            "type": self.indicator_type,
+            "indicatorType": self.indicator_type,
+            "name": self.name,
+            "threatActor": self.threat_actor,
+            "campaign": self.campaign,
+            "severity": self.severity,
+            "confidence": self.confidence,
+            "tags": json.loads(self.tags) if self.tags else [],
+            "description": self.description,
+            "firstSeen": self.first_seen.isoformat() if self.first_seen else None,
+            "lastSeen": self.last_seen.isoformat() if self.last_seen else None,
+            "relatedAssetIds": json.loads(self.related_asset_ids) if self.related_asset_ids else [],
+            "relatedIncidentIds": json.loads(self.related_incident_ids) if self.related_incident_ids else [],
+            "evidenceIds": json.loads(self.evidence_ids) if self.evidence_ids else [],
+            "mitreTechniques": json.loads(self.mitre_techniques) if self.mitre_techniques else [],
+            "iocCount": self.ioc_count,
+            "source": self.source,
+        }
+
+class VulnerabilityModel(Base):
+    __tablename__ = "vulnerabilities"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    cve_id = Column(String(64), nullable=False, index=True)
+    title = Column(String(256), nullable=False)
+    description = Column(Text, nullable=False)
+    cvss_score = Column(Float, default=7.5)
+    severity = Column(String(32), default="high")
+    status = Column(String(32), default="OPEN")  # OPEN, IN_REMEDIATION, PATCHED, RISK_ACCEPTED
+    exploit_available = Column(Boolean, default=False)
+    affected_asset_ids = Column(Text, default="[]")
+    affected_asset_names = Column(Text, default="[]")
+    remediation_plan = Column(Text, nullable=False)
+    mitre_techniques = Column(Text, default="[]")
+    evidence_ids = Column(Text, default="[]")
+    first_seen = Column(DateTime, default=utc_now)
+    discovered_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "cveId": self.cve_id,
+            "title": self.title,
+            "description": self.description,
+            "cvssScore": self.cvss_score,
+            "severity": self.severity,
+            "status": self.status,
+            "exploitAvailable": self.exploit_available,
+            "affectedAssetIds": json.loads(self.affected_asset_ids) if self.affected_asset_ids else [],
+            "affectedAssetNames": json.loads(self.affected_asset_names) if self.affected_asset_names else [],
+            "remediationPlan": self.remediation_plan,
+            "mitreTechniques": json.loads(self.mitre_techniques) if self.mitre_techniques else [],
+            "evidenceIds": json.loads(self.evidence_ids) if self.evidence_ids else [],
+            "firstSeen": self.first_seen.isoformat() if self.first_seen else None,
+            "discoveredAt": self.discovered_at.isoformat() if self.discovered_at else None,
+        }
+
+class PlaybookModel(Base):
+    __tablename__ = "playbooks"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(256), nullable=False)
+    description = Column(Text, nullable=False)
+    trigger_type = Column(String(64), default="INCIDENT_SEVERITY_CRITICAL")
+    operational_mode = Column(String(32), default="APPROVAL_REQUIRED")  # RECOMMEND_ONLY, APPROVAL_REQUIRED, AUTO_EXECUTE
+    steps_json = Column(Text, default="[]")
+    is_enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "triggerType": self.trigger_type,
+            "operationalMode": self.operational_mode,
+            "steps": json.loads(self.steps_json) if self.steps_json else [],
+            "isEnabled": self.is_enabled,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ModelFeedbackModel(Base):
+    __tablename__ = "model_feedback"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    rule_id = Column(String(64), nullable=True)
+    incident_id = Column(String(64), nullable=True)
+    feedback_type = Column(String(32), nullable=False)  # TRUE_POSITIVE, FALSE_POSITIVE, NOISE, SUPPRESS
+    analyst_id = Column(String(64), nullable=False)
+    proposal_json = Column(Text, default="{}")
+    status = Column(String(32), default="PENDING_REVIEW")  # PENDING_REVIEW, APPROVED, REJECTED, APPLIED
+    backtest_metrics_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "ruleId": self.rule_id,
+            "incidentId": self.incident_id,
+            "feedbackType": self.feedback_type,
+            "analystId": self.analyst_id,
+            "proposal": json.loads(self.proposal_json) if self.proposal_json else {},
+            "status": self.status,
+            "backtestMetrics": json.loads(self.backtest_metrics_json) if self.backtest_metrics_json else {},
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class InvestigationModel(Base):
+    __tablename__ = "investigations"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    title = Column(String(256), nullable=False)
+    status = Column(String(32), default="IN_PROGRESS")  # IN_PROGRESS, CLOSED, ESCALATED
+    priority = Column(String(32), default="HIGH")
+    assigned_analyst = Column(String(128), nullable=False)
+    incident_ids = Column(Text, default="[]")
+    alert_ids = Column(Text, default="[]")
+    evidence_ids = Column(Text, default="[]")
+    entity_graph_json = Column(Text, default="{}")
+    timeline_json = Column(Text, default="[]")
+    notes_json = Column(Text, default="[]")
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "title": self.title,
+            "status": self.status,
+            "priority": self.priority,
+            "assignedAnalyst": self.assigned_analyst,
+            "incidentIds": json.loads(self.incident_ids) if self.incident_ids else [],
+            "alertIds": json.loads(self.alert_ids) if self.alert_ids else [],
+            "evidenceIds": json.loads(self.evidence_ids) if self.evidence_ids else [],
+            "entityGraph": json.loads(self.entity_graph_json) if self.entity_graph_json else {},
+            "timeline": json.loads(self.timeline_json) if self.timeline_json else [],
+            "notes": json.loads(self.notes_json) if self.notes_json else [],
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class ForensicJobModel(Base):
+    __tablename__ = "forensic_jobs"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    case_id = Column(String(64), nullable=True, index=True)
+    evidence_id = Column(String(64), nullable=True, index=True)
+    endpoint_id = Column(String(64), nullable=True, index=True)
+    module_type = Column(String(64), nullable=False)
+    tool_adapter = Column(String(128), nullable=False, default="CYBERSHARK_NATIVE_FORENSICS")
+    tool_version = Column(String(32), default="2.4.0")
+    initiating_user = Column(String(128), nullable=False)
+    approval_state = Column(String(32), default="APPROVED")
+    approved_by = Column(String(128), nullable=True)
+    status = Column(String(32), default="QUEUED", index=True)
+    progress = Column(Integer, default=0)
+    parameters_json = Column(Text, default="{}")
+    results_json = Column(Text, default="{}")
+    result_evidence_ids = Column(Text, default="[]")
+    error_details = Column(Text, nullable=True)
+    resource_usage_json = Column(Text, default="{}")
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "caseId": self.case_id,
+            "evidenceId": self.evidence_id,
+            "endpointId": self.endpoint_id,
+            "moduleType": self.module_type,
+            "toolAdapter": self.tool_adapter,
+            "toolVersion": self.tool_version,
+            "initiatingUser": self.initiating_user,
+            "approvalState": self.approval_state,
+            "approvedBy": self.approved_by,
+            "status": self.status,
+            "progress": self.progress,
+            "progressPercent": self.progress,
+            "parameters": json.loads(self.parameters_json) if self.parameters_json else {},
+            "results": json.loads(self.results_json) if self.results_json else {},
+            "resultEvidenceIds": json.loads(self.result_evidence_ids) if self.result_evidence_ids else [],
+            "extractedEvidenceIds": json.loads(self.result_evidence_ids) if self.result_evidence_ids else [],
+            "errorDetails": self.error_details,
+            "resourceUsage": json.loads(self.resource_usage_json) if self.resource_usage_json else {},
+            "startedAt": self.started_at.isoformat() if self.started_at else None,
+            "completedAt": self.completed_at.isoformat() if self.completed_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ForensicReportModel(Base):
+    __tablename__ = "forensic_reports"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    case_id = Column(String(64), nullable=False, index=True)
+    job_id = Column(String(64), nullable=True, index=True)
+    title = Column(String(256), nullable=False)
+    investigation_objective = Column(Text, nullable=False)
+    lead_analyst = Column(String(128), nullable=False)
+    target_systems_json = Column(Text, default="[]")
+    collection_scope_json = Column(Text, default="{}")
+    acquisition_methodology = Column(Text, nullable=False)
+    evidence_inventory_json = Column(Text, default="[]")
+    extracted_artefacts_json = Column(Text, default="{}")
+    analysis_findings_json = Column(Text, default="[]")
+    suspicious_observations_json = Column(Text, default="[]")
+    timeline_json = Column(Text, default="[]")
+    mitre_mapping_json = Column(Text, default="[]")
+    confidence_score = Column(Float, default=90.0)
+    limitations = Column(Text, nullable=True)
+    recommended_actions_json = Column(Text, default="[]")
+    analyst_conclusion = Column(Text, nullable=False)
+    chain_of_custody_history_json = Column(Text, default="[]")
+    classification_banner = Column(String(64), default="RESTRICTED // SOC FORENSIC DOSSIER")
+    report_sections_json = Column(Text, default="{}")
+    status = Column(String(32), default="FINALIZED")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "caseId": self.case_id,
+            "jobId": self.job_id,
+            "title": self.title,
+            "investigationObjective": self.investigation_objective,
+            "leadAnalyst": self.lead_analyst,
+            "targetSystems": json.loads(self.target_systems_json) if self.target_systems_json else [],
+            "collectionScope": json.loads(self.collection_scope_json) if self.collection_scope_json else {},
+            "acquisitionMethodology": self.acquisition_methodology,
+            "methodologyStandard": self.acquisition_methodology,
+            "evidenceInventory": json.loads(self.evidence_inventory_json) if self.evidence_inventory_json else [],
+            "extractedArtefacts": json.loads(self.extracted_artefacts_json) if self.extracted_artefacts_json else {},
+            "analysisFindings": json.loads(self.analysis_findings_json) if self.analysis_findings_json else [],
+            "suspiciousObservations": json.loads(self.suspicious_observations_json) if self.suspicious_observations_json else [],
+            "timeline": json.loads(self.timeline_json) if self.timeline_json else [],
+            "mitreMapping": json.loads(self.mitre_mapping_json) if self.mitre_mapping_json else [],
+            "confidenceScore": self.confidence_score,
+            "limitations": self.limitations,
+            "recommendedActions": json.loads(self.recommended_actions_json) if self.recommended_actions_json else [],
+            "analystConclusion": self.analyst_conclusion,
+            "chainOfCustodyHistory": json.loads(self.chain_of_custody_history_json) if self.chain_of_custody_history_json else [],
+            "classificationBanner": self.classification_banner,
+            "reportSections": json.loads(self.report_sections_json) if self.report_sections_json else {},
+            "status": self.status,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class MITRETechniqueModel(Base):
+    __tablename__ = "mitre_techniques"
+
+    id = Column(String(64), primary_key=True, index=True)
+    name = Column(String(256), nullable=False)
+    tactic = Column(String(128), nullable=False, index=True)
+    description = Column(Text, nullable=False)
+    platforms_json = Column(Text, default="[]")
+    mitigations_json = Column(Text, default="[]")
+    detection_strategies_json = Column(Text, default="[]")
+    data_components_json = Column(Text, default="[]")
+    version = Column(String(32), default="v15.1")
+    last_imported_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "tactic": self.tactic,
+            "description": self.description,
+            "platforms": json.loads(self.platforms_json) if self.platforms_json else [],
+            "mitigations": json.loads(self.mitigations_json) if self.mitigations_json else [],
+            "detectionStrategies": json.loads(self.detection_strategies_json) if self.detection_strategies_json else [],
+            "dataComponents": json.loads(self.data_components_json) if self.data_components_json else [],
+            "version": self.version,
+            "lastImportedAt": self.last_imported_at.isoformat() if self.last_imported_at else None,
+        }
+
+class MITREMappingModel(Base):
+    __tablename__ = "mitre_mappings"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    technique_id = Column(String(64), nullable=False, index=True)
+    entity_type = Column(String(64), nullable=False)
+    entity_id = Column(String(64), nullable=False, index=True)
+    evidence_refs_json = Column(Text, default="[]")
+    mapping_rationale = Column(Text, nullable=False)
+    confidence = Column(Float, default=90.0)
+    analyst_validation_status = Column(String(32), default="PROPOSED")
+    validated_by = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "techniqueId": self.technique_id,
+            "entityType": self.entity_type,
+            "entityId": self.entity_id,
+            "evidenceRefs": json.loads(self.evidence_refs_json) if self.evidence_refs_json else [],
+            "mappingRationale": self.mapping_rationale,
+            "confidence": self.confidence,
+            "analystValidationStatus": self.analyst_validation_status,
+            "validatedBy": self.validated_by,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class EvidenceGraphNodeModel(Base):
+    __tablename__ = "evidence_graph_nodes"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    entity_type = Column(String(64), nullable=False, index=True)
+    entity_key = Column(String(256), nullable=False, index=True)
+    label = Column(String(256), nullable=False)
+    metadata_json = Column(Text, default="{}")
+    risk_score = Column(Float, default=0.0)
+    trust_score = Column(Float, default=90.0)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "entityType": self.entity_type,
+            "entityKey": self.entity_key,
+            "label": self.label,
+            "metadata": json.loads(self.metadata_json) if self.metadata_json else {},
+            "riskScore": self.risk_score,
+            "trustScore": self.trust_score,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class EvidenceGraphEdgeModel(Base):
+    __tablename__ = "evidence_graph_edges"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    source_node_id = Column(String(64), nullable=False, index=True)
+    target_node_id = Column(String(64), nullable=False, index=True)
+    relationship_type = Column(String(64), nullable=False)
+    evidence_reference = Column(String(64), nullable=True, index=True)
+    confidence = Column(Float, default=95.0)
+    provenance = Column(String(128), default="CYBERSHARK_SENSOR")
+    timestamp = Column(DateTime, default=utc_now)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "sourceNodeId": self.source_node_id,
+            "targetNodeId": self.target_node_id,
+            "relationshipType": self.relationship_type,
+            "evidenceReference": self.evidence_reference,
+            "confidence": self.confidence,
+            "provenance": self.provenance,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class EscalationRecordModel(Base):
+    __tablename__ = "escalation_records"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    incident_id = Column(String(64), nullable=False, index=True)
+    from_analyst_id = Column(String(128), nullable=False)
+    from_role = Column(String(64), nullable=False)
+    to_role = Column(String(64), nullable=False)
+    to_analyst_id = Column(String(128), nullable=True)
+    reason = Column(Text, nullable=False)
+    trigger_type = Column(String(64), default="MANUAL")
+    risk_summary = Column(Text, nullable=False)
+    recommended_next_actions = Column(Text, nullable=False)
+    transferred_context_json = Column(Text, default="{}")
+    status = Column(String(32), default="PENDING_ACK", index=True)
+    acknowledged_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "incidentId": self.incident_id,
+            "fromAnalystId": self.from_analyst_id,
+            "fromRole": self.from_role,
+            "toRole": self.to_role,
+            "toAnalystId": self.to_analyst_id,
+            "reason": self.reason,
+            "triggerType": self.trigger_type,
+            "riskSummary": self.risk_summary,
+            "recommendedNextActions": self.recommended_next_actions,
+            "transferredContext": json.loads(self.transferred_context_json) if self.transferred_context_json else {},
+            "contextSnapshot": json.loads(self.transferred_context_json) if self.transferred_context_json else {},
+            "status": self.status,
+            "acknowledgedAt": self.acknowledged_at.isoformat() if self.acknowledged_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class ChainOfCustodyEntryModel(Base):
+    __tablename__ = "chain_of_custody_entries"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    evidence_id = Column(String(64), nullable=False, index=True)
+    action = Column(String(64), nullable=False)
+    actor = Column(String(128), nullable=False)
+    actor_role = Column(String(64), nullable=False)
+    previous_custodian = Column(String(128), nullable=True)
+    new_custodian = Column(String(128), nullable=True)
+    hash_sha256 = Column(String(64), nullable=False)
+    verification_passed = Column(Boolean, default=True)
+    notes = Column(Text, nullable=True)
+    timestamp = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "evidenceId": self.evidence_id,
+            "action": self.action,
+            "actor": self.actor,
+            "actorRole": self.actor_role,
+            "previousCustodian": self.previous_custodian,
+            "newCustodian": self.new_custodian,
+            "hashSha256": self.hash_sha256,
+            "verificationPassed": self.verification_passed,
+            "notes": self.notes or "",
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+        }

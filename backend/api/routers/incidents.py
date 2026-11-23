@@ -1,0 +1,212 @@
+"""
+CyberShark Defense AI — Incident Response Command Centre & Lifecycle Router
+Provides incident creation, 8-phase lifecycle transitions, L1/L2/L3 escalations, tasks, and lessons learned.
+"""
+
+import datetime
+import uuid
+import json
+from typing import Optional, List, Dict, Any
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+from backend.database.session import get_db
+from backend.database.models import IncidentModel, UserModel
+from backend.api.deps import get_current_user
+from backend.engine.incident_lifecycle import incident_lifecycle_engine
+from backend.engine.escalation_engine import escalation_engine
+
+router = APIRouter(prefix="/incidents", tags=["Incidents Management"])
+
+class CreateIncidentRequest(BaseModel):
+    title: str
+    severity: str = "HIGH"
+    priority: str = "P2"
+    businessImpact: str = "MEDIUM"
+    summary: str
+    affectedAssetIds: Optional[List[str]] = None
+    attackerIps: Optional[List[str]] = None
+    mitreTechniques: Optional[List[str]] = None
+    evidenceIds: Optional[List[str]] = None
+
+class StatusUpdateRequest(BaseModel):
+    status: str
+
+class TransitionStageRequest(BaseModel):
+    newStage: str  # DETECTION, TRIAGE, INVESTIGATION, CONTAINMENT, ERADICATION, RECOVERY, CLOSURE, LESSONS_LEARNED
+    notes: Optional[str] = ""
+    closureChecklist: Optional[Dict[str, bool]] = None
+
+class EscalateIncidentRequest(BaseModel):
+    toRole: str  # L2_ANALYST, L3_ANALYST, SUPER_ADMIN
+    reason: str
+    triggerType: str = "MANUAL_ANALYST_DISCRETION"
+    riskSummary: str
+    recommendedNextActions: str
+    toAnalystId: Optional[str] = None
+
+class AddTaskRequest(BaseModel):
+    title: str
+    assignedTo: str
+    dueInHours: int = 4
+
+class LessonsLearnedRequest(BaseModel):
+    lessonsLearned: str
+
+@router.get("")
+def get_incidents(db: Session = Depends(get_db)):
+    incidents = db.query(IncidentModel).order_by(IncidentModel.created_at.desc()).all()
+    return [i.to_dict() for i in incidents]
+
+@router.post("")
+def create_incident(
+    req: CreateIncidentRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    inc_id = f"INC-{uuid.uuid4().hex[:6].upper()}"
+    actor = current_user.name if current_user else "System Detection"
+
+    incident = IncidentModel(
+        id=inc_id,
+        org_id=current_user.org_id if current_user else "ORG-CYBERSHARK",
+        title=req.title,
+        severity=req.severity,
+        priority=req.priority,
+        business_impact=req.businessImpact,
+        status="ACTIVE",
+        lifecycle_phase="DETECTION",
+        assigned_analyst=actor,
+        summary=req.summary,
+        affected_asset_ids=json.dumps(req.affectedAssetIds or []),
+        attacker_ips=json.dumps(req.attackerIps or []),
+        mitre_techniques=json.dumps(req.mitreTechniques or []),
+        evidence_ids=json.dumps(req.evidenceIds or []),
+        created_at=now,
+    )
+    db.add(incident)
+    db.commit()
+    db.refresh(incident)
+    return incident.to_dict()
+
+@router.get("/{incident_id}")
+def get_incident_by_id(incident_id: str, db: Session = Depends(get_db)):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    return incident.to_dict()
+
+@router.patch("/{incident_id}/status")
+def update_incident_status(incident_id: str, req: StatusUpdateRequest, db: Session = Depends(get_db)):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    
+    incident.status = req.status
+    incident.updated_at = datetime.datetime.now(datetime.timezone.utc)
+    db.commit()
+    return incident.to_dict()
+
+@router.post("/{incident_id}/transition-stage")
+def transition_lifecycle_stage(
+    incident_id: str,
+    req: TransitionStageRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Transitions an incident through the 8-stage lifecycle with closure validation."""
+    try:
+        res = incident_lifecycle_engine.transition_stage(
+            db=db,
+            incident_id=incident_id,
+            new_stage=req.newStage,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            notes=req.notes or "",
+            closure_checklist=req.closureChecklist,
+        )
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+@router.post("/{incident_id}/escalate")
+def escalate_incident(
+    incident_id: str,
+    req: EscalateIncidentRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Submits an L1/L2/L3 escalation with complete context transfer."""
+    try:
+        rec = escalation_engine.create_escalation_request(
+            db=db,
+            org_id=current_user.org_id,
+            incident_id=incident_id,
+            from_analyst_id=current_user.name or current_user.email,
+            from_role=current_user.role,
+            to_role=req.toRole,
+            reason=req.reason,
+            trigger_type=req.triggerType,
+            risk_summary=req.riskSummary,
+            recommended_next_actions=req.recommendedNextActions,
+            to_analyst_id=req.toAnalystId,
+        )
+        return rec.to_dict()
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+@router.post("/escalations/{escalation_id}/acknowledge")
+def acknowledge_escalation(
+    escalation_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+):
+    """Receiving analyst acknowledges escalation transfer and takes ownership."""
+    try:
+        res = escalation_engine.acknowledge_escalation(
+            db=db,
+            escalation_id=escalation_id,
+            receiving_analyst_id=current_user.name or current_user.email,
+            receiving_role=current_user.role,
+        )
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+@router.post("/{incident_id}/tasks")
+def add_incident_task(
+    incident_id: str,
+    req: AddTaskRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        task = incident_lifecycle_engine.add_incident_task(
+            db=db,
+            incident_id=incident_id,
+            title=req.title,
+            assigned_to=req.assignedTo,
+            due_in_hours=req.dueInHours,
+        )
+        return task
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+
+@router.post("/{incident_id}/lessons-learned")
+def record_lessons_learned(
+    incident_id: str,
+    req: LessonsLearnedRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+):
+    try:
+        res = incident_lifecycle_engine.record_lessons_learned(
+            db=db,
+            incident_id=incident_id,
+            lessons_learned_text=req.lessonsLearned,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+        )
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
