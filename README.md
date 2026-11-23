@@ -121,11 +121,11 @@ The system automatically initializes an operational baseline on first startup. A
 
 | Role Tier | Security ID / Username | Registered Email | Default Password | Authorized Capabilities |
 | :--- | :--- | :--- | :--- | :--- |
-| **Super Administrator** | `CSDSADMIN_1011` | `admin@cybershark.defense` | `@Lpucap1970` | Full Root Governance, Policy Management, Global SOAR Approval |
-| **Tier 3 Lead Analyst** | `CSDSL3_1012` | `marcus.chen@cybershark.defense` | `@Lpucap1970` | Deep Forensics, Threat Hunting, High-Impact Containment |
-| **Tier 2 Senior Analyst**| `CSDSL2_1013` | `elena.rostova@cybershark.defense` | `@Lpucap1970` | Incident Investigation, Evidence Cloning, Alert Triage |
-| **Tier 1 Junior Analyst**| `CSDSL1_1014` | `devon.miles@cybershark.defense` | `@Lpucap1970` | Live Log Monitoring, Initial Escalation, Sensor Health |
-| **Compliance Auditor**   | `CSDSAUDITOR_1015` | `claire.beauchamp@cybershark.defense` | `@Lpucap1970` | Read-Only Audit Ledger, Provenance Chains, Export Manifests |
+| **Super Administrator** | `CSDSADMIN_1011` | `admin@cybershark.defense` |  | Full Root Governance, Policy Management, Global SOAR Approval |
+| **Tier 3 Lead Analyst** | `CSDSL3_1012` | `marcus.chen@cybershark.defense` |  | Deep Forensics, Threat Hunting, High-Impact Containment |
+| **Tier 2 Senior Analyst**| `CSDSL2_1013` | `elena.rostova@cybershark.defense` | | Incident Investigation, Evidence Cloning, Alert Triage |
+| **Tier 1 Junior Analyst**| `CSDSL1_1014` | `devon.miles@cybershark.defense` |  | Live Log Monitoring, Initial Escalation, Sensor Health |
+| **Compliance Auditor**   | `CSDSAUDITOR_1015` | `claire.beauchamp@cybershark.defense` | | Read-Only Audit Ledger, Provenance Chains, Export Manifests |
 
 ---
 
