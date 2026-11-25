@@ -31,6 +31,7 @@ from backend.database.models import (
     InvestigationModel,
 )
 from backend.api.deps import hash_password, ROLE_PERMISSIONS
+from backend.config import settings
 
 def hash_pw(password: str) -> str:
     return hash_password(password)
@@ -293,8 +294,8 @@ def seed_database(db: Session):
         ))
     db.commit()
 
-    # 3. Seed Assets
-    if not db.query(AssetModel).first():
+    # 3. Seed Assets (demo/test only — never create fake devices in production)
+    if (settings.is_demo or settings.is_test) and not db.query(AssetModel).first():
         assets = [
             AssetModel(
                 id="AST-001",
@@ -417,8 +418,8 @@ def seed_database(db: Session):
         db.add_all(assets)
         db.commit()
 
-    # 4. Seed Registered Forwarders
-    if not db.query(ForwarderModel).first():
+    # 4. Seed Registered Forwarders (demo/test only — never create fake forwarders in production)
+    if (settings.is_demo or settings.is_test) and not db.query(ForwarderModel).first():
         forwarders = [
             ForwarderModel(
                 id="FWD-WIN-01",
@@ -487,8 +488,8 @@ def seed_database(db: Session):
         db.add_all(forwarders)
         db.commit()
 
-    # 5. Seed Connectors across 5 Categories
-    if not db.query(ConnectorModel).first():
+    # 5. Seed Connectors across 5 Categories (demo/test only — never create fake connectors in production)
+    if (settings.is_demo or settings.is_test) and not db.query(ConnectorModel).first():
         connectors = [
             ConnectorModel(
                 id="CON-001",
@@ -731,8 +732,8 @@ def seed_database(db: Session):
         db.add_all(rules)
         db.commit()
 
-    # 7. Seed Threat Intelligence Indicators
-    if not db.query(ThreatIntelligenceModel).first():
+    # 7. Seed Threat Intelligence Indicators (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(ThreatIntelligenceModel).first():
         threats = [
             ThreatIntelligenceModel(
                 id="IOC-001",
@@ -801,8 +802,8 @@ def seed_database(db: Session):
         db.add_all(threats)
         db.commit()
 
-    # 8. Seed Vulnerabilities
-    if not db.query(VulnerabilityModel).first():
+    # 8. Seed Vulnerabilities (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(VulnerabilityModel).first():
         vulns = [
             VulnerabilityModel(
                 id="VULN-001",
@@ -892,8 +893,8 @@ def seed_database(db: Session):
         db.add_all(playbooks)
         db.commit()
 
-    # 10. Seed Saved Searches
-    if not db.query(SavedSearchModel).first():
+    # 10. Seed Saved Searches (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(SavedSearchModel).first():
         saved_searches = [
             SavedSearchModel(
                 id="SAV-001",
@@ -934,8 +935,8 @@ def seed_database(db: Session):
         db.add_all(saved_searches)
         db.commit()
 
-    # 11. Seed Reports
-    if not db.query(ReportRecordModel).first():
+    # 11. Seed Reports (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(ReportRecordModel).first():
         reports = [
             ReportRecordModel(
                 id="REP-001",
@@ -989,8 +990,8 @@ def seed_database(db: Session):
         db.add_all(reports)
         db.commit()
 
-    # 12. Seed Investigation Workspaces
-    if not db.query(InvestigationModel).first():
+    # 12. Seed Investigation Workspaces (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(InvestigationModel).first():
         investigation = InvestigationModel(
             id="INV-2026-001",
             org_id="ORG-CYBERSHARK",
@@ -1027,8 +1028,8 @@ def seed_database(db: Session):
         db.add(investigation)
         db.commit()
 
-    # 13. Seed Incidents, Alerts, Evidence, SOAR Action, Audit Entries if not present
-    if not db.query(IncidentModel).first():
+    # 13. Seed Incidents, Alerts, Evidence, SOAR Action, Audit Entries (demo/test only)
+    if (settings.is_demo or settings.is_test) and not db.query(IncidentModel).first():
         incident = IncidentModel(
             id="INC-2026-0881",
             org_id="ORG-CYBERSHARK",
@@ -1074,7 +1075,7 @@ def seed_database(db: Session):
         )
         db.add(incident)
 
-    if not db.query(AlertModel).first():
+    if (settings.is_demo or settings.is_test) and not db.query(AlertModel).first():
         alerts = [
             AlertModel(
                 id="ALT-901",
@@ -1113,7 +1114,7 @@ def seed_database(db: Session):
         ]
         db.add_all(alerts)
 
-    if not db.query(EvidenceModel).first():
+    if (settings.is_demo or settings.is_test) and not db.query(EvidenceModel).first():
         ev1 = EvidenceModel(
             id="EV-10234",
             org_id="ORG-CYBERSHARK",
@@ -1144,7 +1145,7 @@ def seed_database(db: Session):
         )
         db.add_all([ev1, ev2])
 
-    if not db.query(SOARActionModel).first():
+    if (settings.is_demo or settings.is_test) and not db.query(SOARActionModel).first():
         soar_action = SOARActionModel(
             id="SOAR-ACT-001",
             org_id="ORG-CYBERSHARK",
@@ -1164,7 +1165,7 @@ def seed_database(db: Session):
         )
         db.add(soar_action)
 
-    if not db.query(AuditEntryModel).first():
+    if (settings.is_demo or settings.is_test) and not db.query(AuditEntryModel).first():
         audit_entry = AuditEntryModel(
             id="AUD-0001",
             org_id="ORG-CYBERSHARK",

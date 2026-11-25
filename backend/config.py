@@ -37,6 +37,27 @@ class Settings(BaseSettings):
     # Environment Mode (Strict Isolation: production | development | demo)
     ENVIRONMENT: str = os.getenv("CYBERSHARK_ENV", "production")
 
+    # Configurable Installer & Server URLs (development | local | lan | staging | production)
+    DEPLOYMENT_PROFILE: str = os.getenv("CYBERSHARK_DEPLOYMENT_PROFILE", "local")
+    BACKEND_HOST: str = os.getenv("CYBERSHARK_BACKEND_HOST", "127.0.0.1")
+    BACKEND_PORT: int = int(os.getenv("CYBERSHARK_BACKEND_PORT", "8080"))
+    PUBLIC_SERVER_URL: str = os.getenv("CYBERSHARK_PUBLIC_SERVER_URL", "")
+    INSTALLER_BASE_URL: str = os.getenv("CYBERSHARK_INSTALLER_BASE_URL", "")
+    FORWARDER_VERSION: str = os.getenv("CYBERSHARK_FORWARDER_VERSION", "2.0.0")
+
+    @property
+    def resolved_server_url(self) -> str:
+        if self.PUBLIC_SERVER_URL.strip():
+            return self.PUBLIC_SERVER_URL.strip().rstrip("/")
+        scheme = "https" if self.DEPLOYMENT_PROFILE.lower() in ("lan", "staging", "production") else "http"
+        return f"{scheme}://{self.BACKEND_HOST}:{self.BACKEND_PORT}"
+
+    @property
+    def resolved_installer_base_url(self) -> str:
+        if self.INSTALLER_BASE_URL.strip():
+            return self.INSTALLER_BASE_URL.strip().rstrip("/")
+        return self.resolved_server_url
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT.lower() == "production"
@@ -44,6 +65,10 @@ class Settings(BaseSettings):
     @property
     def is_demo(self) -> bool:
         return self.ENVIRONMENT.lower() == "demo"
+
+    @property
+    def is_test(self) -> bool:
+        return self.ENVIRONMENT.lower() == "test"
 
 
 settings = Settings()

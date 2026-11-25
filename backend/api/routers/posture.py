@@ -1,4 +1,5 @@
 import datetime
+import json
 from typing import Dict, List, Any, Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -61,15 +62,18 @@ def get_security_posture_metrics(
         AssetModel.status == "ONLINE"
     ).count()
 
-    # 4. Connected Data Sources
+    # 4. Connected Data Sources (Connectors + Genuine Enrolled Forwarders)
     connectors = db.query(ConnectorModel).filter(ConnectorModel.org_id == tenant_id).all()
-    connected_sources = sum(1 for c in connectors if c.status == "CONNECTED")
+    forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
+    connected_forwarders = sum(1 for f in forwarders if f.status in ("CONNECTED", "ACTIVE", "ENROLLED"))
+    connected_sources = sum(1 for c in connectors if c.status == "CONNECTED") + connected_forwarders
     total_eps = event_store.get_real_eps()
 
-    # 5. Detection Rule Health
+    # 5. Detection Rule Health (guard against None precision_score)
     rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id).all()
     enabled_rules = sum(1 for r in rules if r.status == "ENABLED")
-    avg_precision = round(sum(r.precision_score for r in rules) / len(rules), 1) if rules else 0.0
+    scored_rules = [r.precision_score for r in rules if r.precision_score is not None]
+    avg_precision = round(sum(scored_rules) / len(scored_rules), 1) if scored_rules else 0.0
 
     # 6. Top Notable Events
     notable_event_map = {}
@@ -89,21 +93,35 @@ def get_security_posture_metrics(
         for k, v in sorted(source_map.items(), key=lambda x: x[1], reverse=True)[:5]
     ]
 
-    # 8. MITRE ATT&CK Matrix Coverage
-    mitre_techniques = set()
+    # 8. MITRE ATT&CK Matrix Coverage (computed strictly from real rules & alerts in DB)
+    tactic_map: Dict[str, set] = {}
     for r in rules:
-        if r.technique_id:
-            mitre_techniques.add(r.technique_id)
+        if r.status == "ENABLED":
+            try:
+                tactics = json.loads(r.mitre_tactics) if r.mitre_tactics else []
+            except Exception:
+                tactics = []
+            try:
+                techs = json.loads(r.mitre_techniques) if r.mitre_techniques else []
+            except Exception:
+                techs = []
+            if not techs and r.technique_id:
+                techs = [r.technique_id]
+            for tactic in tactics:
+                for tech in techs:
+                    tactic_map.setdefault(tactic, set()).add(tech)
     for a in all_alerts:
-        if a.technique_id:
-            mitre_techniques.add(a.technique_id)
+        if a.mitre_tactic and a.technique_id:
+            label = f"{a.technique_id} - {a.mitre_technique}" if a.mitre_technique else a.technique_id
+            tactic_map.setdefault(a.mitre_tactic, set()).add(label)
 
     mitre_coverage = [
-        {"tactic": "Initial Access", "coverageCount": 2, "techniques": ["T1190 - Exploit Public-Facing App", "T1078 - Valid Accounts"]},
-        {"tactic": "Execution", "coverageCount": 3, "techniques": ["T1059.001 - PowerShell", "T1059.004 - Unix Shell"]},
-        {"tactic": "Privilege Escalation", "coverageCount": 2, "techniques": ["T1548.003 - Sudo Caching", "T1078.004 - Cloud Admin"]},
-        {"tactic": "Credential Access", "coverageCount": 3, "techniques": ["T1110.001 - Brute Force", "T1003 - OS Credential Dumping"]},
-        {"tactic": "Command and Control", "coverageCount": 2, "techniques": ["T1071.001 - Web Protocols", "T1573 - Encrypted Channel"]},
+        {
+            "tactic": tactic,
+            "coverageCount": len(techniques),
+            "techniques": sorted(techniques),
+        }
+        for tactic, techniques in sorted(tactic_map.items())
     ]
 
     # 9. Time Trend (Notables over past 6 hours from actual alerts)
@@ -141,6 +159,11 @@ def get_security_posture_metrics(
             "low": low,
         })
 
+    _, total_tenant_events = event_store.query_events(org_id=tenant_id, limit=1)
+    _, endpoint_event_count = event_store.query_events(source_type="ENDPOINT_FORWARDER", org_id=tenant_id, limit=1)
+    _, platform_audit_count = event_store.query_events(source_type="INTERNAL_PLATFORM_AUDIT", org_id=tenant_id, limit=1)
+    quarantined_count = len(event_store.get_quarantined_events(org_id=tenant_id))
+
     return {
         "success": True,
         "tenantId": tenant_id,
@@ -155,6 +178,7 @@ def get_security_posture_metrics(
             "criticalOpenIncidents": critical_open_incidents,
             "activeAssets": active_assets,
             "connectedDataSources": connected_sources,
+            "connectedForwarders": connected_forwarders,
             "ingestionEventsPerSecond": total_eps,
             "detectionRuleHealth": {
                 "totalRules": len(rules),
@@ -167,5 +191,8 @@ def get_security_posture_metrics(
         "topNotableEvents": top_notable_events,
         "topNotableSources": top_notable_sources,
         "mitreCoverage": mitre_coverage,
-        "totalIndexedEvents": event_store.count(),
+        "totalIndexedEvents": total_tenant_events,
+        "endpointEventCount": endpoint_event_count,
+        "platformAuditEventCount": platform_audit_count,
+        "quarantinedEventCount": quarantined_count,
     }

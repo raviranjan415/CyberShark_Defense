@@ -124,10 +124,14 @@ class FileTailerCollector(BaseCollector):
             return []
 
         try:
-            current_size = os.path.getsize(self.file_path)
-            # Check for log rotation (file truncated or recreated)
-            if current_size < self.current_offset:
+            st = os.stat(self.file_path)
+            current_size = st.st_size
+            current_inode = getattr(st, "st_ino", None)
+            # Check for log rotation (inode change or file truncated)
+            if (current_inode and self.last_inode and current_inode != self.last_inode) or current_size < self.current_offset:
                 self.current_offset = 0
+            if current_inode:
+                self.last_inode = current_inode
 
             events = []
             with open(self.file_path, "r", encoding="utf-8", errors="replace") as f:

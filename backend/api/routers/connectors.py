@@ -195,12 +195,15 @@ def get_dashboard_metrics(
         AlertModel.status == "OPEN", AlertModel.severity == "critical"
     ).count()
     monitored_assets = db.query(AssetModel).filter(AssetModel.org_id == tenant_id).count()
+    healthy_assets = db.query(AssetModel).filter(
+        AssetModel.org_id == tenant_id, AssetModel.status == "ONLINE"
+    ).count()
     pending_approvals = db.query(SOARActionModel).filter(
         SOARActionModel.org_id == tenant_id,
         SOARActionModel.approval_status == "PENDING_APPROVAL"
     ).count()
 
-    total_events = event_store.count()
+    _, total_events = event_store.query_events(org_id=tenant_id, limit=1)
     real_eps = event_store.get_real_eps()
 
     return {
@@ -209,6 +212,7 @@ def get_dashboard_metrics(
         "criticalIncidents": critical_incidents,
         "criticalAlerts": critical_alerts,
         "monitoredAssets": monitored_assets,
+        "healthyAssets": healthy_assets,
         "eventsPerSecond": real_eps,
         "averageEvidenceTrust": 100.0 if total_events > 0 else 0.0,
         "activeThreatActors": 0,

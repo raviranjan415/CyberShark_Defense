@@ -324,7 +324,9 @@ class ForwarderModel(Base):
     version = Column(String(32), nullable=False, default="1.0.0")
     config_version = Column(String(32), nullable=False, default="1.0")
     auth_token_hash = Column(String(256), nullable=False)
-    status = Column(String(32), nullable=False, default="ACTIVE")  # ACTIVE, DEGRADED, OFFLINE, REVOKED
+    status = Column(String(32), nullable=False, default="ENROLLED")  # PENDING_ENROLLMENT, ENROLLED, CONNECTING, CONNECTED, DISCONNECTED, AUTHENTICATION_FAILED, REVOKED, UNHEALTHY
+    revoked_at = Column(DateTime, nullable=True)
+    last_error = Column(String(256), nullable=True)
     events_collected = Column(Integer, default=0)
     events_delivered = Column(Integer, default=0)
     events_failed = Column(Integer, default=0)
@@ -347,6 +349,8 @@ class ForwarderModel(Base):
             "version": self.version,
             "configVersion": self.config_version,
             "status": self.status,
+            "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
+            "lastError": self.last_error,
             "eventsCollected": self.events_collected,
             "eventsDelivered": self.events_delivered,
             "eventsFailed": self.events_failed,
@@ -822,11 +826,11 @@ class DetectionRuleModel(Base):
     false_positive_guidance = Column(Text, default="Administrative automation scripts and legitimate sysadmin deployments.")
     investigation_steps = Column(Text, default="[\"Verify process hierarchy\", \"Review network connections to external IPs\", \"Check user privilege escalation\"]")
     version = Column(String(16), default="1.0.0")
-    precision_score = Column(Float, default=94.5)
-    recall_score = Column(Float, default=91.0)
-    true_positives = Column(Integer, default=12)
-    false_positives = Column(Integer, default=1)
-    alert_count = Column(Integer, default=13)
+    precision_score = Column(Float, nullable=True, default=None)
+    recall_score = Column(Float, nullable=True, default=None)
+    true_positives = Column(Integer, default=0)
+    false_positives = Column(Integer, default=0)
+    alert_count = Column(Integer, default=0)
     last_run = Column(DateTime, default=utc_now)
     approval_history = Column(Text, default="[]")
     created_at = Column(DateTime, default=utc_now)
@@ -1450,4 +1454,44 @@ class SearchHistoryModel(Base):
             "resultCount": self.result_count,
             "executionTimeMs": self.execution_time_ms,
             "executedAt": self.executed_at.isoformat() if self.executed_at else None,
+        }
+
+
+class EnrollmentTokenModel(Base):
+    __tablename__ = "enrollment_tokens"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    token_hash = Column(String(128), nullable=False, unique=True, index=True)
+    token_prefix = Column(String(24), nullable=False)
+    created_by = Column(String(128), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    used_by_forwarder_id = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        now = utc_now()
+        exp = self.expires_at if (self.expires_at and self.expires_at.tzinfo) else (
+            self.expires_at.replace(tzinfo=datetime.timezone.utc) if self.expires_at else now
+        )
+        status_str = "ACTIVE"
+        if self.revoked_at:
+            status_str = "REVOKED"
+        elif self.used_at:
+            status_str = "USED"
+        elif exp <= now:
+            status_str = "EXPIRED"
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "tokenPrefix": self.token_prefix,
+            "createdBy": self.created_by,
+            "status": status_str,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "usedAt": self.used_at.isoformat() if self.used_at else None,
+            "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
+            "usedByForwarderId": self.used_by_forwarder_id,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
         }

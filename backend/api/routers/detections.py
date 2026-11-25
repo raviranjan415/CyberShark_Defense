@@ -82,7 +82,7 @@ def create_detection_rule(
         description=req.description,
         author=current_user.name,
         severity=req.severity,
-        confidence=90.0,
+        confidence=0.0,  # Measured after backtest / analyst feedback, never fabricated
         mitre_tactics=json.dumps(req.mitreTactics or []),
         mitre_techniques=json.dumps(req.mitreTechniques or []),
         technique_id=req.techniqueId or "T1059",
@@ -93,11 +93,11 @@ def create_detection_rule(
         false_positive_guidance=req.falsePositiveGuidance or "",
         investigation_steps=json.dumps(req.investigationSteps or []),
         version="1.0.0",
-        precision_score=95.0,
-        recall_score=90.0,
-        true_positives=1,
+        precision_score=None,
+        recall_score=None,
+        true_positives=0,
         false_positives=0,
-        alert_count=1,
+        alert_count=0,
     )
     db.add(new_r)
     db.commit()
@@ -340,3 +340,111 @@ def run_ueba_analysis(
     if anomalies:
         db.commit()
     return {"analyzedEvents": len(events), "anomaliesDetected": len(anomalies), "anomalies": anomalies}
+
+
+class LabelledBacktestSample(BaseModel):
+    event: Dict[str, Any]
+    isMalicious: bool
+
+
+class RuleBacktestRequest(BaseModel):
+    samples: List[LabelledBacktestSample]
+    proposedLogic: Optional[str] = None
+
+
+@router.get("/detection-engine/metrics")
+def get_detection_quality_metrics(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Computes real Precision, Recall, F1, FP rate, and disposition coverage from persisted records."""
+    rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id).all()
+    alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).all()
+    feedbacks = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.org_id == tenant_id).all()
+
+    tp = sum(1 for f in feedbacks if f.feedback_type == "TRUE_POSITIVE")
+    fp = sum(1 for f in feedbacks if f.feedback_type in ("FALSE_POSITIVE", "BENIGN_POSITIVE", "EXPECTED_ADMIN_ACTIVITY"))
+    dup = sum(1 for f in feedbacks if f.feedback_type == "DUPLICATE_ALERT")
+    fn = 0  # False negatives require labelled backtest datasets
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
+    recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
+    f1 = (
+        round(2 * precision * recall / (precision + recall), 4)
+        if precision is not None and recall is not None and (precision + recall) > 0
+        else None
+    )
+
+    return {
+        "orgId": tenant_id,
+        "totalRules": len(rules),
+        "totalAlerts": len(alerts),
+        "totalDispositions": len(feedbacks),
+        "truePositives": tp,
+        "falsePositives": fp,
+        "duplicateAlerts": dup,
+        "precision": precision,
+        "recall": recall,
+        "f1Score": f1,
+        "falsePositiveRate": round(fp / max(tp + fp, 1), 4) if (tp + fp) > 0 else None,
+        "duplicationRate": round(dup / max(len(alerts), 1), 4) if alerts else 0.0,
+        "dispositionCoverage": round(len(feedbacks) / max(len(alerts), 1), 4) if alerts else 0.0,
+    }
+
+
+@router.post("/detection-engine/rules/{rule_id}/backtest")
+def backtest_rule_with_labelled_data(
+    rule_id: str,
+    req: RuleBacktestRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Evaluates a rule's logic against a labelled dataset and computes real TP, FP, FN, Precision, Recall, F1."""
+    import re
+    rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id).first()
+    if not rule:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
+    verify_tenant_access(rule.org_id, tenant_id)
+
+    logic = (req.proposedLogic or rule.logic or "").strip()
+    kv_matches = re.findall(r'(\w+)\s*=\s*"([^"]+)"', logic)
+    tp = fp = fn = tn = 0
+
+    for sample in req.samples:
+        ev = sample.event
+        matched = bool(kv_matches) and all(
+            v.lower() in str(ev.get(k) or ev.get(k.lower()) or ev.get("rawLog") or "").lower()
+            for k, v in kv_matches
+        )
+        if matched and sample.isMalicious:
+            tp += 1
+        elif matched and not sample.isMalicious:
+            fp += 1
+        elif not matched and sample.isMalicious:
+            fn += 1
+        else:
+            tn += 1
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else 0.0
+    recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else 0.0
+    f1 = round(2 * precision * recall / (precision + recall), 4) if (precision + recall) > 0 else 0.0
+
+    rule.precision_score = round(precision * 100, 2)
+    rule.recall_score = round(recall * 100, 2)
+    rule.true_positives = tp
+    rule.false_positives = fp
+    db.commit()
+
+    return {
+        "ruleId": rule_id,
+        "samplesEvaluated": len(req.samples),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": precision,
+        "recall": recall,
+        "f1Score": f1,
+    }

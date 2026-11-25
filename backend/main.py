@@ -35,19 +35,36 @@ from backend.api.routers.dfir import router as dfir_router
 from backend.api.routers.mitre import router as mitre_router
 from backend.api.routers.orchestrator import router as orchestrator_router
 from backend.api.routers.ingest import router as ingest_router
+from backend.api.routers.analyst_playbooks import router as analyst_playbooks_router
 
 
 class ConnectionManager:
     """Manages active authenticated WebSocket connections for tenant-isolated real-time SOC telemetry streaming."""
     def __init__(self):
         self.active_connections: dict[WebSocket, str] = {}
+        self.device_connections: dict[str, set[WebSocket]] = {}
 
-    async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK"):
+    async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK", device_id: str | None = None):
         await websocket.accept()
         self.active_connections[websocket] = org_id
+        if device_id:
+            self.device_connections.setdefault(device_id, set()).add(websocket)
 
     def disconnect(self, websocket: WebSocket):
         self.active_connections.pop(websocket, None)
+        for dev_id, sockets in list(self.device_connections.items()):
+            sockets.discard(websocket)
+            if not sockets:
+                self.device_connections.pop(dev_id, None)
+
+    async def disconnect_device(self, device_id: str, reason: str = "Device enrollment revoked"):
+        sockets = list(self.device_connections.pop(device_id, set()))
+        for ws in sockets:
+            self.active_connections.pop(ws, None)
+            try:
+                await ws.close(code=4003, reason=reason)
+            except Exception:
+                pass
 
     async def broadcast(self, message: dict, target_org_id: str | None = None):
         dead_connections = []
@@ -85,6 +102,19 @@ async def lifespan(app: FastAPI):
     # Startup: Initialize Database and Tables
     print("[CyberShark Core] Creating database schemas...")
     Base.metadata.create_all(bind=engine)
+    # Safely apply additive schema columns on existing SQLite databases
+    try:
+        from sqlalchemy import text, inspect
+        inspector = inspect(engine)
+        if "forwarders" in inspector.get_table_names():
+            cols = {c["name"] for c in inspector.get_columns("forwarders")}
+            with engine.begin() as conn:
+                if "revoked_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN revoked_at DATETIME"))
+                if "last_error" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_error VARCHAR(256)"))
+    except Exception as exc:
+        print(f"[CyberShark Core] Schema migration check note: {exc}")
     
     db = SessionLocal()
     try:
@@ -92,6 +122,17 @@ async def lifespan(app: FastAPI):
         seed_database(db)
     finally:
         db.close()
+
+    # Validate local/staging/production installer & server URL configuration at startup
+    try:
+        from backend.api.routers.forwarders import verify_installer_configuration
+        cfg_check = verify_installer_configuration()
+        if cfg_check["installerStatus"] != "INSTALLER_AVAILABLE":
+            print(f"[CyberShark Core] WARNING Installer Config ({cfg_check['installerStatus']}): {cfg_check['diagnostics']}")
+        else:
+            print(f"[CyberShark Core] Installer endpoint verified: {cfg_check['windowsInstallerUrl']}")
+    except Exception as exc:
+        print(f"[CyberShark Core] Installer config validation error: {exc}")
 
     # Event Store -> WebSocket broadcast hook
     loop = asyncio.get_event_loop()
@@ -187,6 +228,7 @@ app.include_router(dfir_router, prefix=settings.API_V1_STR)
 app.include_router(mitre_router, prefix=settings.API_V1_STR)
 app.include_router(orchestrator_router, prefix=settings.API_V1_STR)
 app.include_router(ingest_router, prefix=settings.API_V1_STR)
+app.include_router(analyst_playbooks_router, prefix=settings.API_V1_STR)
 
 
 # Real-time Telemetry WebSocket Endpoint (Authenticated & Tenant-Scoped)

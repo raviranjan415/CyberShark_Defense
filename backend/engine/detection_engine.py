@@ -24,6 +24,25 @@ class DetectionEngine:
         # Deduplication cache: rule_id + entity_key -> last_alert_epoch
         self._dedup_cache: Dict[str, float] = {}
         self.dedup_window_seconds = 180  # 3 minutes
+        # Governed suppression filters (approved by detection engineers only)
+        self._suppression_filters: List[Dict[str, str]] = []
+
+    def add_suppression_filter(self, rule_id: str, field: str, contains_value: str, org_id: str = "ORG-CYBERSHARK"):
+        with self.lock:
+            self._suppression_filters.append({
+                "rule_id": rule_id,
+                "field": field,
+                "value": contains_value.lower(),
+                "org_id": org_id,
+            })
+
+    def _is_suppressed(self, rule_id: str, event: Dict[str, Any], org_id: str) -> bool:
+        for sf in self._suppression_filters:
+            if sf["rule_id"] == rule_id and sf["org_id"] == org_id:
+                ev_val = str(event.get(sf["field"]) or event.get("rawLog") or "").lower()
+                if sf["value"] in ev_val:
+                    return True
+        return False
 
     def process_event(self, event: Dict[str, Any]):
         """Evaluate deterministic rules against a single incoming event."""
@@ -91,28 +110,60 @@ class DetectionEngine:
                     # Reset failure count after alert to avoid repeated alerts
                     self._auth_failures[source_ip] = []
 
-            # Rule 3: Suspicious Process Execution (PowerShell / Command line)
+            # Rule 3: Context-Aware Suspicious Process Execution (PowerShell / Command line)
+            # Evaluates command-line flags, parent process ancestry, and known benign admin activity
             high_risk_patterns = [
                 "-enc", "encodedcommand", "downloadstring", "invoke-expression",
-                "bypass", "iex ", "certutil -urlcache", "vssadmin delete shadows",
-                "whoami /priv", "mimikatz"
+                "iex ", "certutil -urlcache", "vssadmin delete shadows",
+                "whoami /priv", "mimikatz",
             ]
-            matched_pattern = next((pat for pat in high_risk_patterns if pat in raw_log or pat in event_type), None)
-            if matched_pattern:
+            benign_admin_markers = [
+                "get-winevent", "cybershark", "microsoft.powershell",
+                "windowsupdate", "sccm", "ansible-playbook",
+            ]
+            untrusted_parents = ["winword.exe", "excel.exe", "outlook.exe", "mshta.exe", "wscript.exe"]
+            parent_proc = (event.get("parentProcess") or event.get("parent_process") or "").lower()
+
+            matched_patterns = [pat for pat in high_risk_patterns if pat in raw_log or pat in event_type]
+            is_benign_admin = any(bm in raw_log for bm in benign_admin_markers) and not matched_patterns
+
+            proc_risk = 0
+            if "powershell" in raw_log or "powershell" in event_type:
+                proc_risk += 15
+            proc_risk += 45 * len(matched_patterns)
+            if any(sev_pat in matched_patterns for sev_pat in ("mimikatz", "vssadmin delete shadows")):
+                proc_risk += 35
+            elif any(sev_pat in matched_patterns for sev_pat in ("downloadstring", "invoke-expression", "encodedcommand", "-enc")):
+                proc_risk += 20
+            if "bypass" in raw_log and matched_patterns:
+                proc_risk += 20
+            if any(up in parent_proc for up in untrusted_parents):
+                proc_risk += 30
+            if is_benign_admin:
+                proc_risk = max(0, proc_risk - 30)
+
+            if proc_risk >= 55 and not self._is_suppressed("DET-PROC-001", event, org_id):
+                top_pat = matched_patterns[0] if matched_patterns else "suspicious_ancestry"
+                dyn_conf = min(98.0, float(proc_risk))
+                dyn_sev = "critical" if proc_risk >= 80 else "high"
                 self._trigger_alert(
                     rule_id="DET-PROC-001",
-                    title=f"Suspicious Process Execution Detected ({matched_pattern})",
-                    severity="critical",
+                    title=f"Context-Aware Suspicious Process Execution ({top_pat})",
+                    severity=dyn_sev,
                     category="Execution",
                     source=event.get("source", "EDR"),
                     host=host,
                     evidence_ids=[event_id],
-                    description=f"Host {host} executed suspicious command matching pattern '{matched_pattern}' by user {user}.",
+                    description=(
+                        f"Host {host} executed process matching risk score {proc_risk} "
+                        f"(patterns={matched_patterns}, parent='{parent_proc or 'unknown'}') by user {user}."
+                    ),
                     mitre_tactic="Execution",
                     mitre_technique="Command and Scripting Interpreter: PowerShell",
                     technique_id="T1059.001",
-                    entity_key=f"{host}:{matched_pattern}",
+                    entity_key=f"{host}:{top_pat}",
                     org_id=org_id,
+                    confidence_score=dyn_conf,
                 )
 
             # Rule 4: Network Port Scan Sweep
@@ -253,6 +304,7 @@ class DetectionEngine:
         technique_id: str,
         entity_key: str,
         org_id: str = "ORG-CYBERSHARK",
+        confidence_score: float = 80.0,
     ):
         now_epoch = datetime.datetime.now(datetime.timezone.utc).timestamp()
         dedup_key = f"{rule_id}:{entity_key}"
@@ -278,7 +330,7 @@ class DetectionEngine:
                 mitre_technique=mitre_technique,
                 technique_id=technique_id,
                 status="OPEN",
-                confidence_score=95.0,
+                confidence_score=confidence_score,
                 evidence_ids=json.dumps(evidence_ids),
                 description=description,
             )

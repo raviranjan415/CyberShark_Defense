@@ -8,15 +8,25 @@ from typing import Dict, List, Optional, Any, Tuple
 from collections import defaultdict
 import bisect
 
+VALID_SOURCE_TYPES = (
+    "ENDPOINT_FORWARDER",
+    "WEB_APPLICATION",
+    "SECURITY_CONNECTOR",
+    "CLOUD_INTEGRATION",
+    "AUTHORIZED_API",
+    "INTERNAL_PLATFORM_AUDIT",
+)
+
+
 class EventStore:
     """
     High-Performance, Thread-Safe In-Process Indexed Security Event Store.
     Provides sub-millisecond multi-field filtering, full-text token search,
     and time-window correlation across tens of thousands of security events.
     """
-    def __init__(self, max_events: int = 100000, persist_path: str = "./data/events.jsonl"):
+    def __init__(self, max_events: int = 100000, persist_path: Optional[str] = None):
         self.max_events = max_events
-        self.persist_path = persist_path
+        self.persist_path = persist_path or os.getenv("CYBERSHARK_EVENTS_PATH", "./data/events.jsonl")
         self.lock = threading.RLock()
         
         # Primary storage: id -> event dict
@@ -32,10 +42,14 @@ class EventStore:
             "destination_ip": defaultdict(set),
             "severity": defaultdict(set),
             "source": defaultdict(set),
+            "source_type": defaultdict(set),
             "event_type": defaultdict(set),
             "status": defaultdict(set),
             "org_id": defaultdict(set),
         }
+
+        # Dead-letter quarantine for malformed or schema-rejected events
+        self._quarantined_events: List[Dict[str, Any]] = []
         
         # Inverted token index for full-text search: token -> set of event_ids
         self._token_index: Dict[str, set] = defaultdict(set)
@@ -81,6 +95,42 @@ class EventStore:
         except Exception as e:
             print(f"[EventStore] Warning loading persisted events: {e}")
 
+    def validate_event_schema(self, event: Any) -> Tuple[bool, Optional[str]]:
+        """Validate minimum required telemetry schema before indexing."""
+        if not isinstance(event, dict):
+            return False, "Event payload must be a JSON object"
+        has_content = any(
+            isinstance(event.get(k), str) and event.get(k).strip()
+            for k in ("rawLog", "message", "eventType", "event_type", "title")
+        )
+        if not has_content:
+            return False, "Missing required telemetry payload (rawLog, message, or eventType)"
+        src_type = event.get("sourceType")
+        if src_type and src_type not in VALID_SOURCE_TYPES:
+            return False, f"Invalid sourceType '{src_type}'"
+        return True, None
+
+    def quarantine_event(self, event: Any, reason: str, org_id: str = "ORG-CYBERSHARK") -> Dict[str, Any]:
+        """Isolate malformed or rejected events into dead-letter quarantine."""
+        record = {
+            "quarantinedAt": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+            "orgId": org_id,
+            "reason": reason,
+            "rawPayload": event,
+        }
+        with self.lock:
+            self._quarantined_events.append(record)
+            if len(self._quarantined_events) > 1000:
+                self._quarantined_events.pop(0)
+        return record
+
+    def get_quarantined_events(self, org_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.lock:
+            items = self._quarantined_events
+            if org_id:
+                items = [q for q in items if q.get("orgId") == org_id]
+            return list(reversed(items[-limit:]))
+
     def _index_event_internal(self, event: Dict[str, Any], persist: bool = True):
         event_id = event["id"]
         
@@ -96,6 +146,17 @@ class EventStore:
         # Deduplication check
         if event_id in self._events:
             return self._events[event_id]
+
+        # Provenance & ingestion metadata defaults
+        if "ingestionTimestamp" not in event:
+            event["ingestionTimestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
+        if "validationStatus" not in event:
+            event["validationStatus"] = "VALID"
+        if "sourceType" not in event or not event["sourceType"]:
+            if event.get("forwarderId") or event.get("deviceId"):
+                event["sourceType"] = "ENDPOINT_FORWARDER"
+            else:
+                event["sourceType"] = "AUTHORIZED_API"
 
         # Calculate SHA-256 evidence hash if missing
         if "hashSha256" not in event or not event["hashSha256"]:
@@ -116,6 +177,8 @@ class EventStore:
                 val = event.get("sourceIp") or event.get("source_ip")
             elif field == "destination_ip":
                 val = event.get("destinationIp") or event.get("destination_ip")
+            elif field == "source_type":
+                val = event.get("sourceType") or event.get("source_type")
             elif field == "event_type":
                 val = event.get("eventType") or event.get("event_type")
             elif field == "org_id":
@@ -225,6 +288,7 @@ class EventStore:
         query: Optional[str] = None,
         severity: Optional[str] = None,
         source: Optional[str] = None,
+        source_type: Optional[str] = None,
         host: Optional[str] = None,
         user: Optional[str] = None,
         source_ip: Optional[str] = None,
@@ -267,6 +331,7 @@ class EventStore:
             # 2. Intersect indexed field values
             intersect(self._indexes["severity"], severity)
             intersect(self._indexes["source"], source)
+            intersect(self._indexes["source_type"], source_type)
             intersect(self._indexes["host"], host)
             intersect(self._indexes["user"], user)
             intersect(self._indexes["source_ip"], source_ip)
@@ -387,9 +452,9 @@ class EventStore:
                 "time_window_hours": time_window_hours,
                 "eps": eps,
                 "by_severity": dict(by_severity),
-                "by_event_type": dict(sorted(by_event_type.items(), key=lambda x: x[1], reverse=True)[:10]),
-                "by_source": dict(sorted(by_source.items(), key=lambda x: x[1], reverse=True)[:10]),
-                "by_host": dict(sorted(by_host.items(), key=lambda x: x[1], reverse=True)[:10]),
+                "by_event_type": dict(sorted(by_event_type.items(), key=lambda x: x[1], reverse=True)[:25]),
+                "by_source": dict(sorted(by_source.items(), key=lambda x: x[1], reverse=True)[:25]),
+                "by_host": dict(sorted(by_host.items(), key=lambda x: x[1], reverse=True)[:25]),
                 "timeline": timeline_buckets,
             }
 

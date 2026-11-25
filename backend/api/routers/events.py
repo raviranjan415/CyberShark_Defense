@@ -11,6 +11,7 @@ def get_events(
     query: Optional[str] = Query(None),
     severity: Optional[str] = Query(None),
     source: Optional[str] = Query(None),
+    sourceType: Optional[str] = Query(None),
     host: Optional[str] = Query(None),
     user: Optional[str] = Query(None),
     sourceIp: Optional[str] = Query(None),
@@ -25,6 +26,7 @@ def get_events(
         query=query,
         severity=severity,
         source=source,
+        source_type=sourceType,
         host=host,
         user=user,
         source_ip=sourceIp,
@@ -34,6 +36,17 @@ def get_events(
         limit=limit,
     )
     return {"events": events, "total": total}
+
+
+@router.get("/quarantine")
+def get_quarantined_events(
+    limit: int = Query(100, ge=1, le=500),
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Returns malformed or rejected events isolated in the ingestion dead-letter quarantine."""
+    items = event_store.get_quarantined_events(org_id=tenant_id, limit=limit)
+    return {"quarantined": items, "total": len(items)}
 
 @router.get("/stats")
 @router.get("/aggregations")

@@ -2,9 +2,11 @@ import os
 import psutil
 from typing import Dict, Any
 
+
 class SystemCollector:
     """
     Gathers endpoint resource utilization and diagnostic metrics for health reporting.
+    Never fabricates metrics on failure — returns status='unavailable' with error details.
     """
     @staticmethod
     def get_metrics() -> Dict[str, Any]:
@@ -13,13 +15,16 @@ class SystemCollector:
             mem = psutil.virtual_memory()
             disk = psutil.disk_usage(os.path.abspath("."))
             return {
+                "status": "available",
                 "cpuPercent": cpu_percent,
                 "memoryPercent": mem.percent,
                 "diskPercent": disk.percent,
             }
-        except Exception:
+        except Exception as exc:
             return {
-                "cpuPercent": 5.0,
-                "memoryPercent": 42.0,
-                "diskPercent": 35.0,
+                "status": "unavailable",
+                "error": f"Metric collection failed: {exc}",
+                "cpuPercent": None,
+                "memoryPercent": None,
+                "diskPercent": None,
             }

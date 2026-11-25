@@ -111,9 +111,9 @@ export const DashboardPage: React.FC = () => {
             <Activity className="w-3.5 h-3.5 text-cyan-400" />
           </div>
           <div className="text-lg font-bold font-mono text-slate-100">
-            {metrics ? formatNumber(metrics.totalEvents) : '28,543'}
+            {formatNumber(metrics?.totalEvents ?? 0)}
           </div>
-          <span className="text-[10px] text-emerald-400 font-mono mt-0.5">+1,420 / min</span>
+          <span className="text-[10px] text-slate-400 font-mono mt-0.5">Historical indexed total</span>
         </div>
 
         {/* Open Incidents */}
@@ -124,10 +124,10 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline gap-2">
             <span className="text-lg font-bold font-mono text-slate-100">
-              {metrics ? metrics.openIncidents : '8'}
+              {metrics?.openIncidents ?? 0}
             </span>
             <span className="text-[10px] font-mono font-bold text-red-400 bg-red-950/60 border border-red-800/80 px-1.5 py-0.2 rounded">
-              {metrics ? `${metrics.criticalIncidents} Critical` : '4 Critical'}
+              {`${metrics?.criticalIncidents ?? 0} Critical`}
             </span>
           </div>
           <Link to="/incidents" className="text-[10px] text-cyan-400 hover:underline font-mono mt-0.5">
@@ -142,9 +142,11 @@ export const DashboardPage: React.FC = () => {
             <ShieldAlert className="w-3.5 h-3.5 text-orange-400" />
           </div>
           <div className="text-lg font-bold font-mono text-orange-300">
-            {metrics ? metrics.criticalAlerts : '23'}
+            {metrics?.criticalAlerts ?? 0}
           </div>
-          <span className="text-[10px] text-slate-400 font-mono mt-0.5">3 require SOAR</span>
+          <span className="text-[10px] text-slate-400 font-mono mt-0.5">
+            {metrics?.pendingApprovals ?? 0} pending SOAR
+          </span>
         </div>
 
         {/* Assets Monitored */}
@@ -154,9 +156,11 @@ export const DashboardPage: React.FC = () => {
             <Server className="w-3.5 h-3.5 text-indigo-400" />
           </div>
           <div className="text-lg font-bold font-mono text-slate-100">
-            {metrics ? metrics.monitoredAssets : '247'}
+            {metrics?.monitoredAssets ?? 0}
           </div>
-          <span className="text-[10px] text-emerald-400 font-mono mt-0.5">100% Agent Healthy</span>
+          <span className="text-[10px] text-slate-400 font-mono mt-0.5">
+            {metrics?.healthyAssets ?? 0} online
+          </span>
         </div>
 
         {/* Events Per Second */}
@@ -166,9 +170,9 @@ export const DashboardPage: React.FC = () => {
             <Radio className="w-3.5 h-3.5 text-cyan-400 live-indicator" />
           </div>
           <div className="text-lg font-bold font-mono text-cyan-400">
-            {formatEps(currentEps)}
+            {formatEps(metrics?.eventsPerSecond ?? currentEps ?? 0)}
           </div>
-          <span className="text-[10px] text-cyan-400/70 font-mono mt-0.5">Ingestion Peak 34.1k</span>
+          <span className="text-[10px] text-cyan-400/70 font-mono mt-0.5">Rolling live rate</span>
         </div>
 
         {/* Evidence Trust */}
@@ -179,7 +183,7 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline gap-1">
             <span className="text-lg font-bold font-mono text-emerald-400">
-              {metrics ? metrics.averageEvidenceTrust : '87'}
+              {metrics?.averageEvidenceTrust ?? 0}
             </span>
             <span className="text-xs font-mono text-slate-500">/100</span>
           </div>
@@ -214,7 +218,7 @@ export const DashboardPage: React.FC = () => {
                 to="/incidents"
                 className="text-xs text-cyan-400 hover:underline font-mono flex items-center gap-1"
               >
-                <span>All Incidents ({incidents?.length || 8})</span>
+                <span>All Incidents ({incidents?.length ?? 0})</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </Link>
             }

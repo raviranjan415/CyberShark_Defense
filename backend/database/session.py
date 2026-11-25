@@ -17,6 +17,22 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
 
+def ensure_schema_columns(target_engine=engine):
+    """Safely apply additive columns to existing SQLite databases."""
+    try:
+        from sqlalchemy import text, inspect
+        inspector = inspect(target_engine)
+        if "forwarders" in inspector.get_table_names():
+            cols = {c["name"] for c in inspector.get_columns("forwarders")}
+            with target_engine.begin() as conn:
+                if "revoked_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN revoked_at DATETIME"))
+                if "last_error" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_error VARCHAR(256)"))
+    except Exception as exc:
+        print(f"[CyberShark DB] Schema column check note: {exc}")
+
+
 def get_db():
     """FastAPI dependency for yielding database session."""
     db = SessionLocal()

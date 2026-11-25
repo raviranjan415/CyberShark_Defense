@@ -478,6 +478,7 @@ export interface DashboardMetrics {
   criticalIncidents: number;
   criticalAlerts: number;
   monitoredAssets: number;
+  healthyAssets?: number;
   eventsPerSecond: number;
   averageEvidenceTrust: number;
   activeThreatActors: number;

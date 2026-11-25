@@ -306,3 +306,26 @@ def export_search_results(
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename=cybershark_search_{int(datetime.datetime.now().timestamp())}.csv"}
     )
+
+
+@router.get("/handbook.pdf")
+def download_csql_pdf_handbook(current_user: UserModel = Depends(require_permission("SEARCH"))):
+    """Generates and downloads the official CyberShark Search Language (CSQL) PDF Handbook."""
+    from backend.api.routers.analyst_playbooks import render_minimal_pdf
+    lines = [
+        "Version: CSQL-v2.0 (Formal Lexer + Boolean AST Engine)",
+        "Supported Commands: search, where, fields, table, stats, sort, head, limit, tail, dedup, timechart, eval, rename, lookup",
+        "Boolean Operators: AND, OR, NOT, Parentheses (...), exists(field), missing(field)",
+        "Comparison Operators: =, ==, !=, >, <, >=, <=, contains, regex",
+        "Stats Functions: count, sum(field), avg(field), min(field), max(field), dc(field)",
+        "Examples:",
+        "  1. search severity=\"critical\" AND (host=\"WEB-SRV-01\" OR host=\"DESKTOP-001\")",
+        "  2. search eventType contains \"fail\" earliest=-1h | stats count by sourceIp | sort -count",
+        "  3. search exists(sourceIp) AND NOT severity=\"info\" | dedup host | head 20",
+    ]
+    pdf_bytes = render_minimal_pdf("CyberShark Search Language (CSQL) Handbook", lines)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=CyberShark_CSQL_Handbook.pdf"},
+    )

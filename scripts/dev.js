@@ -27,10 +27,12 @@ console.log('\x1b[36m========================================================\x1
 console.log(`\x1b[34m[*] Python Executable:\x1b[0m  ${pyPath}`);
 console.log(`\x1b[34m[*] Project Directory:\x1b[0m  ${projectRoot}`);
 
-// 2. Start FastAPI Backend Gateway on port 8080 (shell: false prevents path space splitting)
-console.log('\x1b[35m[*] Starting FastAPI Gateway on http://127.0.0.1:8080...\x1b[0m');
+// 2. Start FastAPI Backend Gateway on configured host/port (defaults to 127.0.0.1:8080 for local dev)
+const backendHost = process.env.CYBERSHARK_BACKEND_HOST || '127.0.0.1';
+const backendPort = process.env.CYBERSHARK_BACKEND_PORT || '8080';
+console.log(`\x1b[35m[*] Starting FastAPI Gateway on http://${backendHost}:${backendPort}...\x1b[0m`);
 
-const backendArgs = ['-m', 'uvicorn', 'backend.main:app', '--host', '0.0.0.0', '--port', '8080', '--reload', '--reload-dir', 'backend'];
+const backendArgs = ['-m', 'uvicorn', 'backend.main:app', '--host', backendHost, '--port', backendPort, '--reload', '--reload-dir', 'backend'];
 
 const backend = spawn(pyPath, backendArgs, {
   cwd: projectRoot,
