@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import AssetModel, UserModel
-from backend.api.deps import get_current_user, require_permission
+from backend.api.deps import get_current_user, require_permission, get_current_tenant_id, verify_tenant_access
 from backend.engine.audit_logger import log_audit_event
 
 router = APIRouter(prefix="/assets", tags=["Monitored Assets & Devices"])
@@ -32,18 +32,95 @@ class UpdateAssetRequest(BaseModel):
     tags: Optional[List[str]] = None
 
 @router.get("")
-def get_assets(db: Session = Depends(get_db)):
-    assets = db.query(AssetModel).all()
+def get_assets(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    assets = db.query(AssetModel).filter(AssetModel.org_id == tenant_id).all()
     return [a.to_dict() for a in assets]
 
 @router.get("/{asset_id}")
-def get_asset_by_id(asset_id: str, db: Session = Depends(get_db)):
+def get_asset_by_id(
+    asset_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     asset = db.query(AssetModel).filter(
         (AssetModel.id == asset_id) | (AssetModel.hostname == asset_id)
     ).first()
     if not asset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+    verify_tenant_access(asset.org_id, tenant_id)
     return asset.to_dict()
+
+
+@router.post("/{asset_id}/sca")
+def run_security_configuration_assessment(
+    asset_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Security Configuration Assessment (SCA): evaluates CIS/hardening baseline checks against asset posture."""
+    asset = db.query(AssetModel).filter(
+        (AssetModel.id == asset_id) | (AssetModel.hostname == asset_id)
+    ).first()
+    if not asset:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+    verify_tenant_access(asset.org_id, tenant_id)
+
+    raw_open_ports = json.loads(asset.open_ports or "[]")
+    open_ports = [p.get("port") if isinstance(p, dict) else p for p in raw_open_ports]
+    insecure_ports = {21: "FTP", 23: "Telnet", 445: "SMB Exposed", 3389: "RDP Exposed"}
+    checks = [
+        {
+            "checkId": "CIS-NET-01",
+            "title": "Disable insecure cleartext services (Telnet/23, FTP/21)",
+            "passed": not any(p in open_ports for p in (21, 23)),
+            "severity": "HIGH",
+        },
+        {
+            "checkId": "CIS-NET-02",
+            "title": "Restrict administrative remote access ports (RDP/3389, SMB/445)",
+            "passed": not any(p in open_ports for p in (445, 3389)),
+            "severity": "MEDIUM",
+        },
+        {
+            "checkId": "CIS-TEL-01",
+            "title": "Endpoint telemetry trust score >= 80",
+            "passed": (asset.evidence_trust_score or 0) >= 80,
+            "severity": "HIGH",
+        },
+        {
+            "checkId": "CIS-STAT-01",
+            "title": "Endpoint operational status healthy (ONLINE)",
+            "passed": (asset.status or "").upper() == "ONLINE",
+            "severity": "MEDIUM",
+        },
+    ]
+    passed_count = sum(1 for c in checks if c["passed"])
+    score = round((passed_count / len(checks)) * 100, 1)
+    log_audit_event(
+        db=db,
+        actor=current_user.name,
+        actor_role=current_user.role,
+        action="ASSET_SCA_EXECUTED",
+        entity_type="ASSET",
+        entity_id=asset.id,
+        metadata={"score": score, "passed": passed_count, "total": len(checks)},
+    )
+    return {
+        "assetId": asset.id,
+        "hostname": asset.hostname,
+        "framework": "CyberShark CIS-Aligned Baseline v1.0",
+        "complianceScore": score,
+        "passedChecks": passed_count,
+        "totalChecks": len(checks),
+        "checks": checks,
+        "failedPortsDetected": [f"{p} ({insecure_ports[p]})" for p in open_ports if p in insecure_ports],
+    }
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_asset(
@@ -229,3 +306,70 @@ def update_asset(
         print(f"[Assets] Audit log error: {e}")
 
     return asset.to_dict()
+
+
+@router.post("/{asset_id}/sca")
+def run_security_configuration_assessment(
+    asset_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Security Configuration Assessment (SCA): evaluates CIS/hardening baseline checks against asset posture."""
+    asset = db.query(AssetModel).filter(
+        (AssetModel.id == asset_id) | (AssetModel.hostname == asset_id)
+    ).first()
+    if not asset:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+    verify_tenant_access(asset.org_id, tenant_id)
+
+    raw_open_ports = json.loads(asset.open_ports or "[]")
+    open_ports = [p.get("port") if isinstance(p, dict) else p for p in raw_open_ports]
+    insecure_ports = {21: "FTP", 23: "Telnet", 445: "SMB Exposed", 3389: "RDP Exposed"}
+    checks = [
+        {
+            "checkId": "CIS-NET-01",
+            "title": "Disable insecure cleartext services (Telnet/23, FTP/21)",
+            "passed": not any(p in open_ports for p in (21, 23)),
+            "severity": "HIGH",
+        },
+        {
+            "checkId": "CIS-NET-02",
+            "title": "Restrict administrative remote access ports (RDP/3389, SMB/445)",
+            "passed": not any(p in open_ports for p in (445, 3389)),
+            "severity": "MEDIUM",
+        },
+        {
+            "checkId": "CIS-TEL-01",
+            "title": "Endpoint telemetry trust score >= 80",
+            "passed": (asset.evidence_trust_score or 0) >= 80,
+            "severity": "HIGH",
+        },
+        {
+            "checkId": "CIS-STAT-01",
+            "title": "Endpoint operational status healthy (ONLINE)",
+            "passed": (asset.status or "").upper() == "ONLINE",
+            "severity": "MEDIUM",
+        },
+    ]
+    passed_count = sum(1 for c in checks if c["passed"])
+    score = round((passed_count / len(checks)) * 100, 1)
+    log_audit_event(
+        db=db,
+        actor=current_user.name,
+        actor_role=current_user.role,
+        action="ASSET_SCA_EXECUTED",
+        entity_type="ASSET",
+        entity_id=asset.id,
+        metadata={"score": score, "passed": passed_count, "total": len(checks)},
+    )
+    return {
+        "assetId": asset.id,
+        "hostname": asset.hostname,
+        "framework": "CyberShark CIS-Aligned Baseline v1.0",
+        "complianceScore": score,
+        "passedChecks": passed_count,
+        "totalChecks": len(checks),
+        "checks": checks,
+        "failedPortsDetected": [f"{p} ({insecure_ports[p]})" for p in open_ports if p in insecure_ports],
+    }

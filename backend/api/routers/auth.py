@@ -157,6 +157,15 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 detail="Invalid credentials",
             )
 
+        # 5B. Enforce RFC 6238 TOTP MFA if enabled on user account
+        if user.mfa_enabled and user.mfa_secret:
+            if not creds.mfaCode or not _verify_totp(user.mfa_secret, creds.mfaCode):
+                record_failed_login(client_ip)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Valid MFA authenticator code required",
+                )
+
         # 6. Reset failed attempts on success
         record_successful_login(client_ip)
         user.failed_login_attempts = 0
@@ -489,3 +498,131 @@ def bootstrap_admin(req: BootstrapAdminRequest, db: Session = Depends(get_db)):
     db.add(admin_user)
     db.commit()
     return {"success": True, "message": "First administrator successfully created."}
+
+def _generate_totp_secret() -> str:
+    import base64
+    import secrets
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+def _compute_totp(secret: str, counter: int) -> str:
+    import base64
+    import hmac
+    import struct
+    padded = secret + "=" * ((8 - len(secret) % 8) % 8)
+    key = base64.b32decode(padded.upper())
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{code % 1000000:06d}"
+
+def _verify_totp(secret: str, code: str, window: int = 1) -> bool:
+    import time
+    if not code or not code.isdigit():
+        return False
+    now_step = int(time.time() // 30)
+    return any(_compute_totp(secret, now_step + delta) == code.strip() for delta in range(-window, window + 1))
+
+class MFACodeRequest(BaseModel):
+    code: str
+
+@router.post("/mfa/setup")
+def setup_mfa(current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
+    secret = _generate_totp_secret()
+    current_user.mfa_secret = secret
+    db.commit()
+    return {
+        "secret": secret,
+        "otpauthUrl": f"otpauth://totp/CyberShark:{current_user.email}?secret={secret}&issuer=CyberSharkDefense",
+    }
+
+@router.post("/mfa/enable")
+def enable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not current_user.mfa_secret or not _verify_totp(current_user.mfa_secret, req.code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
+    current_user.mfa_enabled = True
+    db.commit()
+    return {"mfaEnabled": True}
+
+@router.post("/mfa/disable")
+def disable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not current_user.mfa_secret or not _verify_totp(current_user.mfa_secret, req.code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
+    current_user.mfa_enabled = False
+    current_user.mfa_secret = None
+    db.commit()
+    return {"mfaEnabled": False}
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str
+    scopes: Optional[List[str]] = ["INGEST_EVENTS"]
+    expiresInDays: Optional[int] = 90
+
+
+@router.get("/api-keys")
+def list_api_keys(
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from backend.database.models import ApiKeyModel
+    from backend.api.deps import ROLE_PERMISSIONS
+    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
+    keys = db.query(ApiKeyModel).filter(ApiKeyModel.org_id == current_user.org_id).all()
+    return [k.to_dict() for k in keys]
+
+
+@router.post("/api-keys", status_code=status.HTTP_201_CREATED)
+def create_api_key(
+    req: ApiKeyCreateRequest,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    import secrets
+    from backend.database.models import ApiKeyModel
+    from backend.api.deps import ROLE_PERMISSIONS
+    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
+
+    raw_secret = f"csds_key_{secrets.token_hex(24)}"
+    key_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+    key_id = f"KEY-{uuid.uuid4().hex[:8].upper()}"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    exp = now + datetime.timedelta(days=req.expiresInDays) if req.expiresInDays else None
+
+    rec = ApiKeyModel(
+        id=key_id,
+        org_id=current_user.org_id,
+        name=req.name.strip(),
+        key_prefix=raw_secret[:15],
+        key_hash=key_hash,
+        scopes=json.dumps(req.scopes or ["INGEST_EVENTS"]),
+        created_by=current_user.id,
+        is_revoked=False,
+        expires_at=exp,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    data = rec.to_dict()
+    data["apiKey"] = raw_secret
+    return data
+
+
+@router.delete("/api-keys/{key_id}")
+def revoke_api_key(
+    key_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from backend.database.models import ApiKeyModel
+    from backend.api.deps import ROLE_PERMISSIONS
+    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
+    rec = db.query(ApiKeyModel).filter(ApiKeyModel.id == key_id, ApiKeyModel.org_id == current_user.org_id).first()
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found")
+    rec.is_revoked = True
+    db.commit()
+    return {"revoked": True, "id": key_id}

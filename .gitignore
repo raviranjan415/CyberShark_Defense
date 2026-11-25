@@ -23,6 +23,9 @@ htmlcov/
 cybershark.db
 forwarder_buffer/
 data/*.db
+data/*.fwd_offset
+archives/
+backups/
 
 # Environment variables & secrets
 .env

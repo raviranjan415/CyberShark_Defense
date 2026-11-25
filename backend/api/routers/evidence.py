@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import EvidenceModel, IncidentModel, AssetModel, UserModel
-from backend.api.deps import get_current_user
+from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access
 from backend.dfir.evidence_service import evidence_service
 from backend.dfir.graph_service import evidence_graph_service
 
@@ -44,8 +44,12 @@ class ExportManifestRequest(BaseModel):
     evidenceIds: List[str]
 
 @router.get("")
-def get_evidence(db: Session = Depends(get_db)):
-    items = db.query(EvidenceModel).all()
+def get_evidence(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    items = db.query(EvidenceModel).filter(EvidenceModel.org_id == tenant_id).all()
     return [i.to_dict() for i in items]
 
 @router.post("")
@@ -75,15 +79,17 @@ def get_evidence_graph(
     caseId: Optional[str] = None,
     minConfidence: float = 0.0,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Returns the evidence-grounded entity graph."""
     if caseId:
-        return evidence_graph_service.build_case_graph(db, "ORG-CYBERSHARK", caseId, minConfidence)
+        return evidence_graph_service.build_case_graph(db, tenant_id, caseId, minConfidence)
 
-    # Global synthesis
-    evidence_items = db.query(EvidenceModel).all()
-    assets = db.query(AssetModel).all()
-    incidents = db.query(IncidentModel).all()
+    # Global synthesis (tenant-scoped)
+    evidence_items = db.query(EvidenceModel).filter(EvidenceModel.org_id == tenant_id).all()
+    assets = db.query(AssetModel).filter(AssetModel.org_id == tenant_id).all()
+    incidents = db.query(IncidentModel).filter(IncidentModel.org_id == tenant_id).all()
 
     nodes = []
     links = []
@@ -138,10 +144,16 @@ def get_evidence_graph(
     return {"nodes": nodes, "links": links, "totalNodes": len(nodes), "totalLinks": len(links)}
 
 @router.get("/{evidence_id}")
-def get_evidence_by_id(evidence_id: str, db: Session = Depends(get_db)):
+def get_evidence_by_id(
+    evidence_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id).first()
     if not ev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence item not found")
+    verify_tenant_access(ev.org_id, tenant_id)
     return ev.to_dict()
 
 @router.post("/{evidence_id}/verify")

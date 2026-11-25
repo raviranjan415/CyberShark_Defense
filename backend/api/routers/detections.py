@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import DetectionRuleModel, AlertModel, ModelFeedbackModel, UserModel
-from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access
+from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access, require_permission
 from backend.engine.csql_engine import csql_engine
 
 router = APIRouter(tags=["Detections & Detection Engineering"])
@@ -44,8 +44,6 @@ def get_alerts(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).order_by(AlertModel.timestamp.desc()).all()
-    if not alerts:
-        alerts = db.query(AlertModel).filter(AlertModel.org_id == "ORG-CYBERSHARK").order_by(AlertModel.timestamp.desc()).all()
     return [a.to_dict() for a in alerts]
 
 @router.get("/alerts/{alert_id}")
@@ -67,15 +65,13 @@ def get_detection_rules(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id).all()
-    if not rules:
-        rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == "ORG-CYBERSHARK").all()
     return [r.to_dict() for r in rules]
 
 @router.post("/detection-engine/rules")
 def create_detection_rule(
     req: RuleCreateRequest,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     rid = f"DET-{uuid.uuid4().hex[:6].upper()}"
@@ -265,3 +261,82 @@ def apply_proposal(
     proposal.status = "APPLIED"
     db.commit()
     return {"success": True, "status": "APPLIED", "message": "Rule modification deployed to detection pipeline."}
+
+
+@router.get("/detection-engine/entity-risk")
+def get_entity_risk_scores(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Risk-Based Alerting (RBA): aggregates risk points per entity across alerts and updates AssetModel."""
+    from collections import defaultdict
+    from backend.database.models import AssetModel
+    weights = {"critical": 40, "high": 25, "medium": 10, "low": 5, "info": 1}
+    alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id, AlertModel.status == "OPEN").all()
+    entity_scores = defaultdict(lambda: {"riskPoints": 0, "alertCount": 0, "techniques": set()})
+    for a in alerts:
+        host = a.asset_hostname or "unknown"
+        entity_scores[host]["riskPoints"] += weights.get((a.severity or "info").lower(), 5)
+        entity_scores[host]["alertCount"] += 1
+        if a.technique_id:
+            entity_scores[host]["techniques"].add(a.technique_id)
+
+    results = []
+    for host, info in sorted(entity_scores.items(), key=lambda kv: kv[1]["riskPoints"], reverse=True):
+        score = min(100.0, float(info["riskPoints"]))
+        asset = db.query(AssetModel).filter(AssetModel.org_id == tenant_id, AssetModel.hostname == host).first()
+        if asset:
+            asset.risk_score = score
+        results.append({
+            "entity": host,
+            "riskScore": score,
+            "openAlertCount": info["alertCount"],
+            "mitreTechniques": sorted(info["techniques"]),
+        })
+    db.commit()
+    return {"orgId": tenant_id, "entities": results}
+
+
+@router.post("/detection-engine/ueba/analyze")
+def run_ueba_analysis(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """UEBA Behavioral Anomaly Detector: detects users logging in from previously unseen source IPs."""
+    from collections import defaultdict
+    from backend.engine.event_store import event_store
+    events, _ = event_store.query_events(org_id=tenant_id, limit=500)
+    user_ips = defaultdict(list)
+    anomalies = []
+    for ev in reversed(events):  # chronological order
+        etype = (ev.get("eventType") or "").lower()
+        user = ev.get("user")
+        src_ip = ev.get("sourceIp") or ev.get("source_ip")
+        if not user or not src_ip or user in ("SYSTEM", "unknown"):
+            continue
+        if "login" in etype or "auth" in etype or "ssh" in etype:
+            if user_ips[user] and src_ip not in user_ips[user]:
+                alert_id = f"ALT-UEBA-{uuid.uuid4().hex[:6].upper()}"
+                db.add(AlertModel(
+                    id=alert_id,
+                    org_id=tenant_id,
+                    title=f"UEBA Behavioral Anomaly: Unseen Source IP {src_ip} for User {user}",
+                    severity="high",
+                    category="UEBA Anomaly",
+                    source="UEBA Engine",
+                    asset_hostname=ev.get("host", "unknown"),
+                    mitre_tactic="Initial Access",
+                    mitre_technique="Valid Accounts",
+                    technique_id="T1078",
+                    status="OPEN",
+                    confidence_score=86.0,
+                    evidence_ids=json.dumps([ev.get("id")]),
+                    description=f"User '{user}' authenticated from unseen IP {src_ip} (baseline IPs: {sorted(set(user_ips[user]))}).",
+                ))
+                anomalies.append({"alertId": alert_id, "user": user, "unseenIp": src_ip, "eventId": ev.get("id")})
+            user_ips[user].append(src_ip)
+    if anomalies:
+        db.commit()
+    return {"analyzedEvents": len(events), "anomaliesDetected": len(anomalies), "anomalies": anomalies}

@@ -148,7 +148,7 @@ def test_full_25_step_enterprise_siem_workflow():
         # STEP 15: Forwarder heartbeat and telemetry check
         fwd = db.query(ForwarderModel).filter(ForwarderModel.org_id == "ORG-CYBERSHARK").first()
         assert fwd is not None
-        hb_res = client.post("/api/v1/forwarders/heartbeat", json={"forwarderId": fwd.id, "eventsDelivered": 1500})
+        hb_res = client.post("/api/v1/forwarders/heartbeat", json={"forwarderId": fwd.id, "eventsDelivered": 1500}, headers=admin_headers)
         assert hb_res.status_code == 200, f"Step 15 Failed: {hb_res.text}"
 
         # STEP 16: Assets & Vulnerabilities: view monitored endpoints and CVE risk scores

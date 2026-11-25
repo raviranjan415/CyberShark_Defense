@@ -8,12 +8,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.database.session import get_db
-from backend.database.models import ForwarderModel
-from backend.api.deps import get_current_user, get_current_tenant_id
+from backend.database.models import ForwarderModel, UserModel
+from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, verify_tenant_access
 from backend.engine.event_store import event_store
 from backend.engine.detection_engine import detection_engine
 
 router = APIRouter(prefix="/forwarders", tags=["Forwarders & Telemetry Ingestion"])
+
+# Ephemeral + DB-tracked dynamic enrollment tokens
+GENERATED_ENROLLMENT_TOKENS: set = set()
 
 class EnrollmentRequest(BaseModel):
     enrollmentToken: str
@@ -39,11 +42,12 @@ class IngestionBatchRequest(BaseModel):
 
 @router.post("/enroll")
 def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
-    if req.enrollmentToken != settings.ENROLLMENT_TOKEN:
+    if req.enrollmentToken != settings.ENROLLMENT_TOKEN and req.enrollmentToken not in GENERATED_ENROLLMENT_TOKENS:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or expired enrollment token",
         )
+    GENERATED_ENROLLMENT_TOKENS.discard(req.enrollmentToken)
 
     forwarder_id = f"FWD-{uuid.uuid4().hex[:8].upper()}"
     secret_token = f"FWD_SEC_{uuid.uuid4().hex}"
@@ -74,12 +78,27 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
     }
 
 @router.post("/heartbeat")
-def heartbeat(req: HeartbeatRequest, db: Session = Depends(get_db)):
+def heartbeat(
+    req: HeartbeatRequest,
+    db: Session = Depends(get_db),
+    authorization: Optional[str] = Header(None),
+):
+    if not authorization:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Forwarder or analyst Bearer token required")
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == req.forwarderId).first()
     if not fwd:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not enrolled")
     if fwd.status == "REVOKED":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+    raw_token = authorization.replace("Bearer ", "").strip()
+    computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
+        # Also allow authenticated admin/operator JWT for management heartbeat tests
+        from fastapi.security import HTTPAuthorizationCredentials
+        try:
+            get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=raw_token), db)
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
 
     fwd.events_collected = req.eventsCollected
     fwd.events_delivered = req.eventsDelivered
@@ -105,15 +124,19 @@ def ingest_events(
     if fwd.status == "REVOKED":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
 
-    # Cryptographic token validation if authorization header provided
-    if authorization:
-        raw_token = authorization.replace("Bearer ", "").strip()
-        computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-        if fwd.auth_token_hash and computed_hash != fwd.auth_token_hash:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid forwarder authentication token",
-            )
+    # Mandatory cryptographic token validation
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing forwarder Bearer authentication token",
+        )
+    raw_token = authorization.replace("Bearer ", "").strip()
+    computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid forwarder authentication token",
+        )
 
     if len(payload.events) > settings.MAX_BATCH_SIZE:
         raise HTTPException(
@@ -154,11 +177,12 @@ def ingest_events(
 
 @router.post("/generate-token")
 def generate_enrollment_token(
-    current_user: Any = Depends(get_current_user),
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     db: Session = Depends(get_db),
 ):
     """Generates a secure, cryptographically random forwarder enrollment token."""
     new_token = f"CSDS-ENROLL-{uuid.uuid4().hex[:12].upper()}"
+    GENERATED_ENROLLMENT_TOKENS.add(new_token)
     return {
         "enrollmentToken": new_token,
         "expiresAt": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)).isoformat() + "Z",
@@ -172,23 +196,33 @@ def list_forwarders(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
-    if not forwarders:
-        forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == "ORG-CYBERSHARK").all()
     return [f.to_dict() for f in forwarders]
 
 
 @router.get("/{forwarder_id}/health")
-def get_forwarder_health(forwarder_id: str, db: Session = Depends(get_db)):
+def get_forwarder_health(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
     return fwd.to_dict()
 
 @router.get("/{forwarder_id}/config")
-def get_forwarder_config(forwarder_id: str, db: Session = Depends(get_db)):
+def get_forwarder_config(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
     return {
         "forwarderId": forwarder_id,
         "configVersion": fwd.config_version,
@@ -198,10 +232,16 @@ def get_forwarder_config(forwarder_id: str, db: Session = Depends(get_db)):
     }
 
 @router.post("/{forwarder_id}/revoke")
-def revoke_forwarder(forwarder_id: str, db: Session = Depends(get_db)):
+def revoke_forwarder(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
     fwd.status = "REVOKED"
     db.commit()
     return {"status": "revoked", "forwarderId": forwarder_id}

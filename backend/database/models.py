@@ -1396,3 +1396,58 @@ class ChainOfCustodyEntryModel(Base):
             "notes": self.notes or "",
             "timestamp": self.timestamp.isoformat() if self.timestamp else None,
         }
+
+
+class ApiKeyModel(Base):
+    __tablename__ = "api_keys"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(128), nullable=False)
+    key_prefix = Column(String(32), nullable=False)
+    key_hash = Column(String(128), nullable=False, unique=True, index=True)
+    scopes = Column(Text, default='["INGEST_EVENTS"]')
+    created_by = Column(String(128), nullable=False)
+    is_revoked = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "keyPrefix": self.key_prefix,
+            "scopes": json.loads(self.scopes or "[]"),
+            "createdBy": self.created_by,
+            "isRevoked": self.is_revoked,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "lastUsedAt": self.last_used_at.isoformat() if self.last_used_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class SearchHistoryModel(Base):
+    __tablename__ = "search_history"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    user_id = Column(String(64), nullable=False, index=True)
+    mode = Column(String(32), default="CSQL")
+    query = Column(Text, nullable=False)
+    result_count = Column(Integer, default=0)
+    execution_time_ms = Column(Float, default=0.0)
+    executed_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "userId": self.user_id,
+            "mode": self.mode,
+            "query": self.query,
+            "resultCount": self.result_count,
+            "executionTimeMs": self.execution_time_ms,
+            "executedAt": self.executed_at.isoformat() if self.executed_at else None,
+        }

@@ -34,6 +34,7 @@ class EventStore:
             "source": defaultdict(set),
             "event_type": defaultdict(set),
             "status": defaultdict(set),
+            "org_id": defaultdict(set),
         }
         
         # Inverted token index for full-text search: token -> set of event_ids
@@ -117,6 +118,8 @@ class EventStore:
                 val = event.get("destinationIp") or event.get("destination_ip")
             elif field == "event_type":
                 val = event.get("eventType") or event.get("event_type")
+            elif field == "org_id":
+                val = event.get("orgId") or event.get("org_id") or "ORG-CYBERSHARK"
             else:
                 val = event.get(field)
 
@@ -227,6 +230,7 @@ class EventStore:
         source_ip: Optional[str] = None,
         destination_ip: Optional[str] = None,
         event_type: Optional[str] = None,
+        org_id: Optional[str] = None,
         start_epoch: Optional[float] = None,
         end_epoch: Optional[float] = None,
         page: int = 1,
@@ -268,6 +272,8 @@ class EventStore:
             intersect(self._indexes["source_ip"], source_ip)
             intersect(self._indexes["destination_ip"], destination_ip)
             intersect(self._indexes["event_type"], event_type)
+            if org_id:
+                intersect(self._indexes["org_id"], org_id)
 
             # 3. Full-text search
             if query:
@@ -303,7 +309,7 @@ class EventStore:
         return results
 
 
-    def get_aggregations(self, time_window_hours: int = 24) -> Dict[str, Any]:
+    def get_aggregations(self, time_window_hours: int = 24, org_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Compute statistical aggregations: count by severity, event_type, source, host,
         and timeline histogram buckets.
@@ -315,6 +321,10 @@ class EventStore:
             # Fetch events in time window using bisect
             start_idx = bisect.bisect_left(self._timeline, (start_epoch, ""))
             window_event_ids = [self._timeline[i][1] for i in range(start_idx, len(self._timeline))]
+            if org_id:
+                org_key = org_id.lower().strip()
+                org_ids = self._indexes["org_id"].get(org_key, set())
+                window_event_ids = [eid for eid in window_event_ids if eid in org_ids]
             
             by_severity = defaultdict(int)
             by_event_type = defaultdict(int)

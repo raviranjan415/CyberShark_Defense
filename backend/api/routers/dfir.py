@@ -36,7 +36,7 @@ class CreateReportRequest(BaseModel):
     recommendedActions: Optional[List[str]] = None
 
 @router.get("/adapters")
-def list_adapters():
+def list_adapters(current_user: UserModel = Depends(get_current_user)):
     """Lists all verified, production-ready forensic integration adapters."""
     return AdapterRegistry.list_all()
 

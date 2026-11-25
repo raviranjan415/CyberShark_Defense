@@ -4,7 +4,7 @@ import threading
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
 from backend.database.session import SessionLocal
-from backend.database.models import AlertModel, IncidentModel, EvidenceModel
+from backend.database.models import AlertModel, IncidentModel, EvidenceModel, ThreatIntelligenceModel as ThreatIndicatorModel, DetectionRuleModel
 from backend.api.routers.threats import THREAT_INDICATORS
 
 class DetectionEngine:
@@ -139,10 +139,64 @@ class DetectionEngine:
                     )
                     self._port_scans[source_ip] = []
 
-            # Rule 5: Threat Intelligence Indicator Correlation
+            # Rule 5: Threat Intelligence Indicator Correlation (DB-backed + baseline)
             dest_ip = (event.get("destinationIp") or event.get("destination_ip") or "").lower()
             ev_hash = (event.get("hashSha256") or "").lower()
-            for ti in THREAT_INDICATORS:
+            ti_list = list(THREAT_INDICATORS)
+            db = SessionLocal()
+            try:
+                db_tis = db.query(ThreatIndicatorModel).filter(ThreatIndicatorModel.org_id == org_id).all()
+                for d_ti in db_tis:
+                    ti_list.append({
+                        "type": d_ti.indicator_type,
+                        "value": d_ti.indicator,
+                        "name": d_ti.name,
+                        "severity": d_ti.severity,
+                        "threatActor": d_ti.threat_actor,
+                        "confidence": d_ti.confidence,
+                        "mitreTechniques": json.loads(d_ti.mitre_techniques or "[]") or ["T1071.001"],
+                    })
+                # Rule 6: Evaluate enabled custom rules from DetectionRuleModel
+                custom_rules = db.query(DetectionRuleModel).filter(
+                    DetectionRuleModel.org_id == org_id,
+                    DetectionRuleModel.status == "ENABLED",
+                ).all()
+                for cr in custom_rules:
+                    logic_str = (cr.logic or "").strip()
+                    if not logic_str or cr.id.startswith("DET-AUTH") or cr.id.startswith("DET-PROC"):
+                        continue
+                    # Match simple field=value or keyword clauses in custom rule logic
+                    import re
+                    kv_matches = re.findall(r'(\w+)\s*=\s*"([^"]+)"', logic_str)
+                    if kv_matches:
+                        all_match = True
+                        for k, v in kv_matches:
+                            ev_val = str(event.get(k) or event.get(k.lower()) or "").lower()
+                            if v.lower() not in ev_val:
+                                all_match = False
+                                break
+                        if all_match:
+                            self._trigger_alert(
+                                rule_id=cr.id,
+                                title=cr.name,
+                                severity=cr.severity or "medium",
+                                category="Custom Detection",
+                                source=event.get("source", "Custom Rule"),
+                                host=host,
+                                evidence_ids=[event_id],
+                                description=cr.description,
+                                mitre_tactic=(json.loads(cr.mitre_tactics or '["Execution"]') or ["Execution"])[0],
+                                mitre_technique=(json.loads(cr.mitre_techniques or '["Custom"]') or ["Custom"])[0],
+                                technique_id=cr.technique_id or "T1059",
+                                entity_key=f"{host}:{cr.id}",
+                                org_id=org_id,
+                            )
+            except Exception:
+                pass
+            finally:
+                db.close()
+
+            for ti in ti_list:
                 val = str(ti.get("value", "")).lower()
                 matched = False
                 if ti.get("type") == "IP":

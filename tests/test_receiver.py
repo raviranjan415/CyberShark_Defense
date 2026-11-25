@@ -45,8 +45,9 @@ def test_batch_event_ingestion():
         "osType": "Ubuntu 22.04",
     })
     fwd_id = enroll_resp.json()["forwarderId"]
+    secret_token = enroll_resp.json()["secretToken"]
 
-    # Send batch
+    # Send batch with mandatory Bearer token
     events = [
         {
             "id": "EVT-TEST-001",
@@ -58,7 +59,15 @@ def test_batch_event_ingestion():
             "rawLog": "sshd: Failed password for root from 198.51.100.55",
         }
     ]
-    resp = client.post(f"/api/v1/forwarders/{fwd_id}/events", json={"events": events})
+    # Negative check: unauthenticated batch must be rejected 401
+    unauth_resp = client.post(f"/api/v1/forwarders/{fwd_id}/events", json={"events": events})
+    assert unauth_resp.status_code == 401
+
+    resp = client.post(
+        f"/api/v1/forwarders/{fwd_id}/events",
+        json={"events": events},
+        headers={"Authorization": f"Bearer {secret_token}"},
+    )
     assert resp.status_code == 200
     data = resp.json()
     assert data["persisted"] == 1

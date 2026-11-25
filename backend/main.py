@@ -33,29 +33,33 @@ from backend.api.routers.system_health import router as system_health_router
 from backend.api.routers.organizations import router as organizations_router
 from backend.api.routers.dfir import router as dfir_router
 from backend.api.routers.mitre import router as mitre_router
+from backend.api.routers.orchestrator import router as orchestrator_router
+from backend.api.routers.ingest import router as ingest_router
 
 
 class ConnectionManager:
-    """Manages active WebSocket connections for real-time live SOC telemetry streaming."""
+    """Manages active authenticated WebSocket connections for tenant-isolated real-time SOC telemetry streaming."""
     def __init__(self):
-        self.active_connections: Set[WebSocket] = set()
+        self.active_connections: dict[WebSocket, str] = {}
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK"):
         await websocket.accept()
-        self.active_connections.add(websocket)
+        self.active_connections[websocket] = org_id
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.discard(websocket)
+        self.active_connections.pop(websocket, None)
 
-    async def broadcast(self, message: dict):
-        dead_connections = set()
-        for connection in list(self.active_connections):
+    async def broadcast(self, message: dict, target_org_id: str | None = None):
+        dead_connections = []
+        for connection, conn_org in list(self.active_connections.items()):
+            if target_org_id and conn_org != target_org_id:
+                continue
             try:
                 await connection.send_text(json.dumps(message))
             except Exception:
-                dead_connections.add(connection)
+                dead_connections.append(connection)
         for dc in dead_connections:
-            self.active_connections.discard(dc)
+            self.active_connections.pop(dc, None)
 
 ws_manager = ConnectionManager()
 
@@ -93,12 +97,13 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_event_loop()
     def on_event_ingested(event: dict):
         if ws_manager.active_connections:
+            ev_org = event.get("orgId") or event.get("org_id") or "ORG-CYBERSHARK"
             asyncio.run_coroutine_threadsafe(
                 ws_manager.broadcast({
                     "type": "new_event",
-                    "timestamp": event.get("timestamp", datetime.datetime.utcnow().isoformat() + "Z"),
+                    "timestamp": event.get("timestamp", datetime.datetime.now(datetime.timezone.utc).isoformat()),
                     "payload": {"event": event},
-                }),
+                }, target_org_id=ev_org),
                 loop,
             )
 
@@ -180,16 +185,41 @@ app.include_router(system_health_router, prefix=settings.API_V1_STR)
 app.include_router(organizations_router, prefix=settings.API_V1_STR)
 app.include_router(dfir_router, prefix=settings.API_V1_STR)
 app.include_router(mitre_router, prefix=settings.API_V1_STR)
+app.include_router(orchestrator_router, prefix=settings.API_V1_STR)
+app.include_router(ingest_router, prefix=settings.API_V1_STR)
 
 
-# Real-time Telemetry WebSocket Endpoint
+# Real-time Telemetry WebSocket Endpoint (Authenticated & Tenant-Scoped)
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    await ws_manager.connect(websocket)
+    from fastapi.security import HTTPAuthorizationCredentials
+    from backend.api.deps import get_current_user
+
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header.replace("Bearer ", "").strip()
+
+    if not token:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication token required")
+        return
+
+    db = SessionLocal()
+    try:
+        user = get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+        org_id = getattr(user, "org_id", "ORG-CYBERSHARK") or "ORG-CYBERSHARK"
+    except Exception:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or revoked token")
+        return
+    finally:
+        db.close()
+
+    await ws_manager.connect(websocket, org_id=org_id)
     try:
         while True:
             # Keep connection alive; accept any ping/heartbeat from client
-            data = await websocket.receive_text()
+            await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
     except Exception:

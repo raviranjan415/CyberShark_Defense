@@ -81,16 +81,11 @@ def hash_password(password: str) -> str:
     return argon2_hasher.hash(password)
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify password with Argon2id, with backwards-compatibility fallback."""
+    """Verify password strictly using Argon2id."""
     try:
         return argon2_hasher.verify(hashed_password, plain_password)
-    except VerifyMismatchError:
+    except (VerifyMismatchError, Exception):
         return False
-    except Exception:
-        # Fallback check if older deterministic test hash was used
-        import hashlib
-        salt = "CyberSharkSalt2026"
-        return hashlib.sha256((plain_password + salt).encode("utf-8")).hexdigest() == hashed_password
 
 def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] = None) -> str:
     to_encode = data.copy()

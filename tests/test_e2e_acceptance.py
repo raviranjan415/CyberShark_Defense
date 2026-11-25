@@ -113,6 +113,7 @@ def test_mandatory_end_to_end_acceptance(tmp_path):
     recovery_resp = client.post(
         f"/api/v1/forwarders/{forwarder_id}/events",
         json={"events": recovery_batch},
+        headers={"Authorization": f"Bearer {secret_token}"},
     )
     assert recovery_resp.status_code == 200
     buffer.acknowledge_batch(len(recovery_batch))

@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import IncidentModel, UserModel
-from backend.api.deps import get_current_user
+from backend.api.deps import get_current_user, require_permission, get_current_tenant_id, verify_tenant_access
 from backend.engine.incident_lifecycle import incident_lifecycle_engine
 from backend.engine.escalation_engine import escalation_engine
 
@@ -54,8 +54,14 @@ class LessonsLearnedRequest(BaseModel):
     lessonsLearned: str
 
 @router.get("")
-def get_incidents(db: Session = Depends(get_db)):
-    incidents = db.query(IncidentModel).order_by(IncidentModel.created_at.desc()).all()
+def get_incidents(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    incidents = db.query(IncidentModel).filter(
+        IncidentModel.org_id == tenant_id
+    ).order_by(IncidentModel.created_at.desc()).all()
     return [i.to_dict() for i in incidents]
 
 @router.post("")
@@ -91,17 +97,30 @@ def create_incident(
     return incident.to_dict()
 
 @router.get("/{incident_id}")
-def get_incident_by_id(incident_id: str, db: Session = Depends(get_db)):
+def get_incident_by_id(
+    incident_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
     if not incident:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
     return incident.to_dict()
 
 @router.patch("/{incident_id}/status")
-def update_incident_status(incident_id: str, req: StatusUpdateRequest, db: Session = Depends(get_db)):
+def update_incident_status(
+    incident_id: str,
+    req: StatusUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
     if not incident:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
     
     incident.status = req.status
     incident.updated_at = datetime.datetime.now(datetime.timezone.utc)
@@ -179,7 +198,13 @@ def add_incident_task(
     incident_id: str,
     req: AddTaskRequest,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
     try:
         task = incident_lifecycle_engine.add_incident_task(
             db=db,
@@ -191,6 +216,59 @@ def add_incident_task(
         return task
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+
+
+class GroupAlertsRequest(BaseModel):
+    alertIds: List[str]
+    title: Optional[str] = None
+    severity: Optional[str] = None
+
+
+@router.post("/group-alerts")
+def group_alerts_into_incident(
+    req: GroupAlertsRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import AlertModel
+    if not req.alertIds:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="alertIds cannot be empty")
+    alerts = db.query(AlertModel).filter(
+        AlertModel.id.in_(req.alertIds),
+        AlertModel.org_id == tenant_id,
+    ).all()
+    if not alerts:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No matching alerts found in tenant scope")
+
+    sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+    top_sev = req.severity or max(alerts, key=lambda a: sev_rank.get((a.severity or "low").lower(), 0)).severity
+    merged_ev = sorted({eid for a in alerts for eid in json.loads(a.evidence_ids or "[]")})
+    merged_mitre = sorted({a.technique_id for a in alerts if a.technique_id})
+    merged_hosts = sorted({a.asset_hostname for a in alerts if a.asset_hostname})
+
+    inc_id = f"INC-{uuid.uuid4().hex[:6].upper()}"
+    inc = IncidentModel(
+        id=inc_id,
+        org_id=tenant_id,
+        title=req.title or f"Grouped Incident ({len(alerts)} correlated alerts): {alerts[0].title}",
+        severity=top_sev.upper(),
+        priority="P1" if top_sev.lower() == "critical" else "P2",
+        status="ACTIVE",
+        lifecycle_phase="TRIAGE",
+        assigned_analyst=current_user.name,
+        affected_asset_names=json.dumps(merged_hosts),
+        mitre_techniques=json.dumps(merged_mitre),
+        evidence_ids=json.dumps(merged_ev),
+        alert_ids=json.dumps([a.id for a in alerts]),
+        summary=f"Correlated {len(alerts)} alerts across host(s) {', '.join(merged_hosts)}.",
+    )
+    for a in alerts:
+        a.status = "IN_PROGRESS"
+    db.add(inc)
+    db.commit()
+    db.refresh(inc)
+    return inc.to_dict()
 
 @router.post("/{incident_id}/lessons-learned")
 def record_lessons_learned(
@@ -210,3 +288,56 @@ def record_lessons_learned(
         return res
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+
+
+class GroupAlertsRequest(BaseModel):
+    alertIds: List[str]
+    title: Optional[str] = None
+    severity: Optional[str] = None
+
+
+@router.post("/group-alerts")
+def group_alerts_into_incident(
+    req: GroupAlertsRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import AlertModel
+    if not req.alertIds:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="alertIds cannot be empty")
+    alerts = db.query(AlertModel).filter(
+        AlertModel.id.in_(req.alertIds),
+        AlertModel.org_id == tenant_id,
+    ).all()
+    if not alerts:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No matching alerts found in tenant scope")
+
+    sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+    top_sev = req.severity or max(alerts, key=lambda a: sev_rank.get((a.severity or "low").lower(), 0)).severity
+    merged_ev = sorted({eid for a in alerts for eid in json.loads(a.evidence_ids or "[]")})
+    merged_mitre = sorted({a.technique_id for a in alerts if a.technique_id})
+    merged_hosts = sorted({a.asset_hostname for a in alerts if a.asset_hostname})
+
+    inc_id = f"INC-{uuid.uuid4().hex[:6].upper()}"
+    inc = IncidentModel(
+        id=inc_id,
+        org_id=tenant_id,
+        title=req.title or f"Grouped Incident ({len(alerts)} correlated alerts): {alerts[0].title}",
+        severity=top_sev.upper(),
+        priority="P1" if top_sev.lower() == "critical" else "P2",
+        status="ACTIVE",
+        lifecycle_phase="TRIAGE",
+        assigned_analyst=current_user.name,
+        affected_asset_names=json.dumps(merged_hosts),
+        mitre_techniques=json.dumps(merged_mitre),
+        evidence_ids=json.dumps(merged_ev),
+        alert_ids=json.dumps([a.id for a in alerts]),
+        summary=f"Correlated {len(alerts)} alerts across host(s) {', '.join(merged_hosts)}.",
+    )
+    for a in alerts:
+        a.status = "IN_PROGRESS"
+    db.add(inc)
+    db.commit()
+    db.refresh(inc)
+    return inc.to_dict()

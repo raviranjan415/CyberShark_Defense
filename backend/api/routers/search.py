@@ -7,13 +7,47 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import UserModel, SavedSearchModel
+from backend.database.models import UserModel, SavedSearchModel, SearchHistoryModel, AlertModel
 from backend.api.deps import get_current_user, get_current_tenant_id, require_permission
 from backend.engine.csql_engine import csql_engine
 from backend.engine.nl_search import NaturalLanguageSearchEngine
 
 router = APIRouter(prefix="/search", tags=["Search & Reporting"])
 nl_engine = NaturalLanguageSearchEngine()
+CANCELLED_QUERIES: set = set()
+
+@router.get("/fields")
+def get_search_fields(
+    current_user: UserModel = Depends(require_permission("SEARCH")),
+):
+    """Returns schema fields, CSQL operators, functions, and templates for query autocomplete."""
+    return {
+        "fields": [
+            {"name": "host", "type": "string", "description": "Endpoint hostname"},
+            {"name": "user", "type": "string", "description": "Authenticated or target username"},
+            {"name": "sourceIp", "type": "ip", "description": "Source IPv4/IPv6 address"},
+            {"name": "destinationIp", "type": "ip", "description": "Destination IPv4/IPv6 address"},
+            {"name": "severity", "type": "enum", "values": ["critical", "high", "medium", "low", "info"]},
+            {"name": "source", "type": "string", "description": "Telemetry source (Windows, Linux/Syslog, EDR, Firewall/IDS)"},
+            {"name": "eventType", "type": "string", "description": "Normalized event category"},
+            {"name": "rawLog", "type": "text", "description": "Raw unstructured log payload"},
+        ],
+        "operators": ["=", "!=", "contains", ">", "<", ">=", "<=", "AND", "OR", "NOT"],
+        "commands": ["search", "where", "stats", "timechart", "eval", "sort", "head", "tail", "dedup", "rename", "fields", "table"],
+        "templates": [
+            'search severity="critical" | sort -timestamp | head 50',
+            'search eventType contains "fail" | stats count by sourceIp',
+            'search * | timechart span=1h count by severity',
+        ],
+    }
+
+@router.post("/cancel")
+def cancel_search(
+    queryId: str = Query(..., description="Client-assigned query execution ID"),
+    current_user: UserModel = Depends(require_permission("SEARCH")),
+):
+    CANCELLED_QUERIES.add(queryId)
+    return {"cancelled": True, "queryId": queryId}
 
 class SearchQueryRequest(BaseModel):
     mode: str = "CSQL"  # NATURAL_LANGUAGE, VISUAL, CSQL
@@ -34,6 +68,7 @@ class SavedSearchCreateRequest(BaseModel):
 @router.post("/execute")
 def execute_search(
     req: SearchQueryRequest,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
@@ -102,6 +137,20 @@ def execute_search(
         exec_res = csql_engine.execute(req.query, org_id=tenant_id, time_range=req.timeRange)
         if not exec_res["success"]:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exec_res.get("error", "CSQL syntax error"))
+        try:
+            import uuid
+            db.add(SearchHistoryModel(
+                id=f"SH-{uuid.uuid4().hex[:8].upper()}",
+                org_id=tenant_id,
+                user_id=current_user.id,
+                mode="CSQL",
+                query=req.query,
+                result_count=exec_res["count"],
+                execution_time_ms=exec_res.get("explain", {}).get("executionTimeMs", 0.0),
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
         return {
             "success": True,
             "mode": "CSQL",
@@ -111,6 +160,58 @@ def execute_search(
             "explain": exec_res.get("explain"),
             "ast": exec_res.get("ast"),
         }
+
+@router.get("/history")
+def get_search_history(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("SEARCH")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    rows = db.query(SearchHistoryModel).filter(
+        SearchHistoryModel.org_id == tenant_id,
+        SearchHistoryModel.user_id == current_user.id,
+    ).order_by(SearchHistoryModel.executed_at.desc()).limit(limit).all()
+    return [r.to_dict() for r in rows]
+
+@router.post("/run-scheduled")
+def run_scheduled_searches(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Evaluates saved searches configured with alertOnMatch=True and creates AlertModel findings."""
+    import uuid
+    scheduled = db.query(SavedSearchModel).filter(
+        SavedSearchModel.org_id == tenant_id,
+        SavedSearchModel.alert_on_match == True,
+    ).all()
+    triggered_alerts = []
+    for s in scheduled:
+        exec_res = csql_engine.execute(s.query, org_id=tenant_id, time_range=s.time_range or "Last 24 Hours")
+        if exec_res.get("success") and exec_res.get("count", 0) > 0:
+            ev_ids = [r.get("id") for r in exec_res["results"][:10] if r.get("id")]
+            alert_id = f"ALT-SCH-{uuid.uuid4().hex[:6].upper()}"
+            db.add(AlertModel(
+                id=alert_id,
+                org_id=tenant_id,
+                title=f"Scheduled Search Alert: {s.title}",
+                severity="high",
+                category="Scheduled Search",
+                source="CSQL Scheduler",
+                asset_hostname=exec_res["results"][0].get("host", "multiple"),
+                mitre_tactic="Discovery",
+                mitre_technique="System Information Discovery",
+                technique_id="T1082",
+                status="OPEN",
+                confidence_score=90.0,
+                evidence_ids=json.dumps(ev_ids),
+                description=f"Scheduled query '{s.query}' matched {exec_res['count']} event(s).",
+            ))
+            triggered_alerts.append(alert_id)
+    if triggered_alerts:
+        db.commit()
+    return {"evaluatedCount": len(scheduled), "alertsTriggered": triggered_alerts}
 
 @router.post("/explain")
 def explain_search(
@@ -174,6 +275,7 @@ def export_search_results(
     query: str = Query(..., description="CSQL search query"),
     format: str = Query("csv", description="csv or json"),
     timeRange: str = Query("Last 24 Hours"),
+    current_user: UserModel = Depends(require_permission("EXPORT_EVENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Exports CSQL search results as CSV or JSON stream."""

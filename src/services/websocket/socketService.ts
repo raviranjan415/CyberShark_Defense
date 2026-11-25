@@ -40,7 +40,15 @@ class CyberSharkWebSocketService {
     }
 
     try {
-      this.socket = new WebSocket(WS_URL);
+      const token = sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token');
+      if (!token) {
+        this.setStatus('OFFLINE');
+        return;
+      }
+      const sep = WS_URL.includes('?') ? '&' : '?';
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const fullWsUrl = WS_URL.startsWith('ws') ? `${WS_URL}${sep}token=${encodeURIComponent(token)}` : `${protocol}//${window.location.host}${WS_URL}${sep}token=${encodeURIComponent(token)}`;
+      this.socket = new WebSocket(fullWsUrl);
 
       this.socket.onopen = () => {
         this.setStatus('LIVE');

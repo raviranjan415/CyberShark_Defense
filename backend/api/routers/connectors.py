@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import ConnectorModel, ForwarderModel, IncidentModel, AlertModel, AssetModel, SOARActionModel
-from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access
+from backend.database.models import ConnectorModel, ForwarderModel, IncidentModel, AlertModel, AssetModel, SOARActionModel, UserModel
+from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access, require_permission
 from backend.engine.event_store import event_store
 
 router = APIRouter(tags=["Connectors & Data Sources"])
@@ -31,15 +31,13 @@ def get_connectors(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     connectors = db.query(ConnectorModel).filter(ConnectorModel.org_id == tenant_id).all()
-    if not connectors:
-        # Fallback to default seeded connectors if tenant has none
-        connectors = db.query(ConnectorModel).filter(ConnectorModel.org_id == "ORG-CYBERSHARK").all()
     return [c.to_dict() for c in connectors]
 
 @router.post("/connectors")
 def create_connector(
     req: ConnectorCreateRequest,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     cid = f"CON-{uuid.uuid4().hex[:6].upper()}"
@@ -73,11 +71,51 @@ def create_connector(
     return new_c.to_dict()
 
 @router.post("/connectors/test-connection")
-def test_connector_connection(req: TestConnectionRequest):
+def test_connector_connection(
+    req: TestConnectionRequest,
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
+):
     """
-    Validates connector credentials, endpoint reachability, and returns sample event preview.
+    Validates connector credentials, performs real TCP/HTTP reachability probe when endpoint/host is configured
+    (with SSRF metadata guard), or validates schema locally when no remote target is provided.
     """
+    import socket
+    import time
+    from urllib.parse import urlparse
+
     c_type = req.type.upper()
+    cfg = req.config or {}
+    target_url = cfg.get("url") or cfg.get("endpoint")
+    target_host = cfg.get("host")
+    target_port = int(cfg.get("port") or (443 if target_url and str(target_url).startswith("https") else 80))
+
+    probe_mode = "LOCAL_SCHEMA_VALIDATION"
+    reachable = True
+    probe_error = None
+    latency_ms = 0.0
+
+    if target_url or target_host:
+        probe_mode = "LIVE_NETWORK_PROBE"
+        host_to_check = target_host
+        if target_url:
+            parsed = urlparse(str(target_url))
+            host_to_check = parsed.hostname
+            if parsed.port:
+                target_port = parsed.port
+        # SSRF protection: block cloud metadata IP
+        if host_to_check in ("169.254.169.254", "metadata.google.internal"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Blocked SSRF target: cloud metadata endpoints are prohibited.",
+            )
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((host_to_check, target_port), timeout=2.5):
+                reachable = True
+        except Exception as exc:
+            reachable = False
+            probe_error = str(exc)
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
     
     # Generate realistic sample event preview based on connector type
     if "AWS" in c_type or "CLOUD" in c_type:
@@ -116,11 +154,13 @@ def test_connector_connection(req: TestConnectionRequest):
         }
 
     return {
-        "success": True,
-        "reachable": True,
-        "latencyMs": 42.0,
-        "status": "VALIDATED",
-        "sampleEvent": sample,
+        "success": reachable,
+        "reachable": reachable,
+        "probeMode": probe_mode,
+        "probeError": probe_error,
+        "latencyMs": latency_ms,
+        "status": "VALIDATED" if reachable else "UNREACHABLE",
+        "sampleEvent": sample if reachable else None,
         "recommendedParser": f"{req.type.lower()}_parser",
         "detectedFields": list(sample.keys()),
     }
