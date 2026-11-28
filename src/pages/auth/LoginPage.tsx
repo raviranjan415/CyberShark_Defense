@@ -49,7 +49,7 @@ export const LoginPage: React.FC = () => {
   const onSubmit = async (data: LoginFormValues) => {
     try {
       clearError();
-      await login(data.identifier, data.password);
+      await login(data.identifier, data.password, data.mfaCode, data.rememberDevice);
       navigate('/dashboard');
     } catch {
       // Error state managed by authStore

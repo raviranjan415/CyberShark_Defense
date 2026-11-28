@@ -8,7 +8,12 @@ interface AuthState {
   isLoading: boolean;
   error: string | null;
   initializeAuth: () => Promise<void>;
-  login: (email: string, password?: string) => Promise<void>;
+  login: (
+    identifier: string,
+    password?: string,
+    mfaCode?: string,
+    rememberDevice?: boolean,
+  ) => Promise<void>;
   logout: () => Promise<void>;
   hasPermission: (permission: Permission) => boolean;
   hasRole: (roles: UserRole[]) => boolean;
@@ -44,10 +49,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  login: async (email: string, password?: string) => {
+  login: async (identifier: string, password?: string, mfaCode?: string, rememberDevice?: boolean) => {
     try {
       set({ isLoading: true, error: null });
-      const session = await authApi.login({ email, password });
+      const session = await authApi.login({
+        identifier,
+        email: identifier,
+        password,
+        mfaCode,
+        rememberDevice,
+      });
       if (session.token) {
         sessionStorage.setItem('cybershark_token', session.token);
       }

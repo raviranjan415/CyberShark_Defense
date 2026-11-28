@@ -1,5 +1,6 @@
 import os
-from typing import List
+import socket
+from typing import List, ClassVar
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -18,12 +19,21 @@ class Settings(BaseSettings):
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./cybershark.db")
     
     # CORS
-    BACKEND_CORS_ORIGINS: List[str] = [
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000",
-        "http://localhost:8080",
+    cors_env: ClassVar[str] = os.getenv("CYBERSHARK_CORS_ORIGINS", "")
+    BACKEND_CORS_ORIGINS: List[str] = (
+        [origin.strip() for origin in cors_env.split(",") if origin.strip()]
+        if cors_env
+        else list(dict.fromkeys([
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ]))
+    )
+    TRUSTED_HOSTS: List[str] = [
+        host.strip()
+        for host in os.getenv("CYBERSHARK_TRUSTED_HOSTS", "localhost,127.0.0.1,testserver").split(",")
+        if host.strip()
     ]
     
     # Forwarder Settings
@@ -72,3 +82,20 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+try:
+    local_addresses: set[str] = set()
+    local_addresses.add(socket.gethostbyname(socket.gethostname()))
+    for _, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
+        address = sockaddr[0]
+        if ":" not in address:
+            local_addresses.add(address)
+    for address in local_addresses:
+        for port in (3000, 3001):
+            origin = f"http://{address}:{port}"
+            if origin not in settings.BACKEND_CORS_ORIGINS:
+                settings.BACKEND_CORS_ORIGINS.append(origin)
+        if address not in settings.TRUSTED_HOSTS:
+            settings.TRUSTED_HOSTS.append(address)
+except Exception:
+    pass

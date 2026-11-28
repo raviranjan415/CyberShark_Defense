@@ -5,6 +5,8 @@ import { mockStateStore } from '../mock/mockStore';
 export interface LoginCredentials {
   email: string;
   password?: string;
+  identifier?: string;
+  mfaCode?: string;
   rememberDevice?: boolean;
 }
 

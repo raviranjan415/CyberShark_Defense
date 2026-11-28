@@ -2,6 +2,7 @@ import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,8 +29,28 @@ console.log(`\x1b[34m[*] Python Executable:\x1b[0m  ${pyPath}`);
 console.log(`\x1b[34m[*] Project Directory:\x1b[0m  ${projectRoot}`);
 
 // 2. Start FastAPI Backend Gateway on configured host/port (defaults to 127.0.0.1:8080 for local dev)
-const backendHost = process.env.CYBERSHARK_BACKEND_HOST || '127.0.0.1';
-const backendPort = process.env.CYBERSHARK_BACKEND_PORT || '8080';
+const backendHost = process.env.CYBERSHARK_BACKEND_HOST || '0.0.0.0';
+function isPortAvailable(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.once('listening', () => server.close(() => resolve(true)));
+    server.listen(port, '127.0.0.1');
+  });
+}
+const preferredBackendPort = process.env.CYBERSHARK_BACKEND_PORT || '8080';
+let backendPort = preferredBackendPort;
+const portAvailable = await isPortAvailable(Number(preferredBackendPort));
+if (!portAvailable) {
+  for (const candidate of [8081, 8082, 8083, 8090]) {
+    if (await isPortAvailable(candidate)) {
+      backendPort = String(candidate);
+      break;
+    }
+  }
+}
+process.env.CYBERSHARK_BACKEND_PORT = backendPort;
+process.env.CYBERSHARK_VITE_API_TARGET = `http://127.0.0.1:${backendPort}`;
 console.log(`\x1b[35m[*] Starting FastAPI Gateway on http://${backendHost}:${backendPort}...\x1b[0m`);
 
 const backendArgs = ['-m', 'uvicorn', 'backend.main:app', '--host', backendHost, '--port', backendPort, '--reload', '--reload-dir', 'backend'];
@@ -66,9 +87,9 @@ function waitForBackend(callback, retries = 40) {
     console.warn('\x1b[33m[!] Timeout waiting for backend. Launching frontend console...\x1b[0m');
     return callback();
   }
-  const req = http.get('http://127.0.0.1:8080/health', (res) => {
+  const req = http.get(`http://127.0.0.1:${backendPort}/health`, (res) => {
     if (res.statusCode === 200) {
-      console.log('\x1b[32m[+] Backend Gateway is HEALTHY and listening on http://127.0.0.1:8080\x1b[0m');
+      console.log(`\x1b[32m[+] Backend Gateway is HEALTHY and listening on http://127.0.0.1:${backendPort}\x1b[0m`);
       callback();
     } else {
       setTimeout(() => waitForBackend(callback, retries - 1), 400);
@@ -89,7 +110,11 @@ waitForBackend(() => {
   forwarder = spawn(pyPath, ['-m', 'cybershark_forwarder.forwarder'], {
     cwd: projectRoot,
     shell: false,
-    env: { ...process.env, PYTHONUNBUFFERED: '1' }
+    env: {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      CYBERSHARK_SERVER: `http://127.0.0.1:${backendPort}`,
+    }
   });
 
   forwarder.stdout.on('data', (data) => {
@@ -99,10 +124,14 @@ waitForBackend(() => {
     process.stderr.write(`\x1b[33m[FORWARDER]\x1b[0m ${data}`);
   });
 
-  console.log('\x1b[36m[*] Launching Frontend Console on http://localhost:3000...\x1b[0m');
   const viteJs = path.join(projectRoot, 'node_modules', 'vite', 'bin', 'vite.js');
+  const frontendHost = process.env.CYBERSHARK_FRONTEND_HOST || '0.0.0.0';
+  const frontendPort = process.env.CYBERSHARK_FRONTEND_PORT || '3000';
+  console.log(`\x1b[36m[*] Launching Frontend Console on http://localhost:${frontendPort}...\x1b[0m`);
+  process.env.HOST = frontendHost;
+  process.env.PORT = frontendPort;
 
-  frontend = spawn(process.execPath, [viteJs], {
+  frontend = spawn(process.execPath, [viteJs, '--host', frontendHost, '--port', frontendPort], {
     cwd: projectRoot,
     shell: false,
     stdio: 'inherit'

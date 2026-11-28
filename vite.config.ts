@@ -11,11 +11,12 @@ export default defineConfig({
     },
   },
   server: {
-    port: 3000,
+    host: process.env.CYBERSHARK_FRONTEND_HOST || '0.0.0.0',
+    port: Number(process.env.CYBERSHARK_FRONTEND_PORT || 3000),
     open: false,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        target: process.env.CYBERSHARK_VITE_API_TARGET || 'http://127.0.0.1:8080',
         changeOrigin: true,
         secure: false,
       },

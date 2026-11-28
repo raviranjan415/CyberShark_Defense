@@ -178,6 +178,7 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
             "sub": user.id,
             "email": user.email,
             "role": user.role,
+            "org_id": user.org_id,
             "sid": session_id,
         })
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
