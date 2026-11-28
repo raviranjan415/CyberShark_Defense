@@ -1,0 +1,21 @@
+Feature ID,Category,Feature Name,Endpoint / Component,Status,Test Case
+FEAT-01,Data Collection,Endpoint Agent & Buffer,cybershark_forwarder/,PASS,tests/test_forwarder.py
+FEAT-02,Data Collection,HTTP Event Collector (HEC),POST /api/v1/ingest/hec,PASS,tests/test_master_parity_and_innovation.py::test_api_keys_hec_and_syslog_ingestion
+FEAT-03,Syslog Ingestion,RFC 5424/3164 Syslog Parser,POST /api/v1/ingest/syslog,PASS,tests/test_master_parity_and_innovation.py::test_api_keys_hec_and_syslog_ingestion
+FEAT-04,Forwarder Mgmt,Enrollment & Revocation,POST /api/v1/forwarders/*,PASS,tests/test_receiver.py & test_first_production_milestone.py
+FEAT-05,Connectors,Live Probe & SSRF Guard,POST /api/v1/connectors/test-connection,PARTIAL (External APIs BLOCKED),tests/test_baseline_security_and_p1.py
+FEAT-06,Search & CSQL,CSQL Pipeline & Autocomplete,POST /search/execute & GET /search/fields,PASS,tests/test_csql_multitenancy.py & test_baseline_security_and_p1.py
+FEAT-07,Search History,Query History Tracking,GET /api/v1/search/history,PASS,tests/test_master_parity_and_innovation.py::test_search_history_and_scheduled_alerts
+FEAT-08,Scheduled Search,Search-Based Alerts,POST /api/v1/search/run-scheduled,PASS,tests/test_master_parity_and_innovation.py::test_search_history_and_scheduled_alerts
+FEAT-09,Detection,Sliding Window & Custom CSQL,DetectionEngine,PASS,tests/test_detection.py
+FEAT-10,RBA,Entity Risk Scoring,GET /api/v1/detection-engine/entity-risk,PASS,tests/test_master_parity_and_innovation.py::test_rba_entity_risk_ueba_and_asset_sca
+FEAT-11,UEBA,Behavioral Anomaly Detection,POST /api/v1/detection-engine/ueba/analyze,PASS,tests/test_master_parity_and_innovation.py::test_rba_entity_risk_ueba_and_asset_sca
+FEAT-12,Threat Intel,DB IOCs & STIX 2.1 Import,/api/v1/threats/*,PASS,tests/test_baseline_security_and_p1.py
+FEAT-13,Assets & SCA,Security Configuration Assessment,POST /api/v1/assets/{id}/sca,PASS,tests/test_master_parity_and_innovation.py::test_rba_entity_risk_ueba_and_asset_sca
+FEAT-14,FIM,SHA-256 File Integrity Monitoring,FileIntegrityCollector,PASS,tests/test_baseline_security_and_p1.py
+FEAT-15,Incidents,Grouping & 8-Stage Lifecycle,POST /incidents/group-alerts & /incidents/*,PASS,tests/test_master_parity_and_innovation.py & test_dfir_soar_acceptance.py
+FEAT-16,DFIR & Graph,6 Adapters, 22-Entity Graph, 22-Sec Report,/api/v1/dfir/* & /evidence/*,PASS,tests/test_dfir_soar_acceptance.py
+FEAT-17,SOAR & Playbooks,Playbook Designer, Runner & 12-Step EBA,/api/v1/soar/playbooks/* & /evidence-before-action,PASS,tests/test_master_parity_and_innovation.py & test_soar.py
+FEAT-18,IAM & Auth,Argon2id, TOTP MFA, RBAC, API Keys,/api/v1/auth/* & /users/*,PASS,tests/test_auth_security.py & test_baseline_security_and_p1.py
+FEAT-19,Retention & Backup,Retention Archiving & SHA-256 Backup/Restore,/api/v1/system-health/*,PASS,tests/test_master_parity_and_innovation.py & test_baseline_security_and_p1.py
+FEAT-20,Innovation,Autonomous Evidence Intelligence & Response Engine,/api/v1/orchestrator/*,PASS,tests/test_phase10_orchestrator.py & test_master_parity_and_innovation.py

@@ -1,0 +1,91 @@
+import { create } from 'zustand';
+import { User, UserRole, Permission } from '../types';
+import { authApi } from '../services/api/auth';
+
+interface AuthState {
+  user: User | null;
+  isAuthenticated: boolean;
+  isLoading: boolean;
+  error: string | null;
+  initializeAuth: () => Promise<void>;
+  login: (email: string, password?: string) => Promise<void>;
+  logout: () => Promise<void>;
+  hasPermission: (permission: Permission) => boolean;
+  hasRole: (roles: UserRole[]) => boolean;
+  clearError: () => void;
+}
+
+const initialToken = typeof window !== 'undefined'
+  ? sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token')
+  : null;
+
+export const useAuthStore = create<AuthState>((set, get) => ({
+  user: null,
+  isAuthenticated: !!initialToken,
+  isLoading: false,
+  error: null,
+
+  clearError: () => set({ error: null }),
+
+  initializeAuth: async () => {
+    const token = sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token');
+    if (!token) {
+      set({ user: null, isAuthenticated: false, isLoading: false });
+      return;
+    }
+    try {
+      set({ isLoading: true, error: null });
+      const user = await authApi.getCurrentUser();
+      set({ user, isAuthenticated: !!user, isLoading: false });
+    } catch {
+      sessionStorage.removeItem('cybershark_token');
+      localStorage.removeItem('cybershark_token');
+      set({ user: null, isAuthenticated: false, isLoading: false });
+    }
+  },
+
+  login: async (email: string, password?: string) => {
+    try {
+      set({ isLoading: true, error: null });
+      const session = await authApi.login({ email, password });
+      if (session.token) {
+        sessionStorage.setItem('cybershark_token', session.token);
+      }
+      set({ user: session.user, isAuthenticated: true, isLoading: false, error: null });
+    } catch (err: any) {
+      let msg = 'Authentication failed';
+      if (err.response?.data?.detail) {
+        msg = err.response.data.detail;
+      } else if (err.code === 'ERR_NETWORK' || err.message === 'Network Error') {
+        msg = 'Network Error: Security Operations Gateway is currently unreachable. Start all services using npm run dev or start.bat.';
+      } else if (err.message) {
+        msg = err.message;
+      }
+      set({ error: msg, isLoading: false, isAuthenticated: false });
+      throw new Error(msg);
+    }
+  },
+
+  logout: async () => {
+    try {
+      await authApi.logout();
+    } finally {
+      sessionStorage.removeItem('cybershark_token');
+      localStorage.removeItem('cybershark_token');
+      set({ user: null, isAuthenticated: false, error: null });
+    }
+  },
+
+  hasPermission: (permission: Permission) => {
+    const user = get().user;
+    if (!user) return false;
+    if (user.role === 'SUPER_ADMIN') return true;
+    return user.permissions?.includes(permission) || false;
+  },
+
+  hasRole: (roles: UserRole[]) => {
+    const user = get().user;
+    if (!user) return false;
+    return roles.includes(user.role);
+  },
+}));

@@ -1,0 +1,29 @@
+# CyberShark Defense AI — Current Feature Inventory (Phase 1)
+
+**Audit Date:** 2026-11-25  
+**Classification Key:** `VERIFIED` | `PARTIAL` | `UI_ONLY` | `MOCK_OR_HARDCODED` | `BROKEN`
+
+---
+
+## 1. Backend & Core Subsystem Inventory
+
+| Subsystem | Source File(s) | Status | Factual Evidence from Code Inspection |
+| :--- | :--- | :--- | :--- |
+| **Authentication & Sessions** | `backend/api/routers/auth.py`, `backend/api/deps.py` | **VERIFIED (with config flaw)** | Argon2id hashing, JWT HS256, `SessionModel` DB revocation, IP rate limiting (5 attempts / 15m), password-change invalidation. Flaw: `JWT_SECRET` has hardcoded fallback in `config.py`. |
+| **RBAC & User Governance** | `backend/api/routers/users.py`, `backend/api/deps.py` | **PARTIAL** | `users.py` enforces `require_permission("MANAGE_USERS")` and 10 canonical roles. However, other routers (`soar.py`, `events.py`, `incidents.py`, `assets.py`, `audit.py`) omit auth/RBAC on key routes. |
+| **Multi-Tenancy** | `backend/api/routers/organizations.py`, `deps.py` | **PARTIAL** | `get_current_tenant_id` & `verify_tenant_access` exist, but `connectors.py` & `detections.py` fall back to `ORG-CYBERSHARK` when empty; `EventStore` filtering is inconsistent on `/events`. |
+| **Event Ingestion & Storage** | `backend/engine/event_store.py`, `routers/events.py`, `routers/forwarders.py` | **PARTIAL** | Real JSONL persistence + inverted field/token index + SHA-256 event hashing. Weaknesses: `/events/ingest` is unauthenticated; `forwarders/{id}/events` skips token check if header omitted; single-process memory limit (100k). |
+| **Forwarder Agent** | `cybershark_forwarder/forwarder.py`, `buffer.py`, `file_tailer.py` | **VERIFIED** | Real disk-bounded queue, file tailer with offset persistence, system CPU/mem metrics, enrollment + heartbeat. Includes `demo` synthetic generator gated behind `--mode demo`. |
+| **Data Connectors** | `backend/api/routers/connectors.py` | **MOCK_OR_HARDCODED** | `test-connection` returns hardcoded `success: True` and static sample JSON; `create_connector` sets `CONNECTED` without external connectivity; no background polling workers exist for AWS/Wazuh/Syslog. |
+| **CSQL Search Engine** | `backend/engine/csql_engine.py`, `routers/search.py` | **VERIFIED (Partial language)** | Real AST parser & pipeline executor (`search`, `where`, `stats`, `timechart`, `eval`, `sort`, `head`, `tail`, `dedup`, `rename`, `fields`). Missing: autocomplete metadata endpoint, query cancellation, background scheduled execution, CSV export RBAC check. |
+| **Natural Language Search** | `backend/engine/nl_search.py`, `routers/search.py` | **VERIFIED** | Translates English prompts into `EventStore` filters and grounds results in real stored events with `explain` metadata. |
+| **Detection Engine** | `backend/engine/detection_engine.py`, `routers/detections.py` | **PARTIAL** | Real sliding-window correlation for brute force (`DET-AUTH-001`), success-after-fail (`DET-AUTH-002`), suspicious process (`DET-PROC-001`), port scan (`DET-NET-001`). Weaknesses: custom `CSQL`/`SIGMA` rules stored in `DetectionRuleModel` are not continuously scheduled against incoming events automatically; IOC check reads hardcoded `THREAT_INDICATORS`. |
+| **Threat Intelligence** | `backend/api/routers/threats.py`, `database/models.py` | **MOCK_OR_HARDCODED** | `ThreatIndicatorModel` table exists in SQLite and is seeded, **but** `threats.py` ignores the DB and returns a hardcoded 2-item Python list `THREAT_INDICATORS` with no auth or CRUD endpoints! |
+| **Incident Management** | `backend/api/routers/incidents.py`, `engine/incident_lifecycle.py`, `escalation_engine.py` | **PARTIAL** | 8-stage lifecycle, closure checklist gate, and L1–L3/Manager escalation with `contextSnapshot` work and are tested. Flaw: `GET /incidents`, `GET /incidents/{id}`, `PATCH /status`, `POST /tasks` are unauthenticated (`[PUBLIC]`). |
+| **DFIR Engine & Adapters** | `backend/dfir/framework.py`, `orchestrator.py`, `adapters/*` | **VERIFIED (Local/Simulated Workers)** | 6 adapters implement 10-method contract, async `ThreadPoolExecutor`, job approval/cancel/retry, and 22-section report generation. Note: Adapters run local Python inspection/simulation rather than live remote OS agent RPCs. |
+| **Evidence & Chain of Custody** | `backend/dfir/evidence_service.py`, `routers/evidence.py` | **PARTIAL** | Full SHA-256 verification, working-copy cloning, legal hold, and export manifest work. Flaw: `GET /evidence`, `GET /evidence/{id}`, `GET /evidence/graph` are unauthenticated (`[PUBLIC]`). |
+| **MITRE ATT&CK Service** | `backend/dfir/mitre_service.py`, `routers/mitre.py` | **VERIFIED** | ATT&CK v15.1 catalog, technique mapping, coverage calculation, and gap tracking work against SQLite. |
+| **SOAR & Playbooks** | `backend/engine/soar_engine.py`, `routers/soar.py` | **PARTIAL (Critical Auth Flaw)** | 12-step Evidence-Before-Action, blast-radius check, and rollback work against DB. **Critical Flaw:** `GET /soar/actions`, `POST /approve`, `reject`, `rollback`, `GET /playbooks`, `GET /policies`, `POST /policies/simulate` are all `[PUBLIC]` with no auth or RBAC! `policies/simulate` returns hardcoded metrics. |
+| **Audit Logging** | `backend/engine/audit_logger.py`, `routers/audit.py` | **PARTIAL** | Real DB persistence + SHA-256 hash chaining + WS broadcast. Flaw: `GET /audit` and `GET /audit/verify` are `[PUBLIC]`. |
+| **WebSocket Streaming** | `backend/main.py` (`/ws`) | **PARTIAL (Security Flaw)** | Real-time `new_event`, `eps_pulse`, and `audit` broadcasts work, but `/ws` accepts any unauthenticated connection without JWT verification. |
+| **Frontend Stores (`src/store/`)** | `liveStreamStore.ts`, `notificationStore.ts`, `soarStore.ts` | **PARTIAL** | Default runs against `/api/v1` (`USE_MOCK_API = false`), but `mockStore.ts` and `mockData.ts` (67 KB) remain bundled and referenced when `VITE_USE_MOCK_API=true`. |

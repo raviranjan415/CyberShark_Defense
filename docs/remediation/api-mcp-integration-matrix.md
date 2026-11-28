@@ -1,0 +1,13 @@
+# Official API, Connector & MCP Integration Reference
+
+> **Architecture Decision:** MCP is used strictly as an optional AI-assisted investigation/tool interoperability layer—never as a replacement for the SIEM event ingestion pipeline (REST APIs, forwarders, syslog, HEC, and STIX/TAXII).
+
+| Vendor / Standard | Official Documentation URL | Protocol / API | Auth Mechanism | Required Permissions | Read / Action | Rate Limits & Pagination | Testing Strategy |
+|---|---|---|---|---|---|---|---|
+| **Splunk Enterprise** | https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTprolog | REST API (`/services/search/jobs`, HEC `/services/collector/event`) | Bearer Token / HEC Token | `search`, `hec_ingest` | Read & Ingest | Cursor/offset (`count`, `offset`) | HEC endpoint tested in `test_master_parity_and_innovation.py` |
+| **Microsoft Sentinel / Graph Security** | https://learn.microsoft.com/en-us/graph/api/resources/security-api-overview | Microsoft Graph REST API (`/v1.0/security/alerts_v2`, `/incidents`) | OAuth 2.0 Client Credentials (Entra ID) | `SecurityAlert.Read.All`, `SecurityIncident.ReadWrite.All` | Read & Action | `@odata.nextLink`, HTTP 429 `Retry-After` | Requires customer Entra ID tenant credentials; SSRF-guarded connector probe |
+| **IBM QRadar** | https://www.ibm.com/docs/en/qradar-common?topic=api-qradar-rest-api | REST API (`/api/siem/offenses`, `/api/ariel/searches`) | SEC Token (`SEC` header) | Offense & Ariel Search capabilities | Read | `Range: items=0-49` header | Requires customer QRadar appliance & SEC token |
+| **Wazuh** | https://documentation.wazuh.com/current/user-manual/api/reference.html | Wazuh Server REST API (`/security/user/authenticate`, `/agents`) | JWT (Basic auth exchange) | `agent:read`, `syscheck:read` | Read | `offset` / `limit` (max 500) | Requires Wazuh Manager endpoint & credentials |
+| **Elastic Security** | https://www.elastic.co/guide/en/security/current/api-overview.html | Elasticsearch / Kibana REST API (`/api/detection_engine/signals/search`) | API Key / Basic Auth | `read_security_events` | Read | `search_after` / `size` | Requires Elastic cluster endpoint & API key |
+| **MITRE ATT&CK STIX** | https://github.com/mitre-attack/attack-stix-data | STIX 2.1 JSON / TAXII 2.1 | Public Read-Only | None | Read-Only | Static GitHub / TAXII pagination | Mapped in `backend/api/routers/mitre.py` |
+| **MISP / OpenCTI** | https://www.misp-project.org/openapi/ ; https://docs.opencti.io/ | REST (`/attributes/restSearch`) / GraphQL (`/graphql`) | API Key (`Authorization`) | Threat Intel Read | Read | `limit` / `page` | Tested via STIX/IOC import in `test_baseline_security_and_p1.py` |
