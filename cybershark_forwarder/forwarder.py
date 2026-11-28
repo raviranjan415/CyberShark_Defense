@@ -89,6 +89,8 @@ class CyberSharkForwarder:
                     success = self.client.send_events(batch)
                     if success:
                         self.buffer.acknowledge_batch(len(batch))
+                    elif run_once:
+                        raise RuntimeError(self.client.last_error or "Event ingestion failed")
 
             now = time.time()
             if now - self.last_heartbeat > self.config.heartbeat_interval_seconds:
@@ -105,7 +107,9 @@ class CyberSharkForwarder:
                     "bufferUtilization": self.buffer.get_buffer_utilization(),
                     "collectionErrors": errors,
                 })
-                self.client.send_heartbeat(metrics)
+                hb_ok = self.client.send_heartbeat(metrics)
+                if run_once and not hb_ok:
+                    raise RuntimeError(self.client.last_error or "Authenticated heartbeat failed")
                 self.last_heartbeat = now
 
             if run_once:

@@ -26,12 +26,14 @@ interface ForwarderSummary {
 }
 
 const STATUS_BADGE_STYLES: Record<string, string> = {
+  TELEMETRY_ACTIVE: 'bg-emerald-950 text-emerald-300 border border-emerald-700',
   CONNECTED: 'bg-emerald-950 text-emerald-300 border border-emerald-800',
   ACTIVE: 'bg-emerald-950 text-emerald-300 border border-emerald-800',
   ENROLLED: 'bg-cyan-950 text-cyan-300 border border-cyan-800',
   CONNECTING: 'bg-sky-950 text-sky-300 border border-sky-800',
   PENDING_ENROLLMENT: 'bg-slate-900 text-slate-300 border border-slate-700',
   DISCONNECTED: 'bg-amber-950 text-amber-300 border border-amber-800',
+  SUSPENDED: 'bg-yellow-950 text-yellow-300 border border-yellow-800',
   UNHEALTHY: 'bg-orange-950 text-orange-300 border border-orange-800',
   AUTHENTICATION_FAILED: 'bg-rose-950 text-rose-300 border border-rose-800',
   REVOKED: 'bg-red-950 text-red-300 border border-red-800',
@@ -248,7 +250,10 @@ export const ForwardersManagementPage: React.FC = () => {
                         <span className="text-cyan-400 font-bold">{(f.bufferUtilization ?? 0).toFixed(1)}%</span>
                       </td>
                       <td className="py-2.5 px-3 text-slate-200 font-bold">
-                        {(f.eventsDelivered ?? 0).toLocaleString()}
+                        <div>{(f.eventsDelivered ?? 0).toLocaleString()}</div>
+                        <div className="text-[10px] text-slate-500 font-normal">
+                          {f.lastEventIndexedAt ? `Last: ${new Date(f.lastEventIndexedAt).toLocaleString()}` : 'No indexed events'}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-slate-400">
                         {f.lastHeartbeat ? new Date(f.lastHeartbeat).toLocaleString() : 'Never'}

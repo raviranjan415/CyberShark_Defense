@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cybershark-postgres
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-cybershark}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-CyberSharkPgDev!2026}
+      - POSTGRES_DB=${POSTGRES_DB:-cybershark}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - cybershark-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cybershark} -d ${POSTGRES_DB:-cybershark}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  opensearch:
+    image: opensearchproject/opensearch:2.17.1
+    container_name: cybershark-opensearch
+    environment:
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+      # Isolated local dev only; enable security plugin + TLS in production
+      - DISABLE_SECURITY_PLUGIN=${OPENSEARCH_DISABLE_SECURITY:-true}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+      - ./deployment/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
+    ports:
+      - "127.0.0.1:9200:9200"
+    networks:
+      - cybershark-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: cybershark-redis
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:-CyberSharkRedisDev!2026}"]
+    volumes:
+      - redis-data:/data
+      - ./deployment/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ports:
+      - "127.0.0.1:6379:6379"
+    networks:
+      - cybershark-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-CyberSharkRedisDev!2026} ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: cybershark-backend
+    env_file:
+      - .env
+    environment:
+      - CYBERSHARK_BACKEND_HOST=0.0.0.0
+      - CYBERSHARK_BACKEND_PORT=8080
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-cybershark}:${POSTGRES_PASSWORD:-CyberSharkPgDev!2026}@postgres:5432/${POSTGRES_DB:-cybershark}
+      - OPENSEARCH_ENABLED=${OPENSEARCH_ENABLED:-true}
+      - OPENSEARCH_URL=http://opensearch:9200
+      - REDIS_ENABLED=${REDIS_ENABLED:-true}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-CyberSharkRedisDev!2026}@redis:6379/0
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - cybershark-net
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  opensearch-data:
+  redis-data:
+
+networks:
+  cybershark-net:
+    driver: bridge

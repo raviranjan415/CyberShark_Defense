@@ -261,7 +261,7 @@ def test_windows_install_ps1_checksum_mismatch_and_fresh_powershell_e2e(tmp_path
 
         # Verify device is registered & token cannot be replayed
         fwds = httpx.get(f"{base_url}/api/v1/forwarders", headers=hdrs, timeout=5).json()
-        assert any(f["status"] in ("CONNECTED", "ENROLLED") for f in fwds), f"fwds={fwds}\nstdout={ok_ps.stdout}\nstderr={ok_ps.stderr}"
+        assert any(f["status"] in ("CONNECTED", "ENROLLED", "TELEMETRY_ACTIVE") for f in fwds), f"fwds={fwds}\nstdout={ok_ps.stdout}\nstderr={ok_ps.stderr}"
 
         # Section E Steps 9-13: Verify real Windows telemetry in /api/v1/events, revoke device, confirm 403 rejection
         health_ep = httpx.get(f"{base_url}/health", timeout=5)
@@ -271,7 +271,7 @@ def test_windows_install_ps1_checksum_mismatch_and_fresh_powershell_e2e(tmp_path
         assert evs_resp.status_code == 200
         assert evs_resp.json()["total"] >= 1, "Real Windows Event Log telemetry must reach /api/v1/events"
 
-        enrolled_fwd = next(f for f in fwds if f["status"] in ("CONNECTED", "ENROLLED"))
+        enrolled_fwd = next(f for f in fwds if f["status"] in ("CONNECTED", "ENROLLED", "TELEMETRY_ACTIVE"))
         assert enrolled_fwd["lastHeartbeat"] is not None
 
         # Revoke the enrolled device and verify subsequent telemetry is rejected with 403

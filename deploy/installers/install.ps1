@@ -317,17 +317,42 @@ try {
         Remove-Item Env:\ENROLLMENT_TOKEN -ErrorAction SilentlyContinue
     }
 
-    # 10. Register Windows Scheduled Task using isolated venv Python when elevated
-    if ($isAdmin -and -not $SkipServiceStart) {
-        $actionArgs = "-m cybershark_forwarder.forwarder --server `"$Server`" --buffer-dir `"$bufferDir`" --mode $Mode --profile $Profile"
-        $action = New-ScheduledTaskAction -Execute $venvPython -Argument $actionArgs -WorkingDirectory $InstallDir
-        $trigger = New-ScheduledTaskTrigger -AtStartup
-        $principalTask = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Limited
-        Register-ScheduledTask -TaskName "CyberSharkForwarder" -Action $action -Trigger $trigger -Principal $principalTask -Force | Out-Null
+    # 10. Register Windows Scheduled Task using isolated venv Python (both Admin SYSTEM and non-Admin User scope)
+    if (-not $SkipServiceStart) {
+        $launcherPath = Join-Path $InstallDir "run-forwarder.cmd"
+        $launcherContent = @"
+@echo off
+set PYTHONPATH=$InstallDir
+set STATE_FILE=$stateFile
+set BUFFER_DIR=$bufferDir
+"$venvPython" -m cybershark_forwarder.forwarder --server "$Server" --buffer-dir "$bufferDir" --mode $Mode --profile $Profile >> "$logDir\forwarder.log" 2>&1
+"@
+        Set-Content -Path $launcherPath -Value $launcherContent -Encoding ASCII
+
+        $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$launcherPath`"" -WorkingDirectory $InstallDir
+        $settingsTask = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
+        if ($isAdmin) {
+            $trigger = New-ScheduledTaskTrigger -AtStartup
+            $principalTask = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $principalTask = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+        }
+        Register-ScheduledTask -TaskName "CyberSharkForwarder" -Action $action -Trigger $trigger -Principal $principalTask -Settings $settingsTask -Force | Out-Null
         Start-ScheduledTask -TaskName "CyberSharkForwarder"
         $taskInfo = Get-ScheduledTask -TaskName "CyberSharkForwarder"
         Write-Stage "Windows background service task registered (State: $($taskInfo.State))." "Green"
     }
+
+    # 11. Real Server-Confirmed Telemetry Verification
+    $stateObj = Get-Content $stateFile -Raw | ConvertFrom-Json
+    $selfUrl = "$Server/api/v1/forwarders/$($stateObj.forwarder_id)/self-status"
+    $selfHeaders = @{ Authorization = "Bearer $($stateObj.secret_token)" }
+    $selfResp = Invoke-RestMethod -Uri $selfUrl -Headers $selfHeaders -Method Get -TimeoutSec 10
+    if ($selfResp.status -eq "REVOKED" -or $selfResp.status -eq "SUSPENDED") {
+        throw "TELEMETRY VERIFICATION FAILED: Server reports agent status=$($selfResp.status)."
+    }
+    Write-Stage "Server-confirmed agent status=$($selfResp.status), eventsDelivered=$($selfResp.eventsDelivered), lastHeartbeat=$($selfResp.lastHeartbeat)" "Green"
 
     Write-Stage "CyberShark Forwarder installation, enrollment, and telemetry verification SUCCEEDED." "Green"
 }

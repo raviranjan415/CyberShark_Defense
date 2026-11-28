@@ -1,0 +1,6 @@
+cluster.name: cybershark-siem-cluster
+network.host: 0.0.0.0
+discovery.type: single-node
+# Security plugin is disabled only in isolated local dev via docker-compose.yml.
+# In production, enable OpenSearch Security Plugin with TLS certificates and RBAC.
+plugins.security.disabled: true

@@ -25,7 +25,7 @@ class ForwarderConfig(BaseModel):
     hostname: str = Field(default_factory=socket.gethostname)
     ip_address: str = Field(default_factory=detect_local_ip)
     os_type: str = "Windows" if os.name == "nt" else "Linux"
-    version: str = "1.1.0"
+    version: str = "2.0.0"
     mode: str = Field(default_factory=lambda: os.getenv("CYBERSHARK_ENV", "production"))
     collection_profile: str = Field(default_factory=lambda: os.getenv("COLLECTION_PROFILE", "basic"))
     windows_channels: List[str] = Field(
@@ -39,7 +39,8 @@ class ForwarderConfig(BaseModel):
     max_buffer_events: int = 10000
     batch_size: int = 100
     flush_interval_seconds: float = 1.5
-    heartbeat_interval_seconds: float = 5.0
+    heartbeat_interval_seconds: float = Field(default_factory=lambda: float(os.getenv("CYBERSHARK_HEARTBEAT_INTERVAL", "30.0")))
+    max_backoff_seconds: float = Field(default_factory=lambda: float(os.getenv("CYBERSHARK_AGENT_MAX_BACKOFF", "60.0")))
     state_file: str = Field(default_factory=lambda: os.getenv("STATE_FILE", "./forwarder_buffer/forwarder_state.json"))
     tls_verify: bool = True
     tls_ca_bundle: Optional[str] = Field(default_factory=lambda: os.getenv("CYBERSHARK_CA_BUNDLE", None))

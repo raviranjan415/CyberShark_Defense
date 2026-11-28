@@ -40,9 +40,23 @@ class Settings(BaseSettings):
     ENROLLMENT_TOKEN: str = os.getenv("ENROLLMENT_TOKEN", "CYBERSHARK-ENROLL-SECRET-2026")
     MAX_BATCH_SIZE: int = 500
     MAX_EVENT_PAYLOAD_BYTES: int = 5 * 1024 * 1024  # 5MB
+    AGENT_HEARTBEAT_INTERVAL_SECONDS: int = int(os.getenv("CYBERSHARK_HEARTBEAT_INTERVAL", "30"))
+    AGENT_CONNECTED_TIMEOUT_SECONDS: int = int(os.getenv("CYBERSHARK_CONNECTED_TIMEOUT", "120"))
+    AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS: int = int(os.getenv("CYBERSHARK_TELEMETRY_ACTIVE_THRESHOLD", "300"))
+    AGENT_MAX_BACKOFF_SECONDS: int = int(os.getenv("CYBERSHARK_AGENT_MAX_BACKOFF", "60"))
     
     # Ingestion & Inverted Index
     MAX_IN_MEMORY_EVENTS: int = 100000
+
+    # OpenSearch & Redis Infrastructure (Phase 1)
+    OPENSEARCH_ENABLED: bool = os.getenv("OPENSEARCH_ENABLED", "false").lower() == "true"
+    OPENSEARCH_URL: str = os.getenv("OPENSEARCH_URL", "http://127.0.0.1:9200")
+    OPENSEARCH_USER: str = os.getenv("OPENSEARCH_USER", "")
+    OPENSEARCH_PASSWORD: str = os.getenv("OPENSEARCH_PASSWORD", "")
+    OPENSEARCH_VERIFY_CERTS: bool = os.getenv("OPENSEARCH_VERIFY_CERTS", "true").lower() == "true"
+    REDIS_ENABLED: bool = os.getenv("REDIS_ENABLED", "false").lower() == "true"
+    REDIS_URL: str = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")
 
     # Environment Mode (Strict Isolation: production | development | demo)
     ENVIRONMENT: str = os.getenv("CYBERSHARK_ENV", "production")

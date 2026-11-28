@@ -35,6 +35,8 @@ from backend.api.routers.dfir import router as dfir_router
 from backend.api.routers.mitre import router as mitre_router
 from backend.api.routers.orchestrator import router as orchestrator_router
 from backend.api.routers.ingest import router as ingest_router
+from backend.api.routers.logs import router as logs_router
+from backend.api.routers.agents import router as agents_router
 from backend.api.routers.analyst_playbooks import router as analyst_playbooks_router
 from backend.api.routers.notifications import router as notifications_router
 
@@ -101,21 +103,10 @@ async def eps_pulse_task():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Initialize Database and Tables
-    print("[CyberShark Core] Creating database schemas...")
-    Base.metadata.create_all(bind=engine)
-    # Safely apply additive schema columns on existing SQLite databases
-    try:
-        from sqlalchemy import text, inspect
-        inspector = inspect(engine)
-        if "forwarders" in inspector.get_table_names():
-            cols = {c["name"] for c in inspector.get_columns("forwarders")}
-            with engine.begin() as conn:
-                if "revoked_at" not in cols:
-                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN revoked_at DATETIME"))
-                if "last_error" not in cols:
-                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_error VARCHAR(256)"))
-    except Exception as exc:
-        print(f"[CyberShark Core] Schema migration check note: {exc}")
+    print("[CyberShark Core] Running database schema migrations and verification...")
+    from backend.database.migrations.runner import run_pending_migrations
+    mig_res = run_pending_migrations(engine)
+    print(f"[CyberShark Core] Schema verified at version {mig_res['version']} (added={mig_res['applied_columns']})")
     
     db = SessionLocal()
     try:
@@ -236,6 +227,8 @@ app.include_router(dfir_router, prefix=settings.API_V1_STR)
 app.include_router(mitre_router, prefix=settings.API_V1_STR)
 app.include_router(orchestrator_router, prefix=settings.API_V1_STR)
 app.include_router(ingest_router, prefix=settings.API_V1_STR)
+app.include_router(logs_router, prefix=settings.API_V1_STR)
+app.include_router(agents_router, prefix=settings.API_V1_STR)
 app.include_router(analyst_playbooks_router, prefix=settings.API_V1_STR)
 app.include_router(notifications_router, prefix=settings.API_V1_STR)
 
@@ -290,9 +283,28 @@ def health_check():
 @app.get("/ready")
 @app.get(f"{settings.API_V1_STR}/ready")
 def readiness_check():
+    from backend.core.postgres import postgres_health_check
+    from backend.core.opensearch import opensearch_service
+    from backend.core.redis_bus import redis_bus
+    from backend.database.migrations.runner import verify_schema_compatibility
+
+    pg_health = postgres_health_check()
+    schema_health = verify_schema_compatibility(engine)
+    os_health = opensearch_service.health_check()
+    rd_health = redis_bus.health_check()
+    degraded = (
+        (not pg_health["connected"])
+        or (not schema_health["compatible"])
+        or (os_health["enabled"] and not os_health["connected"])
+        or (rd_health["enabled"] and not rd_health["connected"])
+    )
     return {
-        "status": "ready",
-        "database": "connected",
+        "status": "degraded" if degraded else "ready",
+        "database": "connected" if pg_health["connected"] else "error",
+        "schema": schema_health,
+        "postgres": pg_health,
+        "opensearch": os_health,
+        "redis": rd_health,
         "eventStore": f"{event_store.count()} events indexed",
-        "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
     }

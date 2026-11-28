@@ -73,7 +73,14 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
             detail="Invalid or expired enrollment token",
         )
 
-    forwarder_id = f"FWD-{uuid.uuid4().hex[:8].upper()}"
+    # Controlled re-enrollment: reuse existing identity for (org_id, hostname) when a fresh valid token is presented
+    existing_fwd = (
+        db.query(ForwarderModel)
+        .filter(ForwarderModel.org_id == org_id, ForwarderModel.hostname == req.hostname)
+        .first()
+    )
+    is_reenroll = existing_fwd is not None
+    forwarder_id = existing_fwd.id if existing_fwd else f"FWD-{uuid.uuid4().hex[:8].upper()}"
     secret_token = f"FWD_SEC_{secrets.token_hex(24)}"
     secret_hash = hashlib.sha256(secret_token.encode("utf-8")).hexdigest()
 
@@ -81,40 +88,60 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
         tok_row.used_at = now
         tok_row.used_by_forwarder_id = forwarder_id
 
-    fwd = ForwarderModel(
-        id=forwarder_id,
-        org_id=org_id,
-        hostname=req.hostname,
-        ip_address=req.ipAddress,
-        os_type=req.osType,
-        version=req.version,
-        auth_token_hash=secret_hash,
-        status="ENROLLED",
-        last_heartbeat=now,
-    )
-    db.add(fwd)
+    if existing_fwd is not None:
+        existing_fwd.ip_address = req.ipAddress
+        existing_fwd.os_type = req.osType
+        existing_fwd.version = req.version
+        existing_fwd.auth_token_hash = secret_hash
+        existing_fwd.status = "ENROLLED"
+        existing_fwd.revoked_at = None
+        existing_fwd.last_error = None
+        existing_fwd.enrolled_at = existing_fwd.enrolled_at or now
+        existing_fwd.last_authenticated_at = now
+        existing_fwd.last_heartbeat = now
+        existing_fwd.credential_rotated_at = now
+        fwd = existing_fwd
+    else:
+        fwd = ForwarderModel(
+            id=forwarder_id,
+            org_id=org_id,
+            hostname=req.hostname,
+            ip_address=req.ipAddress,
+            os_type=req.osType,
+            version=req.version,
+            auth_token_hash=secret_hash,
+            status="ENROLLED",
+            enrolled_at=now,
+            last_authenticated_at=now,
+            last_heartbeat=now,
+        )
+        db.add(fwd)
+
     db.add(
         AuditEntryModel(
             id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
             org_id=org_id,
             actor=req.hostname,
             actor_role="FORWARDER",
-            action="FORWARDER_ENROLLED",
+            action="FORWARDER_RE_ENROLLED" if is_reenroll else "FORWARDER_ENROLLED",
             entity_type="FORWARDER",
             entity_id=forwarder_id,
-            hash_sha256=hashlib.sha256(f"ENROLL:{forwarder_id}:{req.hostname}".encode("utf-8")).hexdigest(),
+            hash_sha256=hashlib.sha256(f"ENROLL:{forwarder_id}:{req.hostname}:{now.isoformat()}".encode("utf-8")).hexdigest(),
             status="VERIFIED",
-            metadata_json=json.dumps({"ipAddress": req.ipAddress, "osType": req.osType, "version": req.version}),
+            metadata_json=json.dumps({"ipAddress": req.ipAddress, "osType": req.osType, "version": req.version, "reEnrolled": is_reenroll}),
         )
     )
     db.commit()
 
     return {
         "success": True,
+        "reEnrolled": is_reenroll,
         "forwarderId": forwarder_id,
         "secretToken": secret_token,
         "config": {
             "pollIntervalSeconds": 2,
+            "heartbeatIntervalSeconds": settings.AGENT_HEARTBEAT_INTERVAL_SECONDS,
+            "maxBackoffSeconds": settings.AGENT_MAX_BACKOFF_SECONDS,
             "maxBatchSize": 100,
             "bufferPath": "./forwarder_buffer",
         },
@@ -133,6 +160,10 @@ def heartbeat(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not enrolled")
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+    if fwd.status == "SUSPENDED":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
+    if fwd.status == "SUSPENDED":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
     raw_token = authorization.replace("Bearer ", "").strip()
     computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
@@ -146,17 +177,28 @@ def heartbeat(
             db.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
 
-    fwd.events_collected = req.eventsCollected
-    fwd.events_delivered = req.eventsDelivered
-    fwd.events_failed = req.eventsFailed
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # Never overwrite server-confirmed events_delivered from heartbeat payload
+    fwd.events_collected = max(fwd.events_collected or 0, req.eventsCollected)
+    fwd.events_failed = max(fwd.events_failed or 0, req.eventsFailed)
     fwd.pending_events = req.pendingEvents
     fwd.buffer_utilization = req.bufferUtilization
-    fwd.last_heartbeat = datetime.datetime.now(datetime.timezone.utc)
-    if (req.eventsFailed > 0 and req.eventsDelivered == 0) or req.bufferUtilization >= 90.0:
+    fwd.last_heartbeat = now
+    fwd.last_authenticated_at = now
+    if (req.eventsFailed > 0 and (fwd.events_delivered or 0) == 0) or req.bufferUtilization >= 90.0:
         fwd.status = "UNHEALTHY"
         fwd.last_error = "High buffer utilization or event delivery failures"
     else:
-        fwd.status = "CONNECTED"
+        # Preserve TELEMETRY_ACTIVE if recent indexed event exists, otherwise CONNECTED
+        last_ev = fwd.last_event_indexed_at or fwd.last_event_time
+        if last_ev:
+            ev_dt = last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
+            if (now - ev_dt).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
+                fwd.status = "TELEMETRY_ACTIVE"
+            else:
+                fwd.status = "CONNECTED"
+        else:
+            fwd.status = "CONNECTED"
         fwd.last_error = None
     db.commit()
 
@@ -174,6 +216,8 @@ def ingest_events(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown forwarder ID")
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+    if fwd.status == "SUSPENDED":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
 
     # Mandatory cryptographic token validation
     if not authorization:
@@ -227,12 +271,18 @@ def ingest_events(
         accepted_ids.append(normalized["id"])
         processed_count += 1
 
-    # Update forwarder telemetry statistics
+    # Update forwarder telemetry statistics only after confirmed persistence
+    now = datetime.datetime.now(datetime.timezone.utc)
     fwd.events_delivered = (fwd.events_delivered or 0) + processed_count
     fwd.events_failed = (fwd.events_failed or 0) + quarantined_count
-    fwd.last_event_time = datetime.datetime.now(datetime.timezone.utc)
-    fwd.last_heartbeat = datetime.datetime.now(datetime.timezone.utc)
-    if fwd.status in ("ENROLLED", "CONNECTING", "DISCONNECTED", "ACTIVE", "AUTHENTICATION_FAILED"):
+    fwd.last_heartbeat = now
+    fwd.last_authenticated_at = now
+    if processed_count > 0:
+        fwd.last_event_time = now
+        fwd.last_event_indexed_at = now
+        fwd.status = "TELEMETRY_ACTIVE"
+        fwd.last_error = None
+    elif fwd.status in ("ENROLLED", "CONNECTING", "DISCONNECTED", "ACTIVE", "AUTHENTICATION_FAILED"):
         fwd.status = "CONNECTED"
         fwd.last_error = None
     db.commit()
@@ -443,18 +493,27 @@ def generate_enrollment_token(
         **inst,
     }
 
-def evaluate_forwarder_state(fwd: ForwarderModel, heartbeat_timeout_seconds: int = 120) -> str:
-    """Authoritative server-side state evaluator for the 8-state forwarder lifecycle."""
+def evaluate_forwarder_state(fwd: ForwarderModel, heartbeat_timeout_seconds: Optional[int] = None) -> str:
+    """Authoritative server-side state evaluator for the forwarder lifecycle."""
+    hb_timeout = heartbeat_timeout_seconds if heartbeat_timeout_seconds is not None else settings.AGENT_CONNECTED_TIMEOUT_SECONDS
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
         fwd.status = "REVOKED"
         return "REVOKED"
-    if fwd.status in ("AUTHENTICATION_FAILED", "UNHEALTHY"):
+    if fwd.status in ("SUSPENDED", "AUTHENTICATION_FAILED", "UNHEALTHY"):
         return fwd.status
+    now = datetime.datetime.now(datetime.timezone.utc)
     if fwd.last_heartbeat:
-        now = datetime.datetime.now(datetime.timezone.utc)
         hb_dt = fwd.last_heartbeat if fwd.last_heartbeat.tzinfo else fwd.last_heartbeat.replace(tzinfo=datetime.timezone.utc)
-        if (now - hb_dt).total_seconds() > heartbeat_timeout_seconds and fwd.status in ("CONNECTED", "ACTIVE", "ENROLLED", "CONNECTING"):
+        if (now - hb_dt).total_seconds() > hb_timeout and fwd.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED", "CONNECTING"):
             fwd.status = "DISCONNECTED"
+            return "DISCONNECTED"
+    last_ev = fwd.last_event_indexed_at or fwd.last_event_time
+    if fwd.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE") and last_ev:
+        ev_dt = last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
+        if (now - ev_dt).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
+            fwd.status = "TELEMETRY_ACTIVE"
+        else:
+            fwd.status = "CONNECTED"
     return fwd.status
 
 
@@ -463,7 +522,7 @@ def get_forwarders_summary(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Authoritative single-source-of-truth fleet metrics matching Phase 1.2 definitions."""
+    """Authoritative single-source-of-truth fleet metrics."""
     forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
     changed = False
     for f in forwarders:
@@ -473,18 +532,10 @@ def get_forwarders_summary(
     if changed:
         db.commit()
 
-    now = datetime.datetime.now(datetime.timezone.utc)
-    non_revoked = [f for f in forwarders if f.status != "REVOKED"]
+    non_revoked = [f for f in forwarders if f.status not in ("REVOKED", "SUSPENDED")]
     authenticated = [f for f in non_revoked if f.auth_token_hash and f.status != "AUTHENTICATION_FAILED"]
-    connected = [f for f in non_revoked if f.status in ("CONNECTED", "ACTIVE", "ENROLLED")]
-    telemetry_active = [
-        f for f in connected
-        if (f.events_delivered or 0) > 0
-        or (
-            f.last_event_time is not None
-            and (now - (f.last_event_time if f.last_event_time.tzinfo else f.last_event_time.replace(tzinfo=datetime.timezone.utc))).total_seconds() <= 86400
-        )
-    ]
+    connected = [f for f in non_revoked if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED")]
+    telemetry_active = [f for f in non_revoked if f.status == "TELEMETRY_ACTIVE"]
 
     avg_buf = round(
         sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked), 1
@@ -492,10 +543,12 @@ def get_forwarders_summary(
 
     return {
         "totalForwarders": len(forwarders),
+        "enrolledForwarders": len(non_revoked),
         "authenticatedDevices": len(authenticated),
         "connectedDevices": len(connected),
         "telemetryActiveDevices": len(telemetry_active),
         "disconnectedDevices": sum(1 for f in forwarders if f.status == "DISCONNECTED"),
+        "suspendedDevices": sum(1 for f in forwarders if f.status == "SUSPENDED"),
         "unhealthyDevices": sum(1 for f in forwarders if f.status == "UNHEALTHY"),
         "authFailedDevices": sum(1 for f in forwarders if f.status == "AUTHENTICATION_FAILED"),
         "revokedDevices": sum(1 for f in forwarders if f.status == "REVOKED"),
@@ -519,6 +572,36 @@ def list_forwarders(
     if changed:
         db.commit()
     return [f.to_dict() for f in forwarders]
+
+
+@router.get("/{forwarder_id}/self-status")
+def get_forwarder_self_status(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    authorization: Optional[str] = Header(None),
+):
+    """Device-authenticated verification endpoint used by installers to confirm server-side enrollment & indexing."""
+    if not authorization:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing forwarder Bearer token")
+    fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
+    if not fwd:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    if fwd.status == "REVOKED" or fwd.revoked_at is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+    raw_token = authorization.replace("Bearer ", "").strip()
+    computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
+    prev = fwd.status
+    if evaluate_forwarder_state(fwd) != prev:
+        db.commit()
+    return {
+        "forwarderId": fwd.id,
+        "status": fwd.status,
+        "lastHeartbeat": fwd.last_heartbeat.isoformat() if fwd.last_heartbeat else None,
+        "lastEventIndexedAt": (fwd.last_event_indexed_at or fwd.last_event_time).isoformat() if (fwd.last_event_indexed_at or fwd.last_event_time) else None,
+        "eventsDelivered": fwd.events_delivered or 0,
+    }
 
 
 @router.get("/{forwarder_id}/health")
@@ -597,6 +680,44 @@ def revoke_forwarder(
         pass
 
     return {"status": "revoked", "forwarderId": forwarder_id, "revokedAt": now.isoformat()}
+
+
+@router.post("/{forwarder_id}/suspend")
+def suspend_forwarder(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
+    if not fwd:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
+    if fwd.status == "REVOKED":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot suspend a revoked forwarder")
+    fwd.status = "SUSPENDED"
+    fwd.last_error = f"Suspended by {current_user.email}"
+    db.commit()
+    return {"status": "SUSPENDED", "forwarderId": forwarder_id}
+
+
+@router.post("/{forwarder_id}/unsuspend")
+def unsuspend_forwarder(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
+    if not fwd:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
+    if fwd.status != "SUSPENDED":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Forwarder is not suspended")
+    fwd.status = "DISCONNECTED"
+    fwd.last_error = None
+    db.commit()
+    return {"status": "DISCONNECTED", "forwarderId": forwarder_id}
 
 
 class OnboardingPackageRequest(BaseModel):
@@ -700,9 +821,9 @@ def test_forwarder_onboarding_connection(
         hb_ok = (now - hb_dt).total_seconds() < 120
 
     host_events, total_host_events = event_store.query_events(host=fwd.hostname, org_id=tenant_id, limit=5)
-    connected = fwd.status in ("ACTIVE", "ENROLLED", "CONNECTED") and hb_ok
+    connected = fwd.status in ("ACTIVE", "ENROLLED", "CONNECTED", "TELEMETRY_ACTIVE") and hb_ok
     derived_status = fwd.status
-    if fwd.status not in ("REVOKED", "AUTHENTICATION_FAILED", "UNHEALTHY"):
+    if fwd.status not in ("REVOKED", "SUSPENDED", "AUTHENTICATION_FAILED", "UNHEALTHY", "TELEMETRY_ACTIVE"):
         derived_status = "CONNECTED" if connected else "DISCONNECTED"
     return {
         "forwarderId": fwd.id,

@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import stat
 import time
 import httpx
@@ -18,7 +19,7 @@ class ForwarderHTTPClient:
         verify_opt = config.tls_ca_bundle if config.tls_ca_bundle else config.tls_verify
         self.client = httpx.Client(timeout=10.0, verify=verify_opt)
         self.backoff_seconds = 1.0
-        self.max_backoff = 30.0
+        self.max_backoff = getattr(config, "max_backoff_seconds", 60.0)
         self.last_error: str | None = None
 
     def _secure_state_file(self, path: str):
@@ -29,8 +30,12 @@ class ForwarderHTTPClient:
             pass
 
     def enroll(self) -> bool:
-        """Enroll forwarder with receiver gateway if not already registered."""
-        if os.path.exists(self.config.state_file):
+        """
+        Enroll or re-enroll forwarder with receiver gateway.
+        If a fresh enrollment_token is explicitly provided, always enroll/re-enroll with it
+        so revoked endpoints can cleanly obtain fresh credentials instead of reusing stale state.
+        """
+        if not self.config.enrollment_token and os.path.exists(self.config.state_file):
             try:
                 with open(self.config.state_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -126,5 +131,6 @@ class ForwarderHTTPClient:
             return False
 
     def _apply_backoff(self):
-        time.sleep(self.backoff_seconds)
+        jitter = random.uniform(0.8, 1.2)
+        time.sleep(min(self.backoff_seconds * jitter, self.max_backoff))
         self.backoff_seconds = min(self.backoff_seconds * 1.5, self.max_backoff)

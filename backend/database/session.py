@@ -29,6 +29,14 @@ def ensure_schema_columns(target_engine=engine):
                     conn.execute(text("ALTER TABLE forwarders ADD COLUMN revoked_at DATETIME"))
                 if "last_error" not in cols:
                     conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_error VARCHAR(256)"))
+                if "enrolled_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN enrolled_at DATETIME"))
+                if "last_authenticated_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_authenticated_at DATETIME"))
+                if "last_event_indexed_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_event_indexed_at DATETIME"))
+                if "credential_rotated_at" not in cols:
+                    conn.execute(text("ALTER TABLE forwarders ADD COLUMN credential_rotated_at DATETIME"))
     except Exception as exc:
         print(f"[CyberShark DB] Schema column check note: {exc}")
 

@@ -324,8 +324,12 @@ class ForwarderModel(Base):
     version = Column(String(32), nullable=False, default="1.0.0")
     config_version = Column(String(32), nullable=False, default="1.0")
     auth_token_hash = Column(String(256), nullable=False)
-    status = Column(String(32), nullable=False, default="ENROLLED")  # PENDING_ENROLLMENT, ENROLLED, CONNECTING, CONNECTED, DISCONNECTED, AUTHENTICATION_FAILED, REVOKED, UNHEALTHY
+    status = Column(String(32), nullable=False, default="ENROLLED")  # PENDING_ENROLLMENT, ENROLLED, CONNECTING, CONNECTED, TELEMETRY_ACTIVE, DISCONNECTED, AUTHENTICATION_FAILED, REVOKED, SUSPENDED, UNHEALTHY
     revoked_at = Column(DateTime, nullable=True)
+    enrolled_at = Column(DateTime, nullable=True)
+    last_authenticated_at = Column(DateTime, nullable=True)
+    last_event_indexed_at = Column(DateTime, nullable=True)
+    credential_rotated_at = Column(DateTime, nullable=True)
     last_error = Column(String(256), nullable=True)
     events_collected = Column(Integer, default=0)
     events_delivered = Column(Integer, default=0)
@@ -350,6 +354,11 @@ class ForwarderModel(Base):
             "configVersion": self.config_version,
             "status": self.status,
             "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
+            "enrolledAt": (self.enrolled_at or self.created_at).isoformat() if (self.enrolled_at or self.created_at) else None,
+            "lastAuthenticatedAt": self.last_authenticated_at.isoformat() if self.last_authenticated_at else None,
+            "lastEventReceivedAt": self.last_event_time.isoformat() if self.last_event_time else None,
+            "lastEventIndexedAt": (self.last_event_indexed_at or self.last_event_time).isoformat() if (self.last_event_indexed_at or self.last_event_time) else None,
+            "credentialRotatedAt": self.credential_rotated_at.isoformat() if self.credential_rotated_at else None,
             "lastError": self.last_error,
             "eventsCollected": self.events_collected,
             "eventsDelivered": self.events_delivered,
