@@ -1,6 +1,6 @@
 import datetime
 import uuid
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from backend.engine.event_store import event_store
 from backend.database.session import SessionLocal
 from backend.database.models import IncidentModel, AssetModel, AlertModel
@@ -14,29 +14,44 @@ class AIAnalystEngine:
     def __init__(self):
         pass
 
-    def investigate(self, query: str) -> Dict[str, Any]:
+    def investigate(self, query: str, org_id: Optional[str] = None) -> Dict[str, Any]:
         report_id = f"RPT-AI-{uuid.uuid4().hex[:6].upper()}"
-        now_iso = datetime.datetime.utcnow().isoformat() + "Z"
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-        # Search for pertinent evidence matching the query in event store
-        matched_events, total = event_store.query_events(query=query, limit=20)
+        # Search for pertinent evidence matching the query in event store (tenant-scoped)
+        matched_events, total = event_store.query_events(query=query, org_id=org_id, limit=20)
         evidence_ids = [ev["id"] for ev in matched_events]
+        matched_hosts = {str(ev.get("host") or "").lower() for ev in matched_events if ev.get("host")}
 
         db = SessionLocal()
         try:
-            # Check for related database incidents
-            incidents = db.query(IncidentModel).all()
-            related_incidents = [inc.id for inc in incidents if any(k in inc.title.lower() for k in query.lower().split() if len(k) > 3)]
-            if not related_incidents and incidents:
-                related_incidents = [incidents[0].id]
+            inc_q = db.query(IncidentModel)
+            asset_q = db.query(AssetModel)
+            if org_id:
+                inc_q = inc_q.filter(IncidentModel.org_id == org_id)
+                asset_q = asset_q.filter(AssetModel.org_id == org_id)
 
-            # Check for related assets
-            assets = db.query(AssetModel).all()
-            related_assets = [a.id for a in assets if a.hostname.lower() in query.lower() or a.ip in query]
-            if not related_assets and assets:
-                related_assets = [assets[0].id]
+            incidents = inc_q.all()
+            query_terms = [k for k in query.lower().split() if len(k) > 3]
+            related_incidents = [
+                inc.id for inc in incidents if any(k in (inc.title or "").lower() or k in (inc.summary or "").lower() for k in query_terms)
+            ]
+
+            assets = asset_q.all()
+            related_assets = [
+                a.id
+                for a in assets
+                if (a.hostname and (a.hostname.lower() in query.lower() or a.hostname.lower() in matched_hosts))
+                or (a.ip and a.ip in query)
+            ]
         finally:
             db.close()
+
+        mitre_list = sorted({
+            str(ev.get("mitreTechnique") or ev.get("techniqueId"))
+            for ev in matched_events
+            if ev.get("mitreTechnique") or ev.get("techniqueId")
+        })
 
         # Determine grounded verdict
         critical_count = sum(1 for ev in matched_events if ev.get("severity") == "critical")
@@ -102,7 +117,7 @@ class AIAnalystEngine:
             "evidenceIds": evidence_ids,
             "relatedAssetIds": related_assets,
             "relatedIncidentIds": related_incidents,
-            "mitreTechniques": ["T1110.001 - Brute Force", "T1059.001 - PowerShell"],
+            "mitreTechniques": mitre_list,
             "recommendations": recommendations,
         }
 

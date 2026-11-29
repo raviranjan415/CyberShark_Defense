@@ -344,6 +344,13 @@ class ForwarderModel(Base):
     created_at = Column(DateTime, default=utc_now)
 
     def to_dict(self):
+        def _utc_iso(dt):
+            if dt is None:
+                return None
+            if dt.tzinfo is None:
+                return dt.isoformat() + "Z"
+            return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
         return {
             "id": self.id,
             "orgId": self.org_id,
@@ -353,24 +360,24 @@ class ForwarderModel(Base):
             "version": self.version,
             "configVersion": self.config_version,
             "status": self.status,
-            "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
-            "enrolledAt": (self.enrolled_at or self.created_at).isoformat() if (self.enrolled_at or self.created_at) else None,
-            "lastAuthenticatedAt": self.last_authenticated_at.isoformat() if self.last_authenticated_at else None,
-            "lastEventReceivedAt": self.last_event_time.isoformat() if self.last_event_time else None,
-            "lastEventIndexedAt": (self.last_event_indexed_at or self.last_event_time).isoformat() if (self.last_event_indexed_at or self.last_event_time) else None,
-            "credentialRotatedAt": self.credential_rotated_at.isoformat() if self.credential_rotated_at else None,
+            "revokedAt": _utc_iso(self.revoked_at),
+            "enrolledAt": _utc_iso(self.enrolled_at or self.created_at),
+            "lastAuthenticatedAt": _utc_iso(self.last_authenticated_at),
+            "lastEventReceivedAt": _utc_iso(self.last_event_time),
+            "lastEventIndexedAt": _utc_iso(self.last_event_indexed_at or self.last_event_time),
+            "credentialRotatedAt": _utc_iso(self.credential_rotated_at),
             "lastError": self.last_error,
             "eventsCollected": self.events_collected,
             "eventsDelivered": self.events_delivered,
             "eventsFailed": self.events_failed,
             "pendingEvents": self.pending_events,
             "bufferUtilization": self.buffer_utilization,
-            "lastHeartbeat": self.last_heartbeat.isoformat() if self.last_heartbeat else None,
-            "lastEventTime": self.last_event_time.isoformat() if self.last_event_time else None,
+            "lastHeartbeat": _utc_iso(self.last_heartbeat),
+            "lastEventTime": _utc_iso(self.last_event_time),
             "assignedAssetId": self.assigned_asset_id,
             "collectionPolicies": json.loads(self.collection_policies) if self.collection_policies else [],
             "monitoredSources": json.loads(self.monitored_sources) if self.monitored_sources else [],
-            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "createdAt": _utc_iso(self.created_at),
         }
 
 class AssetModel(Base):
@@ -410,7 +417,7 @@ class AssetModel(Base):
             "openPorts": json.loads(self.open_ports) if self.open_ports else [],
             "activeServices": json.loads(self.active_services) if self.active_services else [],
             "tags": json.loads(self.tags) if self.tags else [],
-            "vulnerabilityCount": {"critical": 0, "high": 1, "medium": 2, "low": 1},
+            "vulnerabilityCount": {"critical": 0, "high": 0, "medium": 0, "low": 0},
             "incidentCount": self.incident_count,
             "lastSeen": self.last_seen.isoformat() if self.last_seen else None,
             "lastScan": self.last_scan.isoformat() if self.last_scan else None,

@@ -4,7 +4,7 @@ import threading
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
 from backend.database.session import SessionLocal
-from backend.database.models import AlertModel, IncidentModel, EvidenceModel, ThreatIntelligenceModel as ThreatIndicatorModel, DetectionRuleModel
+from backend.database.models import AlertModel, AssetModel, IncidentModel, EvidenceModel, ThreatIntelligenceModel as ThreatIndicatorModel, DetectionRuleModel
 from backend.api.routers.threats import THREAT_INDICATORS
 
 class DetectionEngine:
@@ -122,20 +122,30 @@ class DetectionEngine:
                 "windowsupdate", "sccm", "ansible-playbook",
             ]
             untrusted_parents = ["winword.exe", "excel.exe", "outlook.exe", "mshta.exe", "wscript.exe"]
-            parent_proc = (event.get("parentProcess") or event.get("parent_process") or "").lower()
+            parent_proc = (
+                event.get("parentProcess")
+                or event.get("parent_process")
+                or event.get("parentImage")
+                or ""
+            ).lower()
+            cmd_line = str(event.get("commandLine") or event.get("scriptBlockText") or "").lower()
+            proc_image = str(event.get("image") or event.get("processName") or "").lower()
+            target_image = str(event.get("targetImage") or "").lower()
+            win_event_id = int(event.get("eventId")) if str(event.get("eventId", "")).isdigit() else 0
+            combined_proc_text = f"{raw_log} {event_type} {cmd_line} {proc_image}"
 
-            matched_patterns = [pat for pat in high_risk_patterns if pat in raw_log or pat in event_type]
-            is_benign_admin = any(bm in raw_log for bm in benign_admin_markers) and not matched_patterns
+            matched_patterns = [pat for pat in high_risk_patterns if pat in combined_proc_text]
+            is_benign_admin = any(bm in combined_proc_text for bm in benign_admin_markers) and not matched_patterns
 
             proc_risk = 0
-            if "powershell" in raw_log or "powershell" in event_type:
+            if "powershell" in combined_proc_text:
                 proc_risk += 15
             proc_risk += 45 * len(matched_patterns)
             if any(sev_pat in matched_patterns for sev_pat in ("mimikatz", "vssadmin delete shadows")):
                 proc_risk += 35
             elif any(sev_pat in matched_patterns for sev_pat in ("downloadstring", "invoke-expression", "encodedcommand", "-enc")):
                 proc_risk += 20
-            if "bypass" in raw_log and matched_patterns:
+            if "bypass" in combined_proc_text and matched_patterns:
                 proc_risk += 20
             if any(up in parent_proc for up in untrusted_parents):
                 proc_risk += 30
@@ -164,6 +174,83 @@ class DetectionEngine:
                     entity_key=f"{host}:{top_pat}",
                     org_id=org_id,
                     confidence_score=dyn_conf,
+                )
+
+            # Rule 3b: Windows Security / System Audit Log Tampering (1102 / 104)
+            src_low = str(event.get("source") or "").lower()
+            if win_event_id in (1102, 104) and ("security" in src_low or "system" in src_low):
+                self._trigger_alert(
+                    rule_id="DET-TAMPER-001",
+                    title=f"Windows Audit / Event Log Cleared (EventID {win_event_id}) on {host}",
+                    severity="critical",
+                    category="Audit",
+                    source=event.get("source", "Windows/Security"),
+                    host=host,
+                    evidence_ids=[event_id],
+                    description=f"Security or System event log was cleared on host {host} by {user}.",
+                    mitre_tactic="Defense Evasion",
+                    mitre_technique="Indicator Removal: Clear Windows Event Logs",
+                    technique_id="T1070.001",
+                    entity_key=f"{host}:{win_event_id}",
+                    org_id=org_id,
+                    confidence_score=96.0,
+                )
+
+            # Rule 3c: XDR Sysmon Process Injection / LSASS Credential Dump / Process Tampering
+            if "sysmon" in src_low and (win_event_id in (8, 25) or (win_event_id == 10 and "lsass.exe" in target_image)):
+                self._trigger_alert(
+                    rule_id="DET-XDR-001",
+                    title=f"XDR Process Injection / Credential Access (Sysmon {win_event_id}) on {host}",
+                    severity="critical",
+                    category="Endpoint",
+                    source=event.get("source", "Windows/Sysmon"),
+                    host=host,
+                    evidence_ids=[event_id],
+                    description=f"Sysmon Event {win_event_id} observed on {host} targeting '{target_image or proc_image}' (user={user}).",
+                    mitre_tactic="Credential Access" if win_event_id == 10 else "Privilege Escalation",
+                    mitre_technique="OS Credential Dumping: LSASS Memory" if win_event_id == 10 else "Process Injection",
+                    technique_id="T1003.001" if win_event_id == 10 else "T1055",
+                    entity_key=f"{host}:SYSMON-{win_event_id}",
+                    org_id=org_id,
+                    confidence_score=94.0,
+                )
+
+            # Rule 3d: Persistence & Privileged Identity Escalation (4698, 7045, 4697, 4720, 4728, 4732, 4756)
+            if win_event_id in (4698, 7045, 4697, 4720, 4728, 4732, 4756):
+                self._trigger_alert(
+                    rule_id="DET-PERSIST-001",
+                    title=f"Windows Persistence / Privileged Change (EventID {win_event_id}) on {host}",
+                    severity="high",
+                    category="Persistence",
+                    source=event.get("source", "Windows"),
+                    host=host,
+                    evidence_ids=[event_id],
+                    description=f"Persistence or privilege change event {win_event_id} detected on {host} (user={user}).",
+                    mitre_tactic="Persistence",
+                    mitre_technique="Create or Modify System Process / Account",
+                    technique_id="T1543.003" if win_event_id in (7045, 4697) else "T1053.005",
+                    entity_key=f"{host}:PERSIST-{win_event_id}",
+                    org_id=org_id,
+                    confidence_score=87.0,
+                )
+
+            # Rule 3e: Windows Defender Threat Detection (1116, 1117, 1119)
+            if "defender" in src_low and win_event_id in (1116, 1117, 1119):
+                self._trigger_alert(
+                    rule_id="DET-EDR-001",
+                    title=f"Windows Defender Threat Detection (EventID {win_event_id}) on {host}",
+                    severity="high",
+                    category="Endpoint",
+                    source=event.get("source", "Windows/Defender"),
+                    host=host,
+                    evidence_ids=[event_id],
+                    description=f"Windows Defender logged threat event {win_event_id} on {host}.",
+                    mitre_tactic="Execution",
+                    mitre_technique="User Execution: Malicious File",
+                    technique_id="T1204.002",
+                    entity_key=f"{host}:DEF-{win_event_id}",
+                    org_id=org_id,
+                    confidence_score=92.0,
                 )
 
             # Rule 4: Network Port Scan Sweep
@@ -335,6 +422,14 @@ class DetectionEngine:
                 description=description,
             )
             db.add(alert)
+            if host and host != "unknown":
+                matching_asset = db.query(AssetModel).filter(
+                    AssetModel.org_id == org_id,
+                    AssetModel.hostname == host,
+                ).first()
+                if matching_asset:
+                    delta = 25 if severity == "critical" else (15 if severity == "high" else 8)
+                    matching_asset.risk_score = min(100, (matching_asset.risk_score or 0) + delta)
             db.commit()
             print(f"[DetectionEngine] Triggered Alert {alert_id}: {title}")
         except Exception as e:

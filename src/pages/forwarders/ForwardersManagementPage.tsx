@@ -48,6 +48,9 @@ export const ForwardersManagementPage: React.FC = () => {
   const [enrollData, setEnrollData] = useState<any>(null);
   const [copiedBash, setCopiedBash] = useState(false);
   const [copiedPs, setCopiedPs] = useState(false);
+  const [copiedFw, setCopiedFw] = useState(false);
+  const [targetScope, setTargetScope] = useState<'lan' | 'local'>('lan');
+  const [selectedServerUrl, setSelectedServerUrl] = useState<string>('');
   const [showTroubleshooting, setShowTroubleshooting] = useState(false);
 
   const fetchForwarders = async () => {
@@ -70,10 +73,17 @@ export const ForwardersManagementPage: React.FC = () => {
     fetchForwarders();
   }, []);
 
-  const handleGenerateToken = async () => {
+  const handleGenerateToken = async (scopeOverride?: 'lan' | 'local', serverUrlOverride?: string) => {
+    const scopeToUse = scopeOverride ?? targetScope;
+    const payload: Record<string, string> = { targetScope: scopeToUse };
+    if (serverUrlOverride) {
+      payload.serverUrl = serverUrlOverride;
+    }
     try {
-      const res = await apiClient.post('/forwarders/generate-token');
+      const res = await apiClient.post('/forwarders/generate-token', payload);
       setEnrollData(res.data);
+      setTargetScope((res.data?.targetScope === 'local' ? 'local' : 'lan'));
+      setSelectedServerUrl(res.data?.serverUrl || '');
       setEnrollModalOpen(true);
     } catch (e) {
       setActionMsg('Failed to generate enrollment token');
@@ -140,7 +150,7 @@ export const ForwardersManagementPage: React.FC = () => {
             <span>Refresh Fleet</span>
           </button>
           <button
-            onClick={handleGenerateToken}
+            onClick={() => handleGenerateToken()}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold shadow-sm transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -241,7 +251,14 @@ export const ForwardersManagementPage: React.FC = () => {
                           {statusStr}
                         </span>
                         {f.lastError && (
-                          <div className="text-[10px] text-rose-400 mt-0.5 max-w-[200px] truncate" title={f.lastError}>
+                          <div
+                            className={`text-[10px] mt-0.5 max-w-[240px] truncate ${
+                              statusStr === 'TELEMETRY_ACTIVE' || statusStr === 'CONNECTED'
+                                ? 'text-amber-400'
+                                : 'text-rose-400'
+                            }`}
+                            title={f.lastError}
+                          >
                             {f.lastError}
                           </div>
                         )}
@@ -321,6 +338,94 @@ export const ForwardersManagementPage: React.FC = () => {
                 </span>
                 <button onClick={() => setEnrollModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
               </div>
+            </div>
+
+            {/* Target Network Selector (Localhost vs LAN Multi-Laptop) */}
+            <div className="p-2.5 bg-[#070b14] border border-[#16223b] rounded space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400 uppercase font-bold">
+                  Target Endpoint Reachability
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateToken('lan')}
+                    className={`px-2.5 py-1 rounded text-[10px] font-bold border transition-colors ${
+                      targetScope === 'lan'
+                        ? 'bg-cyan-950 text-cyan-300 border-cyan-700'
+                        : 'bg-[#0c1220] text-slate-400 border-[#1e2d47] hover:text-slate-200'
+                    }`}
+                  >
+                    LAN / Remote Laptop {enrollData.primaryLanIp ? `(${enrollData.primaryLanIp})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateToken('local')}
+                    className={`px-2.5 py-1 rounded text-[10px] font-bold border transition-colors ${
+                      targetScope === 'local'
+                        ? 'bg-cyan-950 text-cyan-300 border-cyan-700'
+                        : 'bg-[#0c1220] text-slate-400 border-[#1e2d47] hover:text-slate-200'
+                    }`}
+                  >
+                    This PC (127.0.0.1)
+                  </button>
+                </div>
+              </div>
+
+              {Array.isArray(enrollData.lanCandidates) && enrollData.lanCandidates.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                  <span className="text-slate-500">Detected Interfaces:</span>
+                  <select
+                    value={selectedServerUrl}
+                    onChange={(e) => handleGenerateToken('lan', e.target.value)}
+                    className="bg-[#060a12] border border-[#1e2d47] rounded px-2 py-1 text-slate-200 text-[10px]"
+                  >
+                    {enrollData.localServerUrl && (
+                      <option value={enrollData.localServerUrl}>
+                        Loopback — {enrollData.localServerUrl}
+                      </option>
+                    )}
+                    {enrollData.lanCandidates.map((c: any) => {
+                      const candUrl = `http://${c.ip}:${enrollData.backendPort || 8080}`;
+                      return (
+                        <option key={c.ip} value={candUrl}>
+                          {c.interface} ({c.isPrimary ? 'Primary LAN' : c.isVirtual ? 'Virtual Adapter' : 'LAN'}) — {candUrl}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              {Array.isArray(enrollData.lanGuidance) && enrollData.lanGuidance.length > 0 && (
+                <div className="text-[10px] text-amber-300/90 space-y-0.5">
+                  {enrollData.lanGuidance.map((g: string, idx: number) => (
+                    <div key={idx}>• {g}</div>
+                  ))}
+                </div>
+              )}
+
+              {targetScope === 'lan' && enrollData.firewallRuleCommand && (
+                <div className="relative pt-1">
+                  <span className="text-[10px] text-slate-500 block mb-1">
+                    Run once in elevated PowerShell on Server PC to allow friend&apos;s laptop inbound TCP {enrollData.backendPort || 8080}:
+                  </span>
+                  <pre className="p-2 pr-8 bg-[#060a12] border border-[#182235] rounded text-cyan-200 text-[10px] overflow-x-auto whitespace-pre-wrap break-all">
+                    {enrollData.firewallRuleCommand}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(enrollData.firewallRuleCommand || '');
+                      setCopiedFw(true);
+                      setTimeout(() => setCopiedFw(false), 2000);
+                    }}
+                    className="absolute right-2 bottom-2 p-1 bg-[#121b2f] hover:bg-[#1a2742] rounded text-slate-300 border border-[#1e2d47]"
+                  >
+                    {copiedFw ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Metadata Grid */}

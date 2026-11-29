@@ -1,7 +1,112 @@
+import ipaddress
 import os
 import socket
-from typing import List, ClassVar
+from typing import Any, ClassVar, Dict, List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_VIRTUAL_NIC_MARKERS = (
+    "vmware",
+    "vmnet",
+    "vethernet",
+    "virtualbox",
+    "vbox",
+    "docker",
+    "wsl",
+    "hyper-v",
+    "loopback",
+    "isatap",
+    "teredo",
+    "bluetooth",
+)
+
+
+def is_private_lan_host(host: str) -> bool:
+    """Return True if host is an RFC1918 private LAN IPv4 address (excluding loopback)."""
+    try:
+        ip = ipaddress.ip_address(host.strip())
+        return ip.is_private and not ip.is_loopback and not ip.is_link_local and ip.version == 4
+    except ValueError:
+        return False
+
+
+def detect_lan_ipv4_candidates() -> List[Dict[str, Any]]:
+    """
+    Discover non-loopback IPv4 addresses on active network interfaces.
+    Ranks primary outbound Wi-Fi/Ethernet NICs ahead of virtual adapters.
+    """
+    primary_outbound = ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            primary_outbound = s.getsockname()[0]
+    except Exception:
+        primary_outbound = ""
+
+    seen: Dict[str, Dict[str, Any]] = {}
+
+    try:
+        import psutil
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for iface, iface_addrs in addrs.items():
+            st = stats.get(iface)
+            if st is not None and not st.isup:
+                continue
+            low_iface = iface.lower()
+            is_virtual = any(marker in low_iface for marker in _VIRTUAL_NIC_MARKERS)
+            for addr in iface_addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip = addr.address
+                if not ip or ip.startswith("127.") or ip.startswith("169.254.") or ip == "0.0.0.0":
+                    continue
+                is_primary = (ip == primary_outbound) or (not is_virtual and is_private_lan_host(ip) and not primary_outbound)
+                existing = seen.get(ip)
+                if not existing or (is_primary and not existing["isPrimary"]):
+                    seen[ip] = {
+                        "ip": ip,
+                        "interface": iface,
+                        "isPrimary": ip == primary_outbound,
+                        "isVirtual": is_virtual,
+                    }
+    except Exception:
+        pass
+
+    try:
+        for _, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = sockaddr[0]
+            if not ip or ip.startswith("127.") or ip.startswith("169.254.") or ip == "0.0.0.0":
+                continue
+            if ip not in seen:
+                seen[ip] = {
+                    "ip": ip,
+                    "interface": "host",
+                    "isPrimary": ip == primary_outbound,
+                    "isVirtual": False,
+                }
+    except Exception:
+        pass
+
+    if primary_outbound and not primary_outbound.startswith("127.") and primary_outbound not in seen:
+        seen[primary_outbound] = {
+            "ip": primary_outbound,
+            "interface": "outbound",
+            "isPrimary": True,
+            "isVirtual": False,
+        }
+
+    candidates = list(seen.values())
+    candidates.sort(key=lambda c: (not c["isPrimary"], c["isVirtual"], c["ip"]))
+    return candidates
+
+
+def detect_primary_lan_ip(candidates: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+    items = candidates if candidates is not None else detect_lan_ipv4_candidates()
+    for item in items:
+        if not item.get("isVirtual"):
+            return item["ip"]
+    return items[0]["ip"] if items else None
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="allow")
@@ -73,8 +178,11 @@ class Settings(BaseSettings):
     def resolved_server_url(self) -> str:
         if self.PUBLIC_SERVER_URL.strip():
             return self.PUBLIC_SERVER_URL.strip().rstrip("/")
-        scheme = "https" if self.DEPLOYMENT_PROFILE.lower() in ("lan", "staging", "production") else "http"
-        return f"{scheme}://{self.BACKEND_HOST}:{self.BACKEND_PORT}"
+        host = self.BACKEND_HOST.strip()
+        if not host or host in ("0.0.0.0", "::"):
+            host = detect_primary_lan_ip() or "127.0.0.1"
+        scheme = "https" if self.DEPLOYMENT_PROFILE.lower() in ("staging", "production") else "http"
+        return f"{scheme}://{host}:{self.BACKEND_PORT}"
 
     @property
     def resolved_installer_base_url(self) -> str:
@@ -98,17 +206,24 @@ class Settings(BaseSettings):
 settings = Settings()
 
 try:
-    local_addresses: set[str] = set()
-    local_addresses.add(socket.gethostbyname(socket.gethostname()))
+    local_addresses: set[str] = {
+        socket.gethostname(),
+        socket.getfqdn(),
+        "localhost",
+        "127.0.0.1",
+    }
+    for cand in detect_lan_ipv4_candidates():
+        local_addresses.add(cand["ip"])
     for _, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
         address = sockaddr[0]
         if ":" not in address:
             local_addresses.add(address)
     for address in local_addresses:
-        for port in (3000, 3001):
-            origin = f"http://{address}:{port}"
-            if origin not in settings.BACKEND_CORS_ORIGINS:
-                settings.BACKEND_CORS_ORIGINS.append(origin)
+        for port in (3000, 3001, 5173):
+            for scheme in ("http", "https"):
+                origin = f"{scheme}://{address}:{port}"
+                if origin not in settings.BACKEND_CORS_ORIGINS:
+                    settings.BACKEND_CORS_ORIGINS.append(origin)
         if address not in settings.TRUSTED_HOSTS:
             settings.TRUSTED_HOSTS.append(address)
 except Exception:

@@ -35,11 +35,18 @@ def get_system_health_overview(
     mem_info = proc.memory_info()
     cpu_percent = psutil.cpu_percent(interval=0.1)
 
+    non_revoked = [f for f in forwarders if f.status not in ("REVOKED", "SUSPENDED")]
     total_events = event_store.count()
-    active_forwarders = sum(1 for f in forwarders if f.status == "ACTIVE")
+    active_forwarders = sum(
+        1 for f in forwarders if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED")
+    )
     active_connectors = sum(1 for c in connectors if c.status == "CONNECTED")
     real_eps = event_store.get_real_eps()
-    total_eps = round(sum(c.eps for c in connectors), 1) if connectors else real_eps
+    connector_eps = sum((c.eps or 0.0) for c in connectors)
+    total_eps = round(max(real_eps, connector_eps), 2)
+    avg_buf_pct = round(
+        sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked), 1
+    ) if non_revoked else 0.0
 
     return {
         "status": "HEALTHY",
@@ -50,8 +57,8 @@ def get_system_health_overview(
             "peakEpsCapacity": 12500,
             "averageIngestionLagSeconds": 0.45,
             "totalEventsIndexed": total_events,
-            "dropoutsLast24h": 0,
-            "bufferUtilizationPercent": 1.8,
+            "dropoutsLast24h": sum((f.events_failed or 0) for f in forwarders),
+            "bufferUtilizationPercent": avg_buf_pct,
         },
         "components": {
             "database": {"status": "HEALTHY", "driver": "SQLite WAL / PostgreSQL Ready", "poolConnectionsActive": 3},

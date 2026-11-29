@@ -10,12 +10,12 @@ import urllib.parse
 import uuid
 import zipfile
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, status, Header, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status, Header, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from backend.config import settings
+from backend.config import settings, detect_lan_ipv4_candidates, detect_primary_lan_ip, is_private_lan_host
 from backend.database.session import get_db
-from backend.database.models import ForwarderModel, UserModel, AuditEntryModel, EnrollmentTokenModel
+from backend.database.models import AssetModel, ForwarderModel, UserModel, AuditEntryModel, EnrollmentTokenModel
 from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, verify_tenant_access
 from backend.engine.event_store import event_store
 from backend.engine.detection_engine import detection_engine
@@ -24,6 +24,14 @@ router = APIRouter(prefix="/forwarders", tags=["Forwarders & Telemetry Ingestion
 
 # Ephemeral + DB-tracked dynamic enrollment tokens
 GENERATED_ENROLLMENT_TOKENS: set = set()
+
+
+def _format_utc_iso(dt: Optional[datetime.datetime]) -> str:
+    target = dt or datetime.datetime.now(datetime.timezone.utc)
+    if target.tzinfo is None:
+        return target.isoformat() + "Z"
+    return target.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
 
 class EnrollmentRequest(BaseModel):
     enrollmentToken: str
@@ -41,6 +49,18 @@ class HeartbeatRequest(BaseModel):
     bufferUtilization: float = 0.0
     cpuPercent: Optional[float] = None
     memoryPercent: Optional[float] = None
+    uptimeSeconds: Optional[float] = None
+    osUser: Optional[str] = None
+    hostname: Optional[str] = None
+    channelStatus: Optional[Dict[str, Any]] = None
+    collectionErrors: Optional[Dict[str, str]] = None
+
+
+class GenerateTokenRequest(BaseModel):
+    targetScope: Optional[str] = None  # "local" | "lan" | "custom"
+    serverUrl: Optional[str] = None
+    installerBaseUrl: Optional[str] = None
+    expiresInHours: int = 24
 
 class IngestionBatchRequest(BaseModel):
     batchId: str = Field(default_factory=lambda: f"BATCH-{uuid.uuid4().hex[:6]}")
@@ -131,6 +151,35 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
             metadata_json=json.dumps({"ipAddress": req.ipAddress, "osType": req.osType, "version": req.version, "reEnrolled": is_reenroll}),
         )
     )
+
+    # Sync enrolled endpoint into Asset Inventory automatically
+    asset = db.query(AssetModel).filter(
+        AssetModel.org_id == org_id,
+        AssetModel.hostname == req.hostname,
+    ).first()
+    if asset is None:
+        asset_type = "SERVER" if "server" in req.osType.lower() else "WORKSTATION"
+        asset = AssetModel(
+            id=f"AST-{uuid.uuid4().hex[:8].upper()}",
+            org_id=org_id,
+            hostname=req.hostname,
+            ip=req.ipAddress,
+            os=req.osType,
+            type=asset_type,
+            location="LAN Endpoint",
+            status="ONLINE",
+            risk_score=10,
+            evidence_trust_score=95,
+            last_seen=now,
+        )
+        db.add(asset)
+    else:
+        asset.ip = req.ipAddress
+        asset.os = req.osType
+        asset.status = "ONLINE"
+        asset.last_seen = now
+    fwd.assigned_asset_id = asset.id
+
     db.commit()
 
     return {
@@ -162,8 +211,6 @@ def heartbeat(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
     if fwd.status == "SUSPENDED":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
-    if fwd.status == "SUSPENDED":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
     raw_token = authorization.replace("Bearer ", "").strip()
     computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
@@ -185,6 +232,13 @@ def heartbeat(
     fwd.buffer_utilization = req.bufferUtilization
     fwd.last_heartbeat = now
     fwd.last_authenticated_at = now
+    if req.channelStatus and isinstance(req.channelStatus, dict):
+        available_sources = req.channelStatus.get("activeChannels")
+        if isinstance(available_sources, list) and available_sources:
+            try:
+                fwd.monitored_sources = json.dumps(available_sources[:64])
+            except Exception:
+                pass
     if (req.eventsFailed > 0 and (fwd.events_delivered or 0) == 0) or req.bufferUtilization >= 90.0:
         fwd.status = "UNHEALTHY"
         fwd.last_error = "High buffer utilization or event delivery failures"
@@ -199,10 +253,14 @@ def heartbeat(
                 fwd.status = "CONNECTED"
         else:
             fwd.status = "CONNECTED"
-        fwd.last_error = None
+        if req.collectionErrors:
+            first_err = next(iter(req.collectionErrors.items()))
+            fwd.last_error = f"{first_err[0]}: {str(first_err[1])[:200]}"
+        else:
+            fwd.last_error = None
     db.commit()
 
-    return {"status": "acknowledged", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"}
+    return {"status": "acknowledged", "serverStatus": fwd.status, "timestamp": _format_utc_iso(now)}
 
 @router.post("/{forwarder_id}/events")
 def ingest_events(
@@ -293,7 +351,7 @@ def ingest_events(
         "received": len(payload.events),
         "persisted": processed_count,
         "acceptedIds": accepted_ids,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "timestamp": _format_utc_iso(now),
     }
 
 _INSTALLER_DIR = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "installers"
@@ -319,15 +377,55 @@ def build_forwarder_package_zip() -> tuple[bytes, str]:
     return raw, hashlib.sha256(raw).hexdigest().upper()
 
 
-def verify_installer_configuration(request: Optional[Request] = None) -> Dict[str, Any]:
-    """Resolve and verify serverUrl, installerBaseUrl, profile rules, DNS, scheme, and package availability."""
+def verify_installer_configuration(
+    request: Optional[Request] = None,
+    target_scope: Optional[str] = None,
+    server_url_override: Optional[str] = None,
+    installer_base_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve and verify serverUrl, installerBaseUrl, LAN candidates, profile rules, DNS, scheme, and package availability."""
+    lan_candidates = detect_lan_ipv4_candidates()
+    primary_lan_ip = detect_primary_lan_ip(lan_candidates)
+    port = settings.BACKEND_PORT
+    profile = settings.DEPLOYMENT_PROFILE.lower()
+    scheme_default = "https" if profile in ("staging", "production") else "http"
+
+    local_server_url = f"{scheme_default}://127.0.0.1:{port}"
+    recommended_lan_url = f"{scheme_default}://{primary_lan_ip}:{port}" if primary_lan_ip else None
+
     req_base = str(request.base_url).rstrip("/") if request is not None else settings.resolved_server_url
-    server_url = (settings.PUBLIC_SERVER_URL.strip() or req_base).rstrip("/")
-    installer_base = (settings.INSTALLER_BASE_URL.strip() or server_url).rstrip("/")
+    normalized_scope = (target_scope or "").strip().lower()
+
+    if server_url_override and server_url_override.strip():
+        server_url = server_url_override.strip().rstrip("/")
+        resolved_scope = normalized_scope or "custom"
+    elif normalized_scope == "lan" and recommended_lan_url:
+        server_url = recommended_lan_url
+        resolved_scope = "lan"
+    elif normalized_scope == "local":
+        server_url = local_server_url
+        resolved_scope = "local"
+    else:
+        server_url = (settings.PUBLIC_SERVER_URL.strip() or req_base).rstrip("/")
+        resolved_scope = "lan" if primary_lan_ip and primary_lan_ip in server_url else "local"
+
+    # Never emit wildcard bind address 0.0.0.0 / :: to remote installers
+    parsed_srv = urllib.parse.urlparse(server_url)
+    if parsed_srv.hostname in ("0.0.0.0", "::", ""):
+        replacement_host = primary_lan_ip or "127.0.0.1"
+        srv_port = parsed_srv.port or port
+        server_url = f"{parsed_srv.scheme or scheme_default}://{replacement_host}:{srv_port}"
+
+    if installer_base_override and installer_base_override.strip():
+        installer_base = installer_base_override.strip().rstrip("/")
+    elif server_url_override or normalized_scope in ("lan", "local"):
+        installer_base = (settings.INSTALLER_BASE_URL.strip() if settings.INSTALLER_BASE_URL.strip() and not normalized_scope else server_url).rstrip("/")
+    else:
+        installer_base = (settings.INSTALLER_BASE_URL.strip() or server_url).rstrip("/")
 
     diagnostics: List[str] = []
+    lan_guidance: List[str] = []
     status_val = "INSTALLER_AVAILABLE"
-    profile = settings.DEPLOYMENT_PROFILE.lower()
 
     parsed = urllib.parse.urlparse(installer_base)
     host = parsed.hostname or ""
@@ -337,9 +435,12 @@ def verify_installer_configuration(request: Optional[Request] = None) -> Dict[st
     elif host.lower() in _PLACEHOLDER_HOSTS:
         status_val = "INVALID_CONFIGURATION"
         diagnostics.append(f"Placeholder domain '{host}' is not allowed.")
-    elif profile in ("lan", "staging", "production") and parsed.scheme.lower() != "https":
+    elif profile in ("staging", "production") and parsed.scheme.lower() != "https":
         status_val = "INVALID_CONFIGURATION"
         diagnostics.append(f"Deployment profile '{profile}' requires HTTPS for installerBaseUrl.")
+    elif profile == "lan" and parsed.scheme.lower() != "https" and not is_private_lan_host(host):
+        status_val = "INVALID_CONFIGURATION"
+        diagnostics.append("LAN deployment over non-RFC1918 addresses requires HTTPS for installerBaseUrl.")
     elif profile in ("staging", "production") and host.lower() in ("localhost", "127.0.0.1"):
         status_val = "INVALID_CONFIGURATION"
         diagnostics.append(f"Deployment profile '{profile}' requires a real hostname, not loopback '{host}'.")
@@ -350,6 +451,19 @@ def verify_installer_configuration(request: Optional[Request] = None) -> Dict[st
         except socket.gaierror as exc:
             status_val = "SERVER_UNREACHABLE"
             diagnostics.append(f"DNS resolution failed for '{host}': {exc}")
+
+    if host in ("127.0.0.1", "localhost") and primary_lan_ip:
+        lan_guidance.append(
+            f"Loopback URL works ONLY on this host. Switch target to LAN ({recommended_lan_url}) when enrolling another laptop."
+        )
+    elif is_private_lan_host(host) and parsed.scheme.lower() == "http":
+        lan_guidance.append(
+            f"LAN HTTP active on private IPv4 {host}:{parsed.port or port}. Ensure Windows Firewall allows TCP {parsed.port or port} inbound and backend binds 0.0.0.0."
+        )
+    if settings.BACKEND_HOST.strip() in ("127.0.0.1", "localhost"):
+        lan_guidance.append(
+            "Warning: CYBERSHARK_BACKEND_HOST is set to loopback; remote LAN laptops cannot connect unless set to 0.0.0.0."
+        )
 
     win_script = _INSTALLER_DIR / "install.ps1"
     lin_script = _INSTALLER_DIR / "install.sh"
@@ -367,8 +481,20 @@ def verify_installer_configuration(request: Optional[Request] = None) -> Dict[st
     return {
         "installerStatus": status_val,
         "deploymentProfile": settings.DEPLOYMENT_PROFILE,
+        "targetScope": resolved_scope,
         "serverUrl": server_url,
         "installerBaseUrl": installer_base,
+        "localServerUrl": local_server_url,
+        "recommendedLanServerUrl": recommended_lan_url,
+        "primaryLanIp": primary_lan_ip,
+        "lanCandidates": lan_candidates,
+        "backendHost": settings.BACKEND_HOST,
+        "backendPort": port,
+        "firewallRuleCommand": (
+            f"New-NetFirewallRule -DisplayName 'CyberShark Defense Gateway ({port})' "
+            f"-Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow"
+        ),
+        "lanGuidance": lan_guidance,
         "windowsInstallerUrl": f"{installer_base}{settings.API_V1_STR}/forwarders/install/windows.ps1",
         "linuxInstallerUrl": f"{installer_base}{settings.API_V1_STR}/forwarders/install/linux.sh",
         "packageUrl": f"{installer_base}{settings.API_V1_STR}/forwarders/package/cybershark-forwarder.zip",
@@ -414,9 +540,11 @@ def _issue_enrollment_token(db: Session, org_id: str, actor: str, expires_in_hou
 @router.get("/installer/status")
 def get_installer_status(
     request: Request,
+    targetScope: Optional[str] = None,
+    serverUrl: Optional[str] = None,
     current_user: UserModel = Depends(get_current_user),
 ):
-    return verify_installer_configuration(request)
+    return verify_installer_configuration(request, target_scope=targetScope, server_url_override=serverUrl)
 
 
 @router.get("/tokens")
@@ -463,13 +591,22 @@ def revoke_enrollment_token(
 @router.post("/generate-token")
 def generate_enrollment_token(
     request: Request,
+    req: Optional[GenerateTokenRequest] = Body(default=None),
+    targetScope: Optional[str] = None,
+    serverUrl: Optional[str] = None,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
     db: Session = Depends(get_db),
 ):
     """Generates a single-use, org-bound enrollment token and verified OS installer commands."""
-    raw_token, tok = _issue_enrollment_token(db, tenant_id, current_user.email, expires_in_hours=24)
-    inst = verify_installer_configuration(request)
+    expires_hours = req.expiresInHours if req else 24
+    raw_token, tok = _issue_enrollment_token(db, tenant_id, current_user.email, expires_in_hours=expires_hours)
+    inst = verify_installer_configuration(
+        request,
+        target_scope=(req.targetScope if req and req.targetScope else targetScope),
+        server_url_override=(req.serverUrl if req and req.serverUrl else serverUrl),
+        installer_base_override=(req.installerBaseUrl if req else None),
+    )
     available = inst["installerStatus"] == "INSTALLER_AVAILABLE"
 
     win_cmd = (
@@ -487,7 +624,7 @@ def generate_enrollment_token(
     return {
         "tokenId": tok.id,
         "enrollmentToken": raw_token,
-        "expiresAt": tok.expires_at.isoformat() + "Z",
+        "expiresAt": _format_utc_iso(tok.expires_at),
         "installCommandLinux": lin_cmd,
         "installCommandWindows": win_cmd,
         **inst,
@@ -726,11 +863,16 @@ class OnboardingPackageRequest(BaseModel):
     assetGroup: str = "Default Workstations"
     environment: str = "production"
     expiresInHours: int = 24
+    targetScope: Optional[str] = None
+    serverUrl: Optional[str] = None
+    installerBaseUrl: Optional[str] = None
 
 
 @router.get("/onboarding/profiles")
 def get_onboarding_profiles(current_user: UserModel = Depends(get_current_user)):
     """Step 1 & 2 of Forwarder Onboarding Center: OS targets & collection profiles."""
+    from cybershark_forwarder.config import WINDOWS_ALL_SECURITY_CHANNELS, resolve_windows_channels_for_profile
+
     return {
         "supportedOperatingSystems": [
             {"id": "windows_10_11", "label": "Windows 10 / 11", "collector": "WindowsEventLogCollector"},
@@ -741,10 +883,10 @@ def get_onboarding_profiles(current_user: UserModel = Depends(get_current_user))
             {"id": "linux_other", "label": "Other Linux (systemd/syslog)", "collector": "LinuxSystemCollector"},
         ],
         "collectionProfiles": [
-            {"id": "basic", "label": "Basic System Monitoring", "channels": ["System", "Application"], "linuxLogs": ["/var/log/syslog"]},
-            {"id": "auth", "label": "Authentication Monitoring", "channels": ["Security", "System"], "linuxLogs": ["/var/log/auth.log", "/var/log/secure"]},
-            {"id": "advanced_edr", "label": "Advanced Endpoint Telemetry", "channels": ["Security", "System", "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-Sysmon/Operational"], "linuxLogs": ["/var/log/auth.log", "/var/log/audit/audit.log", "/var/log/syslog"]},
-            {"id": "server_security", "label": "Server Security Monitoring", "channels": ["Security", "System", "Application", "Microsoft-Windows-Windows Defender/Operational"], "linuxLogs": ["/var/log/auth.log", "/var/log/secure", "/var/log/audit/audit.log", "/var/log/kern.log"]},
+            {"id": "basic", "label": "Full Standard Windows + System Monitoring (All 14 Channels)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/syslog", "/var/log/auth.log"]},
+            {"id": "auth", "label": "Authentication & RDP Monitoring", "channels": resolve_windows_channels_for_profile("auth"), "linuxLogs": ["/var/log/auth.log", "/var/log/secure"]},
+            {"id": "advanced_edr", "label": "Advanced Endpoint Telemetry (All 14 Channels + Snapshot)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/auth.log", "/var/log/audit/audit.log", "/var/log/syslog"]},
+            {"id": "server_security", "label": "Server Security Monitoring (All 14 Channels)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/auth.log", "/var/log/secure", "/var/log/audit/audit.log", "/var/log/kern.log"]},
             {"id": "custom", "label": "Custom Collection Policy", "channels": [], "linuxLogs": []},
         ],
     }
@@ -760,7 +902,12 @@ def generate_onboarding_package(
 ):
     """Step 3 & 4: Generates a scoped one-time enrollment package with verified OS-specific commands."""
     raw_token, tok = _issue_enrollment_token(db, tenant_id, current_user.email, expires_in_hours=req.expiresInHours)
-    inst = verify_installer_configuration(request)
+    inst = verify_installer_configuration(
+        request,
+        target_scope=req.targetScope,
+        server_url_override=req.serverUrl,
+        installer_base_override=req.installerBaseUrl,
+    )
     is_win = req.osFamily.startswith("windows")
     available = inst["installerStatus"] == "INSTALLER_AVAILABLE"
 
@@ -789,7 +936,7 @@ def generate_onboarding_package(
         "assetGroup": req.assetGroup,
         "environment": req.environment,
         "enrollmentToken": raw_token,
-        "expiresAt": tok.expires_at.isoformat() + "Z",
+        "expiresAt": _format_utc_iso(tok.expires_at),
         "installCommand": install_cmd,
         **inst,
         "serviceCommands": {

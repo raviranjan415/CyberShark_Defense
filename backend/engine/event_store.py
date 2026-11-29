@@ -214,6 +214,8 @@ class EventStore:
     def add_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         """Thread-safe ingestion of a single normalized security event."""
         with self.lock:
+            from cybershark_forwarder.severity import normalize_severity_level
+
             # Ensure unique ID
             if "id" not in event or not event["id"]:
                 import uuid
@@ -222,6 +224,7 @@ class EventStore:
                 event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
             if "status" not in event:
                 event["status"] = "processed"
+            event["severity"] = normalize_severity_level(event.get("severity"), default="info")
 
             normalized = self._index_event_internal(event, persist=True)
 
@@ -245,6 +248,8 @@ class EventStore:
         result = []
         to_persist = []
         with self.lock:
+            from cybershark_forwarder.severity import normalize_severity_level
+
             for ev in events:
                 if "id" not in ev or not ev["id"]:
                     import uuid
@@ -253,6 +258,7 @@ class EventStore:
                     ev["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
                 if "status" not in ev:
                     ev["status"] = "processed"
+                ev["severity"] = normalize_severity_level(ev.get("severity"), default="info")
 
                 normalized = self._index_event_internal(ev, persist=False)
                 to_persist.append(normalized)

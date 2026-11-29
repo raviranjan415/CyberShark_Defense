@@ -302,7 +302,7 @@ try {
     $env:STATE_FILE = $stateFile
     Push-Location $InstallDir
     try {
-        $fwdRes = Invoke-NativeSafe -FilePath $venvPython -ArgumentList @("-m", "cybershark_forwarder.forwarder", "--server", $Server, "--buffer-dir", $bufferDir, "--mode", $Mode, "--profile", $Profile, "--once")
+        $fwdRes = Invoke-NativeSafe -FilePath $venvPython -ArgumentList @("-m", "cybershark_forwarder.forwarder", "--server", $Server, "--buffer-dir", $bufferDir, "--state-file", $stateFile, "--mode", $Mode, "--profile", $Profile, "--once")
         if ($fwdRes.Output) {
             Write-Host $fwdRes.Output
         }
@@ -317,31 +317,43 @@ try {
         Remove-Item Env:\ENROLLMENT_TOKEN -ErrorAction SilentlyContinue
     }
 
-    # 10. Register Windows Scheduled Task using isolated venv Python (both Admin SYSTEM and non-Admin User scope)
+    # 10. Register Windows Scheduled Task using isolated venv Pythonw/Python (silent, crash-resilient, idle-safe)
     if (-not $SkipServiceStart) {
+        $venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
         $launcherPath = Join-Path $InstallDir "run-forwarder.cmd"
         $launcherContent = @"
 @echo off
+set PYTHONUNBUFFERED=1
 set PYTHONPATH=$InstallDir
 set STATE_FILE=$stateFile
 set BUFFER_DIR=$bufferDir
-"$venvPython" -m cybershark_forwarder.forwarder --server "$Server" --buffer-dir "$bufferDir" --mode $Mode --profile $Profile >> "$logDir\forwarder.log" 2>&1
+"$venvPython" -m cybershark_forwarder.forwarder --server "$Server" --buffer-dir "$bufferDir" --state-file "$stateFile" --mode $Mode --profile $Profile >> "$logDir\forwarder.log" 2>&1
 "@
         Set-Content -Path $launcherPath -Value $launcherContent -Encoding ASCII
 
-        $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$launcherPath`"" -WorkingDirectory $InstallDir
-        $settingsTask = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
+        if (Test-Path $venvPythonw) {
+            $fwdArgs = "-m cybershark_forwarder.forwarder --server `"$Server`" --buffer-dir `"$bufferDir`" --state-file `"$stateFile`" --mode $Mode --profile $Profile"
+            $action = New-ScheduledTaskAction -Execute $venvPythonw -Argument $fwdArgs -WorkingDirectory $InstallDir
+        } else {
+            $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$launcherPath'`"" -WorkingDirectory $InstallDir
+        }
+        $settingsTask = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
         if ($isAdmin) {
             $trigger = New-ScheduledTaskTrigger -AtStartup
-            $principalTask = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Limited
+            $principalTask = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         } else {
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
             $principalTask = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+            Write-Stage "Note: Non-admin user task registered. Reading Windows 'Security' log requires either running installer in elevated PowerShell OR adding $env:USERNAME to 'Event Log Readers'." "Yellow"
         }
         Register-ScheduledTask -TaskName "CyberSharkForwarder" -Action $action -Trigger $trigger -Principal $principalTask -Settings $settingsTask -Force | Out-Null
         Start-ScheduledTask -TaskName "CyberSharkForwarder"
+        Start-Sleep -Seconds 2
         $taskInfo = Get-ScheduledTask -TaskName "CyberSharkForwarder"
         Write-Stage "Windows background service task registered (State: $($taskInfo.State))." "Green"
+        if ($taskInfo.State -ne "Running") {
+            Write-Stage "Warning: Scheduled task is in state '$($taskInfo.State)'. Check logs at $bufferDir\forwarder.agent.log" "Yellow"
+        }
     }
 
     # 11. Real Server-Confirmed Telemetry Verification

@@ -30,4 +30,4 @@ def ask_ai_analyst(
     current_user: UserModel = Depends(require_permission("BASIC_AI_QUERY")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return ai_analyst_engine.investigate(req.query)
+    return ai_analyst_engine.investigate(req.query, org_id=tenant_id)

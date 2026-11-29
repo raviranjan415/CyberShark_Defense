@@ -63,8 +63,10 @@ def ingest_single_event(
     current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
+    from backend.engine.detection_engine import detection_engine
     ev["orgId"] = tenant_id
     saved = event_store.add_event(ev)
+    detection_engine.process_event(saved)
     return {"status": "success", "event": saved}
 
 @router.get("/{event_id}")

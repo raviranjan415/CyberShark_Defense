@@ -65,7 +65,7 @@ def get_security_posture_metrics(
     # 4. Connected Data Sources (Connectors + Genuine Enrolled Forwarders)
     connectors = db.query(ConnectorModel).filter(ConnectorModel.org_id == tenant_id).all()
     forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
-    connected_forwarders = sum(1 for f in forwarders if f.status in ("CONNECTED", "ACTIVE", "ENROLLED"))
+    connected_forwarders = sum(1 for f in forwarders if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED"))
     connected_sources = sum(1 for c in connectors if c.status == "CONNECTED") + connected_forwarders
     total_eps = event_store.get_real_eps()
 
