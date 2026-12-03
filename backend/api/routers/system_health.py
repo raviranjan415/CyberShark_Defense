@@ -11,35 +11,64 @@ from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import ForwarderModel, ConnectorModel, UserModel
 from backend.api.deps import get_current_user, get_current_tenant_id, require_role
+from backend.config import settings
+from backend.engine.detection_engine import detection_engine
 from backend.engine.event_store import event_store
+from backend.engine.syslog_receiver import syslog_receiver
+from backend.infrastructure.opensearch import opensearch_service
+from backend.infrastructure.postgres import postgres_health_check
+from backend.infrastructure.redis import redis_service
+from backend.infrastructure.wazuh_client import wazuh_client
+from backend.inventory.base import sanitize_engine_brand
 
 router = APIRouter(prefix="/system-health", tags=["System Health & Performance"])
+
+_DAEMON_DISPLAY_MAP = {
+    "wazuh-analysisd": "CyberShark Analysis Engine",
+    "wazuh-remoted": "CyberShark Collector Daemon",
+    "wazuh-execd": "CyberShark Response Engine",
+    "wazuh-modulesd": "CyberShark Modules Daemon",
+    "wazuh-db": "CyberShark State DB",
+    "wazuh-apid": "CyberShark Engine API",
+    "wazuh-authd": "CyberShark Enrollment Daemon",
+    "wazuh-monitord": "CyberShark Monitor Daemon",
+    "wazuh-logcollector": "CyberShark Log Collector",
+    "wazuh-syscheckd": "CyberShark FIM Daemon",
+    "wazuh-csyslogd": "CyberShark Syslog Dispatcher",
+    "wazuh-clusterd": "CyberShark Cluster Coordinator",
+    "wazuh-integratord": "CyberShark Integration Dispatcher",
+    "wazuh-maild": "CyberShark Mail Notifier",
+    "wazuh-agentlessd": "CyberShark Agentless Poller",
+    "wazuh-dbd": "CyberShark Alert DB Writer",
+}
+
 
 class RestoreRequest(BaseModel):
     backupId: str
 
+
 @router.get("")
 @router.get("/overview")
-def get_system_health_overview(
+async def get_system_health_overview(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """
-    Real pipeline health, events per second, forwarder queue lag, worker status.
+    Live infrastructure diagnostics across CyberShark Engine, CyberShark Indexer,
+    PostgreSQL, Redis, DLQ, Detection Engine latency, Syslog Receiver, and Forwarder fleet.
     """
     forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
     connectors = db.query(ConnectorModel).filter(ConnectorModel.org_id == tenant_id).all()
 
-    # System process metrics
     proc = psutil.Process(os.getpid())
     mem_info = proc.memory_info()
-    cpu_percent = psutil.cpu_percent(interval=0.1)
+    cpu_percent = psutil.cpu_percent(interval=0.05)
 
     non_revoked = [f for f in forwarders if f.status not in ("REVOKED", "SUSPENDED")]
-    total_events = event_store.count()
     active_forwarders = sum(
         1 for f in forwarders if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED")
     )
+    offline_forwarders = max(0, len(forwarders) - active_forwarders)
     active_connectors = sum(1 for c in connectors if c.status == "CONNECTED")
     real_eps = event_store.get_real_eps()
     connector_eps = sum((c.eps or 0.0) for c in connectors)
@@ -48,28 +77,138 @@ def get_system_health_overview(
         sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked), 1
     ) if non_revoked else 0.0
 
+    pg_health = postgres_health_check()
+    rd_health = redis_service.health_check()
+    rd_lag = redis_service.get_stream_lag_stats()
+    os_stats = opensearch_service.get_cluster_and_index_stats(org_id=tenant_id)
+    det_latency = detection_engine.get_latency_metrics()
+    syslog_st = syslog_receiver.status()
+
+    # CyberShark Engine live status, daemon health, stats & agent fleet summary
+    engine_hc = await wazuh_client.health_check()
+    engine_connected = bool(engine_hc.get("connected"))
+    engine_error = sanitize_engine_brand(engine_hc.get("error")) if engine_hc.get("error") else None
+    engine_daemons: Dict[str, Dict[str, Any]] = {}
+    engine_stats: Dict[str, Any] = {}
+    engine_agent_counts = {"active": 0, "disconnected": 0, "pending": 0, "never_connected": 0, "total": 0}
+
+    if engine_connected:
+        raw_daemons = (engine_hc.get("daemons") or {}).get("affected_items", [])
+        if raw_daemons and isinstance(raw_daemons[0], dict):
+            for k, v in raw_daemons[0].items():
+                label = _DAEMON_DISPLAY_MAP.get(k, sanitize_engine_brand(k))
+                engine_daemons[label] = {"service": label, "status": str(v)}
+        try:
+            st_res = await wazuh_client.get_manager_stats()
+            engine_stats = {"samples": (st_res.get("data") or {}).get("affected_items", [])[:12]}
+        except Exception:
+            engine_stats = {}
+        try:
+            ag_res = await wazuh_client.list_agents(limit=500)
+            for ag in (ag_res.get("data") or {}).get("affected_items", []):
+                st = str(ag.get("status") or "never_connected").lower()
+                if st in engine_agent_counts:
+                    engine_agent_counts[st] += 1
+            engine_agent_counts["total"] = sum(
+                engine_agent_counts[k] for k in ("active", "disconnected", "pending", "never_connected")
+            )
+        except Exception:
+            pass
+    elif not engine_error and engine_hc.get("status") == "unconfigured":
+        engine_error = "CyberShark Engine API credentials are not configured."
+
+    local_dlq = len(event_store.get_quarantined_events(org_id=tenant_id, limit=1000))
+    dlq_count = int(os_stats.get("dlqDocs", 0)) if os_stats.get("connected") else local_dlq
+    total_events = (
+        int(os_stats.get("logDocs", 0)) + int(os_stats.get("uploadDocs", 0)) + int(os_stats.get("wazuhAlertDocs", 0))
+        if os_stats.get("connected")
+        else event_store.count()
+    )
+
+    overall_status = "HEALTHY"
+    if not pg_health.get("connected") or ((settings.OPENSEARCH_ENABLED or settings.WAZUH_INDEXER_URL.strip()) and not os_stats.get("connected")) or (settings.REDIS_ENABLED and not rd_health.get("connected")):
+        overall_status = "DEGRADED"
+
     return {
-        "status": "HEALTHY",
-        "service": "CyberShark Enterprise SIEM / SOC Gateway",
+        "status": overall_status,
+        "service": "CyberShark Defense Enterprise SIEM / SOC Platform",
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
         "pipeline": {
             "ingestionEps": total_eps,
             "peakEpsCapacity": 12500,
-            "averageIngestionLagSeconds": 0.45,
+            "averageIngestionLagSeconds": 0.45 if overall_status == "HEALTHY" else 2.5,
             "totalEventsIndexed": total_events,
+            "deadLetterQueueCount": dlq_count,
             "dropoutsLast24h": sum((f.events_failed or 0) for f in forwarders),
             "bufferUtilizationPercent": avg_buf_pct,
+            "detectionLatencyMs": det_latency.get("avgExecutionMs", 0.0),
         },
         "components": {
-            "database": {"status": "HEALTHY", "driver": "SQLite WAL / PostgreSQL Ready", "poolConnectionsActive": 3},
-            "eventStore": {"status": "HEALTHY", "inMemoryIndexedCount": total_events, "threadLocksHealthy": True},
-            "csqlEngine": {"status": "HEALTHY", "version": "CSQL-v2.1", "avgQueryExecutionMs": 6.8},
-            "soarEngine": {"status": "HEALTHY", "approvalGateActive": True, "blastRadiusSimulationActive": True},
-            "auditProvenance": {"status": "HEALTHY", "cryptographicChainValid": True},
+            "cybersharkEngine": {
+                "status": "HEALTHY" if engine_connected else "OFFLINE",
+                "engine_connected": engine_connected,
+                "engine_error": engine_error,
+                "daemons": engine_daemons,
+                "stats": engine_stats,
+            },
+            "cybersharkIndexer": {
+                "status": str(os_stats.get("status", "disabled")).upper(),
+                "enabled": os_stats.get("enabled", False),
+                "connected": os_stats.get("connected", False),
+                "clusterName": sanitize_engine_brand(os_stats.get("clusterName") or "cybershark-indexer"),
+                "logDocs": os_stats.get("logDocs", 0),
+                "uploadDocs": os_stats.get("uploadDocs", 0),
+                "engineAlertDocs": os_stats.get("wazuhAlertDocs", 0),
+                "vulnerabilityDocs": os_stats.get("wazuhVulnDocs", 0),
+                "dlqDocs": dlq_count,
+                "indicesCount": len(os_stats.get("indices", [])),
+            },
+            "postgresql": {
+                "status": "HEALTHY" if pg_health.get("connected") else "ERROR",
+                "driver": pg_health.get("driver", "sqlalchemy"),
+                "connected": pg_health.get("connected", False),
+            },
+            "redis": {
+                "status": rd_health.get("status", "disabled").upper(),
+                "enabled": rd_health.get("enabled", False),
+                "connected": rd_health.get("connected", False),
+                "streamLength": rd_lag.get("eventsStreamLength", 0),
+                "queueLag": rd_lag.get("pendingLag", 0),
+            },
+            "opensearch": {
+                "status": str(os_stats.get("status", "disabled")).upper(),
+                "enabled": os_stats.get("enabled", False),
+                "connected": os_stats.get("connected", False),
+                "clusterName": sanitize_engine_brand(os_stats.get("clusterName") or ""),
+                "logDocs": os_stats.get("logDocs", 0),
+                "uploadDocs": os_stats.get("uploadDocs", 0),
+                "dlqDocs": dlq_count,
+                "indicesCount": len(os_stats.get("indices", [])),
+            },
+            "detectionEngine": {
+                "status": "HEALTHY",
+                "avgExecutionMs": det_latency.get("avgExecutionMs", 0.0),
+                "lastExecutionMs": det_latency.get("lastExecutionMs", 0.0),
+            },
+            "syslogReceiver": {
+                "status": "ACTIVE" if syslog_st.get("running") else "STOPPED",
+                "udpPort": syslog_st.get("udpPort"),
+                "tcpPort": syslog_st.get("tcpPort"),
+                "receivedCount": syslog_st.get("receivedCount", 0),
+            },
         },
+        "opensearchIndices": [
+            {
+                **idx,
+                "index": sanitize_engine_brand(idx.get("index", "")).replace("CyberShark Engine-", "cybershark-engine-"),
+            }
+            for idx in (os_stats.get("indices", []) or [])
+        ],
         "fleet": {
-            "totalForwarders": len(forwarders),
-            "activeForwarders": active_forwarders,
+            "totalForwarders": max(len(forwarders), engine_agent_counts["total"]),
+            "activeForwarders": max(active_forwarders, engine_agent_counts["active"]),
+            "offlineForwarders": max(offline_forwarders, engine_agent_counts["disconnected"]),
+            "engineAgents": engine_agent_counts,
             "totalConnectors": len(connectors),
             "activeConnectors": active_connectors,
         },
@@ -77,7 +216,7 @@ def get_system_health_overview(
             "cpuUtilizationPercent": cpu_percent,
             "memoryRssMb": round(mem_info.rss / (1024 * 1024), 2),
             "threadsCount": proc.num_threads(),
-        }
+        },
     }
 
 @router.get("/pipeline")

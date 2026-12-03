@@ -341,10 +341,11 @@ set BUFFER_DIR=$bufferDir
         if ($isAdmin) {
             $trigger = New-ScheduledTaskTrigger -AtStartup
             $principalTask = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            Write-Stage "Configuring elevated LocalSystem service task (NT AUTHORITY\SYSTEM) with full Windows Security channel access." "Green"
         } else {
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
             $principalTask = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-            Write-Stage "Note: Non-admin user task registered. Reading Windows 'Security' log requires either running installer in elevated PowerShell OR adding $env:USERNAME to 'Event Log Readers'." "Yellow"
+            Write-Stage "Warning: Installer is not running elevated. To read Windows 'Security' log without Access Denied, re-run from an elevated Administrator PowerShell (registers LocalSystem) OR run: Add-LocalGroupMember -Group 'Event Log Readers' -Member '$env:USERNAME'." "Yellow"
         }
         Register-ScheduledTask -TaskName "CyberSharkForwarder" -Action $action -Trigger $trigger -Principal $principalTask -Settings $settingsTask -Force | Out-Null
         Start-ScheduledTask -TaskName "CyberSharkForwarder"

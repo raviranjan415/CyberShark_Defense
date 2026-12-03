@@ -1,16 +1,25 @@
 import React, { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useUIStore } from '../../store/uiStore';
 import { USE_MOCK_API, API_BASE_URL, WS_URL } from '../../services/api/client';
+import { systemHealthApi } from '../../services/api/engine';
 import { Button } from '../../components/ui/Button';
-import { Settings, Server, Radio, Shield, Save, CheckCircle2 } from 'lucide-react';
+import { Settings, Server, Radio, Save, CheckCircle2, RefreshCw } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
 export const SettingsPage: React.FC = () => {
   const { densityMode, setDensityMode } = useUIStore();
   const [apiUrl, setApiUrl] = useState(API_BASE_URL);
   const [wsUrl, setWsUrl] = useState(WS_URL);
-  const [mockMode, setMockMode] = useState(USE_MOCK_API);
+  const [mockMode] = useState(USE_MOCK_API);
   const [saved, setSaved] = useState(false);
+
+  const { data: sysHealth, isError: healthErr, refetch: refetchHealth } = useQuery({
+    queryKey: ['settings-system-health'],
+    queryFn: () => systemHealthApi.getSystemHealth(),
+    enabled: !USE_MOCK_API,
+    retry: false,
+  });
 
   const handleSave = () => {
     setSaved(true);
@@ -30,14 +39,19 @@ export const SettingsPage: React.FC = () => {
               CYBERSHARK SYSTEM SETTINGS & ENVIRONMENT CONFIGURATION
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Configure backend C++ gateway endpoints, WebSocket ingestion telemetry, and console UI preferences.
+              Configure CyberShark SIEM backend gateway endpoints, WebSocket ingestion telemetry, and console UI density.
             </p>
           </div>
         </div>
 
-        <Button variant="primary" size="xs" onClick={handleSave} leftIcon={<Save className="w-3.5 h-3.5" />}>
-          Save Settings
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="xs" onClick={() => refetchHealth()} leftIcon={<RefreshCw className="w-3.5 h-3.5" />}>
+            Probe Gateway
+          </Button>
+          <Button variant="primary" size="xs" onClick={handleSave} leftIcon={<Save className="w-3.5 h-3.5" />}>
+            Save Settings
+          </Button>
+        </div>
       </div>
 
       {saved && (
@@ -57,7 +71,7 @@ export const SettingsPage: React.FC = () => {
         <div className="space-y-3">
           <div>
             <label className="text-slate-300 font-semibold block mb-1">
-              API Base URL (C++ Backend or Mock Service)
+              API Base URL (CyberShark FastAPI SIEM Gateway)
             </label>
             <input
               value={apiUrl}
@@ -65,7 +79,7 @@ export const SettingsPage: React.FC = () => {
               className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200 focus:outline-none focus:border-cyan-500"
             />
             <span className="text-[10px] text-slate-500 mt-0.5 block">
-              Default: http://localhost:8080/api/v1 (Read from VITE_API_BASE_URL)
+              Default: /api/v1 (Read from VITE_API_BASE_URL)
             </span>
           </div>
 
@@ -79,19 +93,22 @@ export const SettingsPage: React.FC = () => {
               className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200 focus:outline-none focus:border-cyan-500"
             />
             <span className="text-[10px] text-slate-500 mt-0.5 block">
-              Default: ws://localhost:8080/ws (Read from VITE_WS_URL)
+              Default: /ws (Read from VITE_WS_URL)
             </span>
           </div>
 
           <div className="flex items-center justify-between p-3 bg-[#080d17] border border-[#182235] rounded">
             <div>
-              <span className="font-bold text-slate-200 block">Mock Development API Mode</span>
+              <span className="font-bold text-slate-200 block">Runtime Data Source &amp; Demo Guard</span>
               <span className="text-[11px] text-slate-400 font-sans block">
-                Generate dynamic high-fidelity security telemetry and AI responses in-browser.
+                Controlled at build/env level via VITE_DEMO_MODE ({mockMode ? 'synthetic demo active' : 'live Engine/Indexer production mode'}).
+                {!mockMode && (
+                  <> Gateway Status: {healthErr ? 'Unreachable' : sysHealth?.status || 'Checking...'}.</>
+                )}
               </span>
             </div>
             <span className="text-xs font-bold text-cyan-400 bg-cyan-950/60 border border-cyan-800/80 px-2.5 py-1 rounded">
-              {mockMode ? 'ENABLED (MOCK)' : 'DISABLED (LIVE BACKEND)'}
+              {mockMode ? 'DEMO (VITE_DEMO_MODE=true)' : 'PRODUCTION (LIVE BACKEND)'}
             </span>
           </div>
         </div>

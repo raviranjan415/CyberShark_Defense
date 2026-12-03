@@ -6,35 +6,55 @@ import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
 import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
 import { formatTimestamp, formatBytes } from '../../utils/formatters';
-import { FileText, Download, Plus, Eye, Calendar, CheckCircle2, FileCheck2 } from 'lucide-react';
+import { FileText, Download, Plus, CheckCircle2, ShieldCheck, AlertTriangle, RefreshCw } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
 export const ReportsPage: React.FC = () => {
   const queryClient = useQueryClient();
   const [generateModalOpen, setGenerateModalOpen] = useState(false);
-  const [reportType, setReportType] = useState<ReportItem['type']>('EXECUTIVE');
+  const [reportType, setReportType] = useState<string>('POSTURE');
+  const [fileFormat, setFileFormat] = useState<'PDF' | 'CSV' | 'JSON'>('PDF');
   const [reportTitle, setReportTitle] = useState('');
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const { data: reports, isLoading } = useQuery({
+  const { data: reports, isLoading, isError, error } = useQuery({
     queryKey: ['reports-list'],
     queryFn: reportsApi.getReports,
   });
 
+  const {
+    data: complianceData,
+    isLoading: complianceLoading,
+    refetch: refetchCompliance,
+  } = useQuery({
+    queryKey: ['reports-compliance'],
+    queryFn: reportsApi.getComplianceReport,
+  });
+
   const generateMutation = useMutation({
-    mutationFn: (type: ReportItem['type']) =>
-      reportsApi.generateReport(type, reportTitle),
+    mutationFn: (type: string) =>
+      reportsApi.generateReport(type, reportTitle, fileFormat),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['reports-list'] });
       setGenerateModalOpen(false);
       setReportTitle('');
+      setErrorMsg(null);
+    },
+    onError: (err: any) => {
+      setErrorMsg(String(err?.response?.data?.detail || err?.message || 'Report generation failed'));
     },
   });
 
-  const handleDownload = (r: ReportItem) => {
-    window.open(`/api/v1/reports/${r.id}/download`, '_blank');
-    setDownloadSuccess(`Report ${r.id} (${r.format}) exported successfully.`);
-    setTimeout(() => setDownloadSuccess(null), 3000);
+  const handleDownload = async (r: ReportItem) => {
+    try {
+      const ext = (r.format || 'PDF').toLowerCase();
+      await reportsApi.downloadReportBlob(r.id, `${r.id}.${ext}`, r.format);
+      setDownloadSuccess(`Report ${r.id} (${r.format}) exported successfully.`);
+      setTimeout(() => setDownloadSuccess(null), 3000);
+    } catch (err: any) {
+      setErrorMsg(String(err?.response?.data?.detail || err?.message || 'Report download failed'));
+    }
   };
 
   return (
@@ -73,6 +93,96 @@ export const ReportsPage: React.FC = () => {
           <span>{downloadSuccess}</span>
         </div>
       )}
+
+      {errorMsg && (
+        <div className="bg-red-950/60 border border-red-800 p-3 rounded-lg text-xs font-mono text-red-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {isError && (
+        <div className="bg-red-950/60 border border-red-800 p-3 rounded-lg text-xs font-mono text-red-200">
+          Failed to load reports: {String((error as any)?.response?.data?.detail || (error as any)?.message || 'API error')}
+        </div>
+      )}
+
+      {/* Live Regulatory Compliance Posture Cards */}
+      <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg p-4 space-y-3 font-mono text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-cyan-400" />
+            <span className="font-bold text-slate-100 uppercase">
+              COMPLIANCE FRAMEWORKS POSTURE ({complianceData?.brand || 'CyberShark Defense'})
+            </span>
+          </div>
+          <div className="flex items-center gap-3 text-[11px] text-slate-400">
+            <span>Monitored Assets: <strong className="text-cyan-300">{complianceData?.monitoredAssets ?? 0}</strong></span>
+            <span>DB Alerts: <strong className="text-slate-200">{complianceData?.databaseAlerts ?? 0}</strong></span>
+            <button
+              onClick={() => {
+                setReportType('COMPLIANCE');
+                setGenerateModalOpen(true);
+              }}
+              className="px-2.5 py-1 bg-[#121b2f] hover:bg-cyan-600 hover:text-white border border-[#1e2d47] rounded text-cyan-300"
+            >
+              Export Compliance Report
+            </button>
+            <button
+              onClick={() => refetchCompliance()}
+              className="p-1 bg-[#121b2f] border border-[#1e2d47] rounded text-slate-300 hover:text-white"
+              title="Refresh Compliance Frameworks"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${complianceLoading ? 'animate-spin text-cyan-400' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        {complianceData && !complianceData.indexer_connected && (
+          <div className="p-2.5 bg-amber-950/40 border border-amber-800/70 rounded text-amber-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong>CyberShark Indexer Compliance Feed Offline:</strong>{' '}
+                {complianceData.indexer_error || 'Live control hit counts unavailable while Indexer is unreachable.'}
+              </span>
+            </div>
+            <button onClick={() => refetchCompliance()} className="underline text-amber-300 shrink-0">Retry</button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {complianceData?.frameworks && Object.keys(complianceData.frameworks).length > 0 ? (
+            Object.entries(complianceData.frameworks).map(([key, fw]) => (
+              <div key={key} className="p-3 bg-[#080d17] border border-[#182235] rounded space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-cyan-300">{fw.framework}</span>
+                  <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-950/60 border border-indigo-800 text-indigo-300 font-bold">
+                    {fw.alertHits} alert hits
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {fw.topControls && fw.topControls.length > 0 ? (
+                    fw.topControls.slice(0, 6).map((c) => (
+                      <span
+                        key={c.control}
+                        className="px-1.5 py-0.5 bg-[#0c1220] border border-[#1e2d47] rounded text-[10px] text-slate-300"
+                      >
+                        {c.control}: {c.count}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[10px] text-slate-500">0 active control violations</span>
+                  )}
+                </div>
+              </div>
+            ))
+          ) : (
+            <div className="col-span-full py-4 text-center text-slate-500">
+              {complianceLoading ? 'Evaluating framework mappings...' : 'No compliance framework telemetry available yet.'}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* Reports Table */}
       <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg overflow-x-auto shadow-inner">
@@ -146,7 +256,7 @@ export const ReportsPage: React.FC = () => {
           <div>
             <label className="text-slate-300 font-semibold block mb-1">Select Report Type</label>
             <div className="grid grid-cols-2 gap-2">
-              {(['EXECUTIVE', 'TECHNICAL', 'INCIDENT', 'VULNERABILITY', 'SECURITY_POSTURE'] as const).map(
+              {(['POSTURE', 'INCIDENT', 'SEARCH_EXPORT', 'DETECTION', 'COMPLIANCE'] as const).map(
                 (t) => (
                   <button
                     key={t}
@@ -163,6 +273,27 @@ export const ReportsPage: React.FC = () => {
                   </button>
                 )
               )}
+            </div>
+          </div>
+
+          <div>
+            <label className="text-slate-300 font-semibold block mb-1">Export Format</label>
+            <div className="flex gap-2">
+              {(['PDF', 'CSV', 'JSON'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => setFileFormat(fmt)}
+                  className={cn(
+                    'px-3 py-1.5 rounded border text-xs',
+                    fileFormat === fmt
+                      ? 'bg-cyan-500/20 border-cyan-500 text-cyan-300 font-bold'
+                      : 'bg-[#080d17] border-[#182235] text-slate-400'
+                  )}
+                >
+                  {fmt}
+                </button>
+              ))}
             </div>
           </div>
 

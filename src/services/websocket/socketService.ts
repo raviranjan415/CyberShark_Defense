@@ -5,7 +5,7 @@ import {
   EventSource,
   Severity,
 } from '../../types';
-import { USE_MOCK_API, WS_URL } from '../api/client';
+import { getStoredAccessToken, USE_MOCK_API, WS_URL } from '../api/client';
 import { mockStateStore } from '../mock/mockStore';
 
 type MessageCallback = (message: WebSocketMessage) => void;
@@ -19,19 +19,73 @@ class CyberSharkWebSocketService {
   private mockIntervalId: number | null = null;
   private mockEpsIntervalId: number | null = null;
   private reconnectTimeoutId: number | null = null;
+  private heartbeatIntervalId: number | null = null;
+  private lastPongAt = 0;
+  private reconnectAttempt = 0;
+  private manuallyDisconnected = false;
   private isManuallyPaused = false;
+  private activeFilter = '';
 
   constructor() {
-    // Automatically initialize
+    if (typeof window !== 'undefined') {
+      window.addEventListener('cybershark_token_refreshed', () => {
+        if (!this.manuallyDisconnected && this.socket) {
+          this.reconnectWithFreshToken();
+        }
+      });
+    }
+  }
+
+  private clearHeartbeat() {
+    if (this.heartbeatIntervalId) {
+      clearInterval(this.heartbeatIntervalId);
+      this.heartbeatIntervalId = null;
+    }
+  }
+
+  private startHeartbeat() {
+    this.clearHeartbeat();
+    this.lastPongAt = Date.now();
+    this.heartbeatIntervalId = window.setInterval(() => {
+      if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+      // If server hasn't answered ping within 50s (2.5 intervals), force clean reconnect
+      if (Date.now() - this.lastPongAt > 50000) {
+        try {
+          this.socket.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        this.socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      } catch {
+        // onclose will trigger exponential backoff reconnect
+      }
+    }, 20000);
+  }
+
+  private reconnectWithFreshToken() {
+    if (this.socket) {
+      try {
+        this.socket.close();
+      } catch {
+        // ignore
+      }
+      this.socket = null;
+    }
+    this.reconnectAttempt = 0;
+    this.setStatus('OFFLINE');
+    this.connect();
   }
 
   public connect() {
+    this.manuallyDisconnected = false;
     if (this.status === 'LIVE' || this.status === 'CONNECTING') return;
 
     this.setStatus('CONNECTING');
 
     if (USE_MOCK_API) {
-      // Simulate connection latency
       setTimeout(() => {
         this.setStatus('LIVE');
         this.startMockStream();
@@ -40,24 +94,35 @@ class CyberSharkWebSocketService {
     }
 
     try {
-      const token = sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token');
+      const token = getStoredAccessToken();
       if (!token) {
         this.setStatus('OFFLINE');
         return;
       }
       const sep = WS_URL.includes('?') ? '&' : '?';
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const fullWsUrl = WS_URL.startsWith('ws') ? `${WS_URL}${sep}token=${encodeURIComponent(token)}` : `${protocol}//${window.location.host}${WS_URL}${sep}token=${encodeURIComponent(token)}`;
+      const fullWsUrl = WS_URL.startsWith('ws')
+        ? `${WS_URL}${sep}token=${encodeURIComponent(token)}`
+        : `${protocol}//${window.location.host}${WS_URL}${sep}token=${encodeURIComponent(token)}`;
       this.socket = new WebSocket(fullWsUrl);
 
       this.socket.onopen = () => {
+        this.reconnectAttempt = 0;
         this.setStatus('LIVE');
+        this.startHeartbeat();
+        if (this.activeFilter) {
+          this.sendFilter(this.activeFilter);
+        }
       };
 
       this.socket.onmessage = (event) => {
         try {
-          const parsed: WebSocketMessage = JSON.parse(event.data);
-          this.notifySubscribers(parsed);
+          const raw = JSON.parse(event.data) as { type?: string };
+          if (raw.type === 'pong') {
+            this.lastPongAt = Date.now();
+            return;
+          }
+          this.notifySubscribers(raw as WebSocketMessage);
         } catch (e) {
           console.error('Failed to parse WebSocket message', e);
         }
@@ -68,17 +133,26 @@ class CyberSharkWebSocketService {
       };
 
       this.socket.onclose = () => {
+        this.clearHeartbeat();
+        this.socket = null;
+        if (this.manuallyDisconnected) {
+          this.setStatus('OFFLINE');
+          return;
+        }
         this.setStatus('RECONNECTING');
         this.scheduleReconnect();
       };
-    } catch (e) {
+    } catch {
+      this.clearHeartbeat();
       this.setStatus('OFFLINE');
       this.scheduleReconnect();
     }
   }
 
   public disconnect() {
+    this.manuallyDisconnected = true;
     this.stopMockStream();
+    this.clearHeartbeat();
     if (this.reconnectTimeoutId) {
       clearTimeout(this.reconnectTimeoutId);
       this.reconnectTimeoutId = null;
@@ -97,7 +171,7 @@ class CyberSharkWebSocketService {
 
   public subscribeStatus(callback: StatusCallback): () => void {
     this.statusSubscribers.add(callback);
-    callback(this.status); // immediately send current status
+    callback(this.status);
     return () => this.statusSubscribers.delete(callback);
   }
 
@@ -113,19 +187,38 @@ class CyberSharkWebSocketService {
     return this.isManuallyPaused;
   }
 
+  public sendFilter(filter: string) {
+    this.activeFilter = filter.trim();
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      try {
+        this.socket.send(
+          JSON.stringify({
+            type: 'subscribe_filter',
+            filter: this.activeFilter,
+          }),
+        );
+      } catch {
+        // ignore transient send error
+      }
+    }
+  }
+
   private setStatus(newStatus: WSConnectionStatus) {
     this.status = newStatus;
     this.statusSubscribers.forEach((cb) => cb(newStatus));
   }
 
   private scheduleReconnect() {
-    if (this.reconnectTimeoutId) return;
+    if (this.reconnectTimeoutId || this.manuallyDisconnected) return;
+    const baseDelay = Math.min(30000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
+    const jitter = Math.floor(Math.random() * 500);
+    this.reconnectAttempt += 1;
     this.reconnectTimeoutId = window.setTimeout(() => {
       this.reconnectTimeoutId = null;
-      if (this.status !== 'LIVE') {
+      if (!this.manuallyDisconnected && this.status !== 'LIVE') {
         this.connect();
       }
-    }, 5000);
+    }, baseDelay + jitter);
   }
 
   private notifySubscribers(message: WebSocketMessage) {

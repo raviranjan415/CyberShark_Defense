@@ -1,20 +1,76 @@
 import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { soarApi } from '../../services/api/soar';
-import { Playbook } from '../../types';
-import { StatusBadge } from '../../components/security/StatusBadge';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import { soarApi, SoarDryRunPreview } from '../../services/api/soar';
+import { incidentsApi } from '../../services/api/incidents';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner } from '../../components/ui/LoadingStates';
-import { BookOpen, ShieldCheck, PlayCircle, RotateCcw, Lock, CheckCircle2, ChevronDown, ChevronUp } from 'lucide-react';
+import { BookOpen, PlayCircle, RotateCcw, CheckCircle2, ChevronDown, ChevronUp, Terminal, Zap } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
+const SUPPORTED_ACTIVE_RESPONSES = [
+  { id: 'BLOCK_IP', label: 'Block Attacker IP (firewall-drop + TTL)', defaultTarget: '198.51.100.24', targetType: 'NETWORK' },
+  { id: 'ISOLATE_ENDPOINT', label: 'Isolate Endpoint Host', defaultTarget: 'AST-001', targetType: 'ENDPOINT' },
+  { id: 'RESTART_AGENT', label: 'Restart CyberShark Agent', defaultTarget: '001', targetType: 'ENDPOINT' },
+  { id: 'RUN_FIM_SCAN', label: 'Trigger Live FIM Scan', defaultTarget: '001', targetType: 'ENDPOINT' },
+] as const;
+
 export const PlaybooksPage: React.FC = () => {
+  const queryClient = useQueryClient();
   const [expandedId, setExpandedId] = useState<string | null>('PB-002');
+  const [actionType, setActionType] = useState<string>('BLOCK_IP');
+  const [targetEntity, setTargetEntity] = useState<string>('198.51.100.24');
+  const [agentId, setAgentId] = useState<string>('001');
+  const [incidentId, setIncidentId] = useState<string>('');
+  const [ttlSeconds, setTtlSeconds] = useState<number>(600);
+  const [dryRunResult, setDryRunResult] = useState<SoarDryRunPreview | null>(null);
+  const [queuedMessage, setQueuedMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyMode, setBusyMode] = useState<'dry' | 'queue' | null>(null);
 
   const { data: playbooks, isLoading } = useQuery({
     queryKey: ['playbooks-list'],
     queryFn: soarApi.getPlaybooks,
   });
+
+  const { data: incidentsList } = useQuery({
+    queryKey: ['incidents-for-playbooks'],
+    queryFn: incidentsApi.getIncidents,
+    retry: false,
+  });
+
+  const handleDispatch = async (dryRun: boolean) => {
+    setBusyMode(dryRun ? 'dry' : 'queue');
+    setActionError(null);
+    setQueuedMessage(null);
+    try {
+      const selected = SUPPORTED_ACTIVE_RESPONSES.find((r) => r.id === actionType);
+      const res = await soarApi.createAction({
+        incidentId: incidentId || incidentsList?.[0]?.id || 'INC-LIVE-PLAYBOOK',
+        actionType,
+        targetEntity: targetEntity.trim() || selected?.defaultTarget || '198.51.100.24',
+        targetType: selected?.targetType || 'ENDPOINT',
+        agentId: agentId.trim() || undefined,
+        ttlSeconds: actionType === 'BLOCK_IP' ? ttlSeconds : undefined,
+        dryRun,
+      });
+      if ('dryRun' in res && res.dryRun) {
+        setDryRunResult(res);
+      } else {
+        setDryRunResult(null);
+        setQueuedMessage(
+          `Queued approval request ${(res as any).id || ''} for ${actionType}. Open AI-SOAR to approve & dispatch.`
+        );
+        queryClient.invalidateQueries({ queryKey: ['soar-actions'] });
+      }
+    } catch (err: any) {
+      setActionError(
+        String(err?.response?.data?.detail || err?.message || 'SOAR playbook dispatch failed')
+      );
+    } finally {
+      setBusyMode(null);
+    }
+  };
 
   const toggleExpand = (id: string) => {
     setExpandedId(expandedId === id ? null : id);
@@ -41,6 +97,134 @@ export const PlaybooksPage: React.FC = () => {
         <div className="flex items-center gap-2 font-mono text-xs text-slate-400">
           <span>Active Playbooks: <strong className="text-cyan-300">{playbooks?.length || 5}</strong></span>
         </div>
+      </div>
+
+      {/* Interactive Active Response Simulator & Queuer */}
+      <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg p-4 space-y-3 font-mono text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
+          <div className="flex items-center gap-2 text-cyan-300 font-bold">
+            <Zap className="w-4 h-4 text-amber-400" />
+            <span>ACTIVE RESPONSE EXECUTION & DRY-RUN SIMULATOR</span>
+          </div>
+          <Link to="/ai-soar" className="text-cyan-400 hover:underline text-[11px]">
+            Open Approval Queue →
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Response Action</label>
+            <select
+              value={actionType}
+              onChange={(e) => {
+                setActionType(e.target.value);
+                const found = SUPPORTED_ACTIVE_RESPONSES.find((r) => r.id === e.target.value);
+                if (found) setTargetEntity(found.defaultTarget);
+              }}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            >
+              {SUPPORTED_ACTIVE_RESPONSES.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Target IP / Host</label>
+            <input
+              value={targetEntity}
+              onChange={(e) => setTargetEntity(e.target.value)}
+              placeholder="e.g. 198.51.100.24"
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Agent ID</label>
+            <input
+              value={agentId}
+              onChange={(e) => setAgentId(e.target.value)}
+              placeholder="e.g. 001"
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Incident Context</label>
+            <select
+              value={incidentId}
+              onChange={(e) => setIncidentId(e.target.value)}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            >
+              <option value="">Default Incident Scope</option>
+              {(incidentsList || []).map((inc) => (
+                <option key={inc.id} value={inc.id}>
+                  {inc.id} — {inc.title.slice(0, 26)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">
+              {actionType === 'BLOCK_IP' ? 'Block TTL (sec)' : 'Action Controls'}
+            </label>
+            <input
+              type="number"
+              disabled={actionType !== 'BLOCK_IP'}
+              value={ttlSeconds}
+              onChange={(e) => setTtlSeconds(Number(e.target.value) || 600)}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200 disabled:opacity-40"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            variant="secondary"
+            size="xs"
+            isLoading={busyMode === 'dry'}
+            onClick={() => handleDispatch(true)}
+            leftIcon={<Terminal className="w-3.5 h-3.5" />}
+          >
+            Preview Dry-Run Command
+          </Button>
+          <Button
+            variant="primary"
+            size="xs"
+            isLoading={busyMode === 'queue'}
+            onClick={() => handleDispatch(false)}
+            leftIcon={<PlayCircle className="w-3.5 h-3.5" />}
+          >
+            Queue Response for L3 Approval
+          </Button>
+        </div>
+
+        {actionError && (
+          <div className="p-2.5 bg-red-950/60 border border-red-800 rounded text-red-200 text-[11px]">
+            {actionError}
+          </div>
+        )}
+
+        {queuedMessage && (
+          <div className="p-2.5 bg-emerald-950/40 border border-emerald-800/70 rounded text-emerald-200 text-[11px] flex items-center justify-between gap-2">
+            <span>{queuedMessage}</span>
+            <Link to="/ai-soar" className="text-cyan-300 hover:underline font-bold">
+              Approve in AI-SOAR →
+            </Link>
+          </div>
+        )}
+
+        {dryRunResult && (
+          <div className="p-3 bg-[#080d17] border border-cyan-800/70 rounded space-y-1 text-[11px]">
+            <div className="text-cyan-300 font-bold">
+              DRY-RUN PREVIEW (executed=false): {dryRunResult.command} {dryRunResult.arguments.join(' ')}
+            </div>
+            <div className="text-slate-300">
+              Target Agent IDs: <strong>{dryRunResult.targetAgentIds.join(', ') || 'None matched'}</strong> · Mode:{' '}
+              <strong>{dryRunResult.dispatchMode}</strong>
+            </div>
+            <div className="text-indigo-300">Expected Rollback: {dryRunResult.expectedRollback}</div>
+          </div>
+        )}
       </div>
 
       {/* Playbooks List */}

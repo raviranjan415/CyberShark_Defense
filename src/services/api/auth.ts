@@ -1,4 +1,10 @@
-import { apiClient, USE_MOCK_API } from './client';
+import {
+  apiClient,
+  USE_MOCK_API,
+  storeSessionTokens,
+  clearSessionTokens,
+  getStoredRefreshToken,
+} from './client';
 import { User, AuthSession } from '../../types';
 import { mockStateStore } from '../mock/mockStore';
 
@@ -23,22 +29,20 @@ export const authApi = {
       await new Promise((r) => setTimeout(r, 400));
       const user = mockStateStore.users.find(
         (u) => u.email.toLowerCase() === credentials.email.toLowerCase()
-      ) || mockStateStore.users[0]; // fallback to super admin if arbitrary email
+      ) || mockStateStore.users[0];
 
       const session: AuthSession = {
         user,
         token: `mock_jwt_${user.id}_${Date.now()}`,
         expiresAt: new Date(Date.now() + 8 * 3600 * 1000).toISOString(),
       };
-      sessionStorage.setItem('cybershark_token', session.token);
+      storeSessionTokens(session.token, null, Boolean(credentials.rememberDevice));
       return session;
     }
     const response = await apiClient.post<AuthSession>('/auth/login', credentials);
-    if (response.data?.token) {
-      sessionStorage.setItem('cybershark_token', response.data.token);
-      if (credentials.rememberDevice) {
-        localStorage.setItem('cybershark_token', response.data.token);
-      }
+    const accessTok = response.data?.accessToken || response.data?.token;
+    if (accessTok) {
+      storeSessionTokens(accessTok, response.data?.refreshToken, Boolean(credentials.rememberDevice));
     }
     return response.data;
   },
@@ -62,14 +66,14 @@ export const authApi = {
         token: `mock_jwt_${newUser.id}_${Date.now()}`,
         expiresAt: new Date(Date.now() + 8 * 3600 * 1000).toISOString(),
       };
-      sessionStorage.setItem('cybershark_token', session.token);
+      storeSessionTokens(session.token);
       return session;
     }
     const response = await apiClient.post<AuthSession>('/auth/register', data);
-    if (response.data?.token) {
-      sessionStorage.setItem('cybershark_token', response.data.token);
+    const accessTok = response.data?.accessToken || response.data?.token;
+    if (accessTok) {
+      storeSessionTokens(accessTok, response.data?.refreshToken);
     }
-    return response.data;
     return response.data;
   },
 
@@ -82,17 +86,20 @@ export const authApi = {
         const found = mockStateStore.users.find((u) => u.id === userId);
         if (found) return found;
       }
-      return mockStateStore.users[0]; // Super admin default
+      return mockStateStore.users[0];
     }
     const response = await apiClient.get<User>('/auth/me');
     return response.data;
   },
 
   async logout(): Promise<void> {
-    sessionStorage.removeItem('cybershark_token');
-    localStorage.removeItem('cybershark_token');
-    if (!USE_MOCK_API) {
-      await apiClient.post('/auth/logout');
+    const refreshToken = getStoredRefreshToken();
+    try {
+      if (!USE_MOCK_API) {
+        await apiClient.post('/auth/logout', refreshToken ? { refreshToken } : {});
+      }
+    } finally {
+      clearSessionTokens();
     }
   },
 

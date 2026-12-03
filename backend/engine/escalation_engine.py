@@ -13,11 +13,10 @@ from backend.database.models import (
     IncidentModel,
     EvidenceModel,
     UserModel,
-    AuditEntryModel,
     NotificationModel,
 )
+from backend.engine.audit_logger import log_audit_event
 
-ESCALATION_ROLES = ["L1_ANALYST", "L2_ANALYST", "L3_ANALYST", "SUPER_ADMIN"]
 ESCALATION_ROLES = ["L1_ANALYST", "L2_ANALYST", "L3_ANALYST", "SOC_MANAGER", "SUPER_ADMIN"]
 
 ESCALATION_TRIGGERS = [
@@ -130,22 +129,20 @@ class EscalationEngine:
                 delivered_at=now,
             ))
 
-        # Audit entry
-        audit = AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-            org_id=org_id,
-            timestamp=now,
+        db.commit()
+        db.refresh(record)
+
+        log_audit_event(
+            db,
             actor=from_analyst_id,
             actor_role=from_role,
             action="INCIDENT_ESCALATION_REQUESTED",
             entity_type="INCIDENT",
             entity_id=incident_id,
             status="PENDING",
-            metadata_json=json.dumps({"escalationId": esc_id, "toRole": to_role, "trigger": trigger_type}),
+            org_id=org_id,
+            metadata={"escalationId": esc_id, "toRole": to_role, "trigger": trigger_type},
         )
-        db.add(audit)
-        db.commit()
-        db.refresh(record)
         return record
 
     @staticmethod
@@ -214,21 +211,19 @@ class EscalationEngine:
             delivered_at=now,
         ))
 
-        # Audit entry
-        audit = AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-            org_id=record.org_id,
-            timestamp=now,
+        db.commit()
+
+        log_audit_event(
+            db,
             actor=receiving_analyst_id,
             actor_role=receiving_role,
             action="INCIDENT_ESCALATION_ACKNOWLEDGED",
             entity_type="INCIDENT",
             entity_id=incident.id,
             status="SUCCESS",
-            metadata_json=json.dumps({"escalationId": record.id, "newOwner": receiving_analyst_id}),
+            org_id=record.org_id,
+            metadata={"escalationId": record.id, "newOwner": receiving_analyst_id},
         )
-        db.add(audit)
-        db.commit()
 
         return {
             "escalationId": record.id,

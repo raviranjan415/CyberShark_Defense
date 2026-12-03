@@ -15,8 +15,9 @@ from cybershark_forwarder.collectors.windows_event_collector import (
     WindowsEventLogCollector,
 )
 from cybershark_forwarder.config import ForwarderConfig
+from backend.engine.detection_engine import DetectionEngine
 from cybershark_forwarder.forwarder import CyberSharkForwarder
-from cybershark_forwarder.severity import classify_windows_event_severity, normalize_severity_level
+from cybershark_forwarder.severity import normalize_raw_os_level, normalize_severity_level, raw_os_level_to_severity
 
 client = TestClient(app)
 
@@ -164,7 +165,7 @@ def test_windows_14_channels_xml_sysmon_security_and_5_tier_severity(tmp_path):
 
     collector = WindowsEventLogCollector(bookmark_file=str(tmp_path / "bm.json"), auto_discover_channels=False)
 
-    # 1. INFO: Security 4624 Routine Logon
+    # 1. INFO: Security 4624 Routine Logon -> agent reports raw OS level 'info'
     xml_4624 = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
       <System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4624</EventID><Level>0</Level>
       <TimeCreated SystemTime="2026-11-29T10:00:00Z"/><EventRecordID>101</EventRecordID>
@@ -172,34 +173,34 @@ def test_windows_14_channels_xml_sysmon_security_and_5_tier_severity(tmp_path):
       <EventData><Data Name="TargetUserName">alice</Data><Data Name="TargetDomainName">CORP</Data>
       <Data Name="LogonType">2</Data><Data Name="IpAddress">10.0.0.12</Data></EventData></Event>"""
     ev_4624 = collector._parse_event_xml(xml_4624, "Security")
+    assert ev_4624["severity"] in ("info", "warning", "error", "critical")
     assert ev_4624["severity"] == "info"
-    assert ev_4624["severityLabel"] == "INFORMATIONAL"
     assert ev_4624["user"] == "CORP\\alice"
     assert ev_4624["sourceIp"] == "10.0.0.12"
 
-    # 2. LOW: Security 4625 Single Failed Logon
-    xml_4625 = xml_4624.replace("<EventID>4624</EventID>", "<EventID>4625</EventID>").replace("<EventRecordID>101</EventRecordID>", "<EventRecordID>102</EventRecordID>")
+    # 2. Agent reports raw OS level only; central DetectionEngine computes 5-tier business severity
+    xml_4625 = xml_4624.replace("<EventID>4624</EventID>", "<EventID>4625</EventID>").replace("<EventRecordID>101</EventRecordID>", "<EventRecordID>102</EventRecordID>").replace("<Level>0</Level>", "<Level>3</Level>")
     ev_4625 = collector._parse_event_xml(xml_4625, "Security")
-    assert ev_4625["severity"] == "low"
-    assert ev_4625["severityLabel"] == "LOW"
+    assert ev_4625["severity"] == "warning"
+    assert raw_os_level_to_severity(win_level=3) == "warning"
+    assert DetectionEngine.compute_central_severity("low", win_event_id=4625) == "low"
 
-    # 3. MEDIUM: Security 4648 Explicit Credentials
-    xml_4648 = xml_4624.replace("<EventID>4624</EventID>", "<EventID>4648</EventID>").replace("<EventRecordID>101</EventRecordID>", "<EventRecordID>103</EventRecordID>")
-    ev_4648 = collector._parse_event_xml(xml_4648, "Security")
-    assert ev_4648["severity"] == "medium"
-    assert ev_4648["severityLabel"] == "MEDIUM"
+    # 3. Central 5-tier escalation on explicit credentials / asset criticality / watchlist
+    assert DetectionEngine.compute_central_severity("medium", win_event_id=4648) == "medium"
+    assert DetectionEngine.compute_central_severity("medium", asset_criticality="critical", win_event_id=4648) == "high"
+    assert DetectionEngine.compute_central_severity("low", watchlist_hits=["WL-IP"]) == "high"
 
-    # 4. HIGH: Security 7045 New Service Installed
+    # 4. System 7045 New Service Installed -> raw OS level 'error' when Level=2
     xml_7045 = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
-      <System><Provider Name="Service Control Manager"/><EventID>7045</EventID><Level>4</Level>
+      <System><Provider Name="Service Control Manager"/><EventID>7045</EventID><Level>2</Level>
       <TimeCreated SystemTime="2026-11-29T10:02:00Z"/><EventRecordID>200</EventRecordID>
       <Channel>System</Channel><Computer>HOST-A</Computer></System>
       <EventData><Data Name="ServiceName">EvilSvc</Data><Data Name="ImagePath">C:\\Temp\\evil.exe</Data></EventData></Event>"""
     ev_7045 = collector._parse_event_xml(xml_7045, "System")
-    assert ev_7045["severity"] == "high"
+    assert ev_7045["severity"] == "error"
     assert ev_7045["serviceName"] == "EvilSvc"
 
-    # 5. CRITICAL: Sysmon Event 10 targeting lsass.exe + collision-free ID across Microsoft-Windows channels
+    # 5. CRITICAL: Sysmon Event 10 targeting lsass.exe + collision-free ID + central CRITICAL escalation
     xml_sysmon_10 = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
       <System><Provider Name="Microsoft-Windows-Sysmon"/><EventID>10</EventID><Level>4</Level>
       <TimeCreated SystemTime="2026-11-29T10:03:00Z"/><EventRecordID>101</EventRecordID>
@@ -207,8 +208,8 @@ def test_windows_14_channels_xml_sysmon_security_and_5_tier_severity(tmp_path):
       <EventData><Data Name="SourceImage">C:\\Temp\\dump.exe</Data><Data Name="TargetImage">C:\\Windows\\System32\\lsass.exe</Data>
       <Data Name="ProcessId">4242</Data><Data Name="User">CORP\\attacker</Data></EventData></Event>"""
     ev_sysmon = collector._parse_event_xml(xml_sysmon_10, "Microsoft-Windows-Sysmon/Operational")
-    assert ev_sysmon["severity"] == "critical"
-    assert ev_sysmon["severityLabel"] == "CRITICAL"
+    assert ev_sysmon["severity"] == "info"
+    assert DetectionEngine.compute_central_severity(ev_sysmon["severity"], win_event_id=10) == "critical"
     assert ev_sysmon["targetImage"].endswith("lsass.exe")
 
     # Ensure Microsoft-Windows-PowerShell/Operational RecordID 101 doesn't collide with Sysmon RecordID 101
@@ -222,6 +223,7 @@ def test_windows_14_channels_xml_sysmon_security_and_5_tier_severity(tmp_path):
     assert len(snaps) == 1
     assert snaps[0]["telemetryKind"] == "snapshot"
     assert snaps[0]["severity"] == "info"
+    assert normalize_raw_os_level("high") == "error"
     assert normalize_severity_level("warning") == "low"
     assert normalize_severity_level("INFORMATIONAL") == "info"
 

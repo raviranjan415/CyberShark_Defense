@@ -1,37 +1,38 @@
 """
-CyberShark Defense AI — HTTP Event Collector (HEC) & RFC 5424/3164 Syslog Ingestion Router
+CyberShark Defense AI — Unified Ingestion Router
+Supports Forwarder/HEC/Syslog ingestion, Interactive File Upload (Preview + Commit),
+Dead-Letter Queue (cybershark-dlq-*) inspection/retry, and Regex/Grok/JSON Parser Testing.
 """
 
 import datetime
 import hashlib
-import re
+import json
+import logging
 import uuid
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from backend.api.deps import get_current_tenant_id, get_current_user, require_permission
 from backend.config import settings
-from backend.database.session import get_db
-from backend.database.models import ApiKeyModel, UserModel, ForwarderModel
-from backend.api.deps import get_current_user, get_current_tenant_id
-from backend.engine.event_store import event_store
+from backend.database.models import ApiKeyModel, CustomParserModel, ForwarderModel, UploadBatchModel, UserModel
+from backend.database.session import SessionLocal, get_db
+from backend.engine.audit_logger import log_audit_event
 from backend.engine.detection_engine import detection_engine
+from backend.engine.event_store import event_store
+from backend.engine.normalizer import (
+    extract_upload_records,
+    load_active_watchlists_and_assets,
+    normalize_event,
+    parse_syslog_message,
+    test_custom_parser,
+)
 from backend.infrastructure.opensearch import opensearch_service
 from backend.infrastructure.redis import redis_service
 
-router = APIRouter(prefix="/ingest", tags=["HEC & Syslog Ingestion"])
-
-SYSLOG_SEV_MAP = {
-    0: "critical",  # Emergency
-    1: "critical",  # Alert
-    2: "critical",  # Critical
-    3: "high",      # Error
-    4: "medium",    # Warning
-    5: "low",       # Notice
-    6: "info",      # Informational
-    7: "info",      # Debug
-}
+logger = logging.getLogger("cybershark.ingest")
+router = APIRouter(prefix="/ingest", tags=["HEC, Syslog & File Upload Ingestion"])
 
 
 class HECBatchRequest(BaseModel):
@@ -42,6 +43,35 @@ class HECBatchRequest(BaseModel):
 class SyslogIngestRequest(BaseModel):
     lines: List[str]
     sourceIp: Optional[str] = None
+
+
+class ParserTestRequest(BaseModel):
+    parserType: str = "REGEX"  # REGEX, GROK, JSON
+    pattern: str
+    sampleLogs: List[str]
+
+
+class ParserSaveRequest(BaseModel):
+    name: str
+    sourcetype: str
+    parserType: str = "REGEX"
+    pattern: str
+    sampleLog: Optional[str] = ""
+
+
+class UploadTextCommitRequest(BaseModel):
+    filename: str = "upload.log"
+    content: str
+    fileFormat: Optional[str] = None
+    sourcetype: str = "UPLOADED_FILE"
+    sourceName: str = "Manual Upload"
+    targetIndex: str = "cybershark-logs"
+
+
+class DLQRetryRequest(BaseModel):
+    raw_event: Optional[str] = None
+    raw_message: Optional[str] = None
+    source_type: Optional[str] = None
 
 
 def _authenticate_ingest_caller(
@@ -75,7 +105,6 @@ def _authenticate_ingest_caller(
         if exp < datetime.datetime.now(datetime.timezone.utc):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key expired")
 
-    import json
     scopes = json.loads(api_key.scopes or "[]")
     if "INGEST_EVENTS" not in scopes and "*" not in scopes:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="API key lacks INGEST_EVENTS scope")
@@ -86,70 +115,420 @@ def _authenticate_ingest_caller(
 
 
 def parse_syslog_line(line: str, fallback_ip: Optional[str] = None) -> Dict[str, Any]:
-    """Parses RFC 5424 or RFC 3164 syslog line into normalized CyberShark event dict."""
-    raw = line.strip()
-    pri = 14
-    rest = raw
-    pri_match = re.match(r"^<(\d{1,3})>(.*)$", raw)
-    if pri_match:
-        pri = int(pri_match.group(1))
-        rest = pri_match.group(2).strip()
+    """Compatibility wrapper over central OCSF/CIM syslog/CEF/LEEF parser."""
+    parsed = parse_syslog_message(line, fallback_ip=fallback_ip)
+    if parsed.get("_parse_error"):
+        return parsed
+    parsed.setdefault("id", f"EVT-SYS-{uuid.uuid4().hex[:8].upper()}")
+    return parsed
 
-    severity = SYSLOG_SEV_MAP.get(pri % 8, "info")
-    facility = pri // 8
 
-    # RFC 5424: <PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID SD MSG
-    rfc5424 = re.match(
-        r"^(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$",
-        rest,
+def build_canonical_envelope(
+    raw_ev: Dict[str, Any],
+    *,
+    org_id: str,
+    default_source: str = "IngestAPI",
+    default_source_type: str = "AUTHORIZED_API",
+    default_hostname: str = "unknown",
+    default_os_type: str = "unknown",
+    default_agent_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    ingest_channel: Optional[str] = None,
+) -> Dict[str, Any]:
+    return normalize_event(
+        raw_ev,
+        org_id=org_id,
+        default_source=default_source,
+        default_source_type=default_source_type,
+        default_hostname=default_hostname,
+        default_os_type=default_os_type,
+        default_agent_id=default_agent_id,
+        device_id=device_id,
+        ingest_channel=ingest_channel,
     )
-    if rfc5424:
-        ts, host, app, _proc, _msgid, msg = (
-            rfc5424.group(2),
-            rfc5424.group(3),
-            rfc5424.group(4),
-            rfc5424.group(5),
-            rfc5424.group(6),
-            rfc5424.group(7),
-        )
-        return {
-            "id": f"EVT-SYS-{uuid.uuid4().hex[:8].upper()}",
-            "timestamp": ts if ts != "-" else datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
-            "host": host if host != "-" else "syslog-host",
-            "source": f"Syslog/{app}" if app != "-" else "Syslog",
-            "eventType": f"Syslog Facility {facility}",
-            "severity": severity,
-            "sourceIp": fallback_ip or "0.0.0.0",
-            "rawLog": raw,
-            "message": msg,
-        }
 
-    # RFC 3164 fallback: Mon DD HH:MM:SS HOST TAG: MSG
-    rfc3164 = re.match(r"^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:]+):\s*(.*)$", rest)
-    if rfc3164:
-        host, tag, msg = rfc3164.group(2), rfc3164.group(3), rfc3164.group(4)
-        return {
-            "id": f"EVT-SYS-{uuid.uuid4().hex[:8].upper()}",
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
-            "host": host,
-            "source": f"Syslog/{tag}",
-            "eventType": f"Syslog/{tag}",
-            "severity": severity,
-            "sourceIp": fallback_ip or "0.0.0.0",
-            "rawLog": raw,
-            "message": msg,
-        }
+
+def ingest_canonical_events(
+    raw_events: List[Any],
+    *,
+    org_id: str,
+    default_source: str = "IngestAPI",
+    default_source_type: str = "AUTHORIZED_API",
+    default_hostname: str = "unknown",
+    default_os_type: str = "unknown",
+    default_agent_id: Optional[str] = None,
+    device_id: Optional[str] = None,
+    ingest_channel: Optional[str] = None,
+    upload_batch_id: Optional[str] = None,
+    target_index_prefix: str = "cybershark-logs",
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """
+    Canonical SIEM ingestion pipeline shared by Upload, Syslog, HEC, Connectors, and Forwarders:
+    1) Load active Watchlists & Asset criticality
+    2) Normalize into OCSF/CIM/ASIM schema (`normalizer.normalize_event`)
+    3) Quarantine invalid/unparseable events (`parsed_ok=False`) into `cybershark-dlq-*` & EventStore DLQ
+    4) Short-window dedup check via Redis
+    5) Bulk index into daily OpenSearch `cybershark-logs-YYYY.MM.DD` (loud 503 on failure)
+    6) Publish to Redis Stream `cybershark:stream:events` + EventStore WS hook + central DetectionEngine
+    """
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+
+    try:
+        active_watchlists, asset_crit_map = load_active_watchlists_and_assets(db, org_id)
+    finally:
+        if own_db:
+            db.close()
+
+    accepted_docs: List[Dict[str, Any]] = []
+    dlq_docs: List[Dict[str, Any]] = []
+    rejected_count = 0
+    duplicate_count = 0
+    errors: List[str] = []
+
+    for raw_ev in raw_events:
+        if isinstance(raw_ev, dict) and "rawLog" not in raw_ev and raw_ev.get("raw_message"):
+            raw_ev["rawLog"] = raw_ev["raw_message"]
+
+        doc = normalize_event(
+            raw_ev,
+            org_id=org_id,
+            default_source=default_source,
+            default_source_type=default_source_type,
+            default_hostname=default_hostname,
+            default_os_type=default_os_type,
+            default_agent_id=default_agent_id,
+            device_id=device_id,
+            ingest_channel=ingest_channel,
+            upload_batch_id=upload_batch_id,
+            active_watchlists=active_watchlists,
+            asset_criticality_map=asset_crit_map,
+        )
+
+        if not doc.get("parsed_ok"):
+            reason = doc.get("parse_error") or "Invalid schema or parse error"
+            dlq_rec = event_store.quarantine_event(raw_ev, reason, org_id=org_id, dlq_id=doc["event_id"])
+            dlq_docs.append({**doc, **dlq_rec})
+            rejected_count += 1
+            errors.append(reason)
+            continue
+
+        ev_id = doc.get("event_id")
+        if ev_id and (
+            event_store.get_event_by_id(str(ev_id)) is not None
+            or redis_service.is_duplicate_event(org_id, str(ev_id))
+        ):
+            duplicate_count += 1
+            continue
+
+        if settings.DEDUP_WINDOW_SECONDS > 0 and redis_service.is_duplicate_content_hash(
+            org_id, doc.get("dedup_hash", ""), ttl_seconds=settings.DEDUP_WINDOW_SECONDS
+        ):
+            doc["dedup_flagged"] = True
+            duplicate_count += 1
+            continue
+
+        accepted_docs.append(doc)
+
+    failed_count = 0
+    accepted_ids: List[str] = []
+    docs_to_store: List[Dict[str, Any]] = []
+
+    if dlq_docs and settings.OPENSEARCH_ENABLED:
+        try:
+            opensearch_service.bulk_index_dlq(dlq_docs)
+        except Exception as exc:
+            logger.error("DLQ OpenSearch indexing failed: %s", exc)
+
+    if accepted_docs:
+        if settings.OPENSEARCH_ENABLED or settings.WAZUH_INDEXER_URL.strip():
+            try:
+                if (target_index_prefix or "").startswith("cybershark-uploads") or ingest_channel == "FILE_UPLOAD":
+                    _indexed_ok, bulk_errors = opensearch_service.bulk_index_uploads(accepted_docs)
+                else:
+                    _indexed_ok, bulk_errors = opensearch_service.bulk_index_events(accepted_docs)
+                failed_ids = set()
+                for err in bulk_errors:
+                    op_err = err.get("index", {})
+                    if op_err.get("_id"):
+                        failed_ids.add(op_err["_id"])
+                    errors.append(str(op_err.get("error", err)))
+                failed_count = len(failed_ids)
+                docs_to_store = [d for d in accepted_docs if d["event_id"] not in failed_ids]
+            except Exception as exc:
+                logger.error("Canonical ingest OpenSearch failure (NO fallback write): %s", exc, exc_info=True)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"OpenSearch indexing failed: {exc}",
+                )
+        else:
+            docs_to_store = accepted_docs
+
+        for doc in docs_to_store:
+            if settings.REDIS_ENABLED:
+                redis_service.publish_stream_event(redis_service.STREAM_EVENTS, doc)
+            saved = event_store.add_event(doc)
+            detection_engine.process_event(saved)
+            accepted_ids.append(saved["id"])
 
     return {
-        "id": f"EVT-SYS-{uuid.uuid4().hex[:8].upper()}",
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
-        "host": "syslog-unknown",
-        "source": "Syslog",
-        "eventType": "Syslog Message",
-        "severity": severity,
-        "sourceIp": fallback_ip or "0.0.0.0",
-        "rawLog": raw,
+        "accepted": len(accepted_ids),
+        "rejected": rejected_count,
+        "dlq": len(dlq_docs),
+        "duplicate": duplicate_count,
+        "failed": failed_count,
+        "acceptedIds": accepted_ids,
+        "persistedDocs": docs_to_store,
+        "errors": errors[:20],
     }
+
+
+@router.post("/upload/preview")
+async def preview_uploaded_file(
+    request: Request,
+    file: Optional[UploadFile] = File(None),
+    filename: Optional[str] = Form(None),
+    sourcetype: Optional[str] = Form("UPLOADED_FILE"),
+    source_name: Optional[str] = Form("Manual Upload"),
+    target_index: Optional[str] = Form("cybershark-uploads"),
+    file_format: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Live File Upload Preview (Splunk Add Data Parity): returns first 20 normalized rows + field discovery."""
+    if file is not None:
+        raw_bytes = await file.read()
+        fname = file.filename or filename or "upload.log"
+    else:
+        body = await request.json()
+        fname = body.get("filename") or "upload.log"
+        raw_bytes = str(body.get("content") or "").encode("utf-8")
+        sourcetype = body.get("sourcetype") or sourcetype
+        source_name = body.get("sourceName") or body.get("source_name") or source_name
+        target_index = body.get("targetIndex") or body.get("target_index") or target_index
+        file_format = body.get("fileFormat") or body.get("file_format") or file_format
+
+    fmt, records = extract_upload_records(fname, raw_bytes, file_format=file_format)
+    active_watchlists, asset_crit_map = load_active_watchlists_and_assets(db, tenant_id)
+    preview_docs = [
+        normalize_event(
+            r,
+            org_id=tenant_id,
+            default_source=source_name or "Manual Upload",
+            default_source_type=sourcetype or "UPLOADED_FILE",
+            ingest_channel="FILE_UPLOAD",
+            active_watchlists=active_watchlists,
+            asset_criticality_map=asset_crit_map,
+        )
+        for r in records[:20]
+    ]
+    extracted_fields = sorted({
+        k for doc in preview_docs for k, v in doc.items()
+        if v not in (None, "", []) and k not in ("raw_event", "rawLog", "raw_message")
+    })
+    return {
+        "filename": fname,
+        "detectedFormat": fmt,
+        "detectedTimestampField": "timestamp",
+        "sourcetype": sourcetype,
+        "sourceName": source_name,
+        "targetIndex": target_index,
+        "totalRowsDetected": len(records),
+        "parseErrorsCount": sum(1 for d in preview_docs if not d.get("parsed_ok")),
+        "extractedFields": extracted_fields,
+        "previewRows": preview_docs,
+    }
+
+
+@router.post("/upload/commit")
+async def commit_uploaded_file(
+    request: Request,
+    file: Optional[UploadFile] = File(None),
+    filename: Optional[str] = Form(None),
+    sourcetype: Optional[str] = Form("UPLOADED_FILE"),
+    source_name: Optional[str] = Form("Manual Upload"),
+    target_index: Optional[str] = Form("cybershark-uploads"),
+    file_format: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Commit uploaded file into canonical Normalizer -> OpenSearch (`cybershark-uploads-*`) -> Redis -> Detection pipeline."""
+    if file is not None:
+        raw_bytes = await file.read()
+        fname = file.filename or filename or "upload.log"
+    else:
+        body = await request.json()
+        fname = body.get("filename") or "upload.log"
+        raw_bytes = str(body.get("content") or "").encode("utf-8")
+        sourcetype = body.get("sourcetype") or sourcetype
+        source_name = body.get("sourceName") or body.get("source_name") or source_name
+        target_index = body.get("targetIndex") or body.get("target_index") or target_index
+        file_format = body.get("fileFormat") or body.get("file_format") or file_format
+
+    fmt, records = extract_upload_records(fname, raw_bytes, file_format=file_format)
+    batch_id = f"UPL-{uuid.uuid4().hex[:10].upper()}"
+
+    target_index_resolved = target_index or "cybershark-uploads"
+    res = ingest_canonical_events(
+        records,
+        org_id=tenant_id,
+        default_source=source_name or "Manual Upload",
+        default_source_type=sourcetype or "UPLOADED_FILE",
+        ingest_channel="FILE_UPLOAD",
+        upload_batch_id=batch_id,
+        target_index_prefix=target_index_resolved,
+        db=db,
+    )
+
+    batch_row = UploadBatchModel(
+        id=batch_id,
+        org_id=tenant_id,
+        uploaded_by=current_user.name or current_user.email,
+        filename=fname,
+        file_format=fmt,
+        sourcetype=sourcetype or "UPLOADED_FILE",
+        source_name=source_name or "Manual Upload",
+        target_index=target_index_resolved,
+        total_rows=len(records),
+        ingested_count=res["accepted"],
+        dlq_count=res["dlq"],
+        failed_count=res["rejected"] + res["failed"],
+        status="COMPLETED_WITH_DLQ" if res["dlq"] > 0 else "COMPLETED",
+    )
+    db.add(batch_row)
+    db.commit()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="FILE_UPLOAD_INGESTED",
+        entity_type="UPLOAD_BATCH",
+        entity_id=batch_id,
+        org_id=tenant_id,
+        metadata={"filename": fname, "ingested": res["accepted"], "dlq": res["dlq"], "format": fmt},
+    )
+
+    return {
+        "success": True,
+        "upload_batch_id": batch_id,
+        "ingested_count": res["accepted"],
+        "dlq_count": res["dlq"],
+        "failed_count": res["rejected"] + res["failed"],
+        "duplicate_count": res["duplicate"],
+        "acceptedIds": res["acceptedIds"],
+        "errors": res["errors"],
+        "searchQuery": f'upload_batch_id="{batch_id}"',
+    }
+
+
+@router.get("/dlq")
+def list_dead_letter_queue(
+    limit: int = 100,
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    if settings.OPENSEARCH_ENABLED:
+        try:
+            res = opensearch_service.search_dlq(org_id=tenant_id, limit=limit)
+            return {"items": res["items"], "total": res["total"], "backend": "opensearch"}
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"OpenSearch DLQ query failed: {exc}")
+    items = event_store.get_quarantined_events(org_id=tenant_id, limit=limit)
+    return {"items": items, "total": len(items), "backend": "event_store"}
+
+
+@router.post("/dlq/{event_id}/retry")
+def retry_dlq_event(
+    event_id: str,
+    req: DLQRetryRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    raw_text = req.raw_event or req.raw_message
+    if not raw_text:
+        if settings.OPENSEARCH_ENABLED:
+            dlq_hits = opensearch_service.search_dlq(org_id=tenant_id, limit=200).get("items", [])
+            found = next((x for x in dlq_hits if x.get("event_id") == event_id), None)
+        else:
+            dlq_hits = event_store.get_quarantined_events(org_id=tenant_id, limit=200)
+            found = next((x for x in dlq_hits if x.get("event_id") == event_id or x.get("id") == event_id), None)
+        if not found:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DLQ record not found")
+        raw_text = str(found.get("raw_event") or "")
+
+    parsed = parse_syslog_message(raw_text)
+    parsed["event_id"] = f"EVT-RTR-{uuid.uuid4().hex[:8].upper()}"
+    res = ingest_canonical_events(
+        [parsed],
+        org_id=tenant_id,
+        default_source="DLQReplay",
+        default_source_type=req.source_type or "DLQ_RETRY",
+        ingest_channel="DLQ_RETRY",
+        db=db,
+    )
+    if res["accepted"] > 0:
+        event_store.remove_quarantined_event(event_id, org_id=tenant_id)
+        if settings.OPENSEARCH_ENABLED:
+            try:
+                opensearch_service.delete_dlq_doc(event_id)
+            except Exception:
+                pass
+    return {"retried": res["accepted"] > 0, "accepted": res["accepted"], "acceptedIds": res["acceptedIds"]}
+
+
+@router.post("/parser/test")
+def run_parser_test(
+    req: ParserTestRequest,
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+):
+    try:
+        return test_custom_parser(req.parserType, req.pattern, req.sampleLogs)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid parser pattern: {exc}")
+
+
+@router.get("/parsers")
+def list_custom_parsers(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    rows = db.query(CustomParserModel).filter(CustomParserModel.org_id == tenant_id).all()
+    return [r.to_dict() for r in rows]
+
+
+@router.post("/parsers")
+def save_custom_parser(
+    req: ParserSaveRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        if req.sampleLog:
+            test_custom_parser(req.parserType, req.pattern, [req.sampleLog])
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid parser pattern: {exc}")
+    p = CustomParserModel(
+        id=f"PRS-{uuid.uuid4().hex[:8].upper()}",
+        org_id=tenant_id,
+        name=req.name.strip(),
+        sourcetype=req.sourcetype.strip(),
+        parser_type=req.parserType.upper(),
+        pattern=req.pattern,
+        sample_log=req.sampleLog or "",
+        created_by=current_user.name or current_user.email,
+    )
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return p.to_dict()
 
 
 @router.post("/hec")
@@ -160,20 +539,20 @@ def ingest_hec_batch(
     authorization: Optional[str] = Header(None),
 ):
     org_id = _authenticate_ingest_caller(db, x_api_key, authorization)
-    normalized_events = []
-    for ev in req.events:
-        ev_copy = dict(ev)
-        ev_copy["orgId"] = org_id
-        ev_copy.setdefault("source", req.source or "HEC")
-        saved = event_store.add_event(ev_copy)
-        detection_engine.process_event(saved)
-        normalized_events.append(saved["id"])
-
+    res = ingest_canonical_events(
+        req.events,
+        org_id=org_id,
+        default_source=req.source or "HEC",
+        default_source_type="AUTHORIZED_API",
+        ingest_channel="HEC",
+        db=db,
+    )
     return {
         "status": "success",
         "orgId": org_id,
-        "ingested": len(normalized_events),
-        "eventIds": normalized_events,
+        "ingested": res["accepted"],
+        "dlq": res["dlq"],
+        "eventIds": res["acceptedIds"],
     }
 
 
@@ -187,21 +566,21 @@ def ingest_syslog_lines(
 ):
     org_id = _authenticate_ingest_caller(db, x_api_key, authorization)
     client_ip = req.sourceIp or (request.client.host if request.client else "127.0.0.1")
-    ingested_ids = []
-    for line in req.lines:
-        if not line.strip():
-            continue
-        parsed = parse_syslog_line(line, fallback_ip=client_ip)
-        parsed["orgId"] = org_id
-        saved = event_store.add_event(parsed)
-        detection_engine.process_event(saved)
-        ingested_ids.append(saved["id"])
-
+    parsed_events = [parse_syslog_line(line, fallback_ip=client_ip) for line in req.lines if line.strip()]
+    res = ingest_canonical_events(
+        parsed_events,
+        org_id=org_id,
+        default_source="Syslog",
+        default_source_type="AUTHORIZED_API",
+        ingest_channel="SYSLOG",
+        db=db,
+    )
     return {
         "status": "success",
         "orgId": org_id,
-        "parsedCount": len(ingested_ids),
-        "eventIds": ingested_ids,
+        "parsedCount": res["accepted"],
+        "dlqCount": res["dlq"],
+        "eventIds": res["acceptedIds"],
     }
 
 
@@ -232,9 +611,8 @@ def ingest_normalized_events(
     authorization: Optional[str] = Header(None),
 ):
     """
-    Phase 1 Unified Ingestion Endpoint (`POST /api/v1/ingest`).
+    Unified Ingestion Endpoint (`POST /api/v1/ingest`).
     Supports single event, list of events, or `{"events": [...]}` batches.
-    Enforces auth, rate limits, schema validation, deduplication, and OpenSearch + EventStore indexing.
     """
     org_id, fwd = _authenticate_ingest_or_agent(db, x_api_key, authorization)
 
@@ -256,107 +634,37 @@ def ingest_normalized_events(
             detail=f"Batch size {len(raw_events)} exceeds limit of {settings.MAX_BATCH_SIZE}",
         )
 
-    accepted_docs: List[Dict[str, Any]] = []
-    rejected_count = 0
-    duplicate_count = 0
-    errors: List[str] = []
+    res = ingest_canonical_events(
+        raw_events,
+        org_id=org_id,
+        default_source="FluentBit/Agent" if fwd else "IngestAPI",
+        default_source_type="ENDPOINT_FORWARDER" if fwd else "AUTHORIZED_API",
+        default_hostname=fwd.hostname if fwd else "unknown",
+        default_os_type=fwd.os_type if fwd else "unknown",
+        default_agent_id=fwd.id if fwd else None,
+        device_id=(fwd.assigned_asset_id or fwd.id) if fwd else None,
+        ingest_channel="UNIFIED_INGEST",
+        db=db,
+    )
 
-    for raw_ev in raw_events:
-        # Map ECS raw_message -> rawLog for unified schema validation
-        if isinstance(raw_ev, dict) and "rawLog" not in raw_ev and raw_ev.get("raw_message"):
-            raw_ev["rawLog"] = raw_ev["raw_message"]
-
-        ok, err_reason = event_store.validate_event_schema(raw_ev)
-        if not ok:
-            event_store.quarantine_event(raw_ev, err_reason or "Invalid schema", org_id=org_id)
-            rejected_count += 1
-            errors.append(err_reason or "Invalid schema")
-            continue
-
-        ev_id = raw_ev.get("event_id") or raw_ev.get("id") or f"EVT-{uuid.uuid4().hex[:10].upper()}"
-        if event_store.get_event_by_id(ev_id) is not None or redis_service.is_duplicate_event(org_id, ev_id):
-            duplicate_count += 1
-            continue
-
-        ts = raw_ev.get("@timestamp") or raw_ev.get("timestamp") or (datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z")
-        hostname = raw_ev.get("hostname") or raw_ev.get("host") or (fwd.hostname if fwd else "unknown")
-        os_type = raw_ev.get("os_type") or (fwd.os_type if fwd else "unknown")
-        agent_id = raw_ev.get("agent_id") or raw_ev.get("forwarderId") or (fwd.id if fwd else None)
-        raw_msg = raw_ev.get("raw_message") or raw_ev.get("rawLog") or raw_ev.get("message") or ""
-
-        ecs_doc = {
-            "event_id": ev_id,
-            "id": ev_id,
-            "@timestamp": ts,
-            "timestamp": ts,
-            "ingestion_timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
-            "org_id": org_id,
-            "orgId": org_id,
-            "agent_id": agent_id,
-            "forwarderId": agent_id,
-            "hostname": hostname,
-            "host": hostname,
-            "os_type": os_type,
-            "source_type": raw_ev.get("sourceType") or ("ENDPOINT_FORWARDER" if fwd else "AUTHORIZED_API"),
-            "sourceType": raw_ev.get("sourceType") or ("ENDPOINT_FORWARDER" if fwd else "AUTHORIZED_API"),
-            "source": raw_ev.get("source") or ("FluentBit/Agent" if fwd else "IngestAPI"),
-            "event_type": raw_ev.get("event_type") or raw_ev.get("eventType") or "security_event",
-            "eventType": raw_ev.get("eventType") or raw_ev.get("event_type") or "security_event",
-            "source_ip": raw_ev.get("source_ip") or raw_ev.get("sourceIp"),
-            "sourceIp": raw_ev.get("source_ip") or raw_ev.get("sourceIp"),
-            "destination_ip": raw_ev.get("destination_ip") or raw_ev.get("destinationIp"),
-            "destinationIp": raw_ev.get("destination_ip") or raw_ev.get("destinationIp"),
-            "user": raw_ev.get("user"),
-            "process_name": raw_ev.get("process_name") or raw_ev.get("processName"),
-            "severity": str(raw_ev.get("severity") or "info").lower(),
-            "raw_message": raw_msg,
-            "rawLog": raw_msg,
-        }
-        accepted_docs.append(ecs_doc)
-
-    failed_count = 0
-    accepted_ids: List[str] = []
-
-    if accepted_docs:
-        if settings.OPENSEARCH_ENABLED:
-            try:
-                indexed_ok, bulk_errors = opensearch_service.bulk_index_events(accepted_docs)
-                failed_ids = set()
-                for err in bulk_errors:
-                    op_err = err.get("index", {})
-                    if op_err.get("_id"):
-                        failed_ids.add(op_err["_id"])
-                    errors.append(str(op_err.get("error", err)))
-                failed_count = len(failed_ids)
-                docs_to_store = [d for d in accepted_docs if d["event_id"] not in failed_ids]
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"OpenSearch indexing failed: {exc}",
-                )
-        else:
-            docs_to_store = accepted_docs
-
-        for doc in docs_to_store:
-            saved = event_store.add_event(doc)
-            detection_engine.process_event(saved)
-            accepted_ids.append(saved["id"])
-
-        if fwd and accepted_ids:
-            fwd.events_delivered = (fwd.events_delivered or 0) + len(accepted_ids)
-            fwd.last_event_time = datetime.datetime.now(datetime.timezone.utc)
-            fwd.last_heartbeat = datetime.datetime.now(datetime.timezone.utc)
-            if fwd.status in ("ENROLLED", "CONNECTING", "DISCONNECTED", "ACTIVE"):
-                fwd.status = "CONNECTED"
-            db.commit()
+    if fwd and res["accepted"] > 0:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        fwd.events_delivered = (fwd.events_delivered or 0) + res["accepted"]
+        fwd.last_event_time = now
+        fwd.last_event_indexed_at = now
+        fwd.last_heartbeat = now
+        if fwd.status in ("ENROLLED", "CONNECTING", "DISCONNECTED", "ACTIVE", "CONNECTED"):
+            fwd.status = "TELEMETRY_ACTIVE"
+        db.commit()
 
     return {
-        "status": "partial_failure" if failed_count > 0 else "success",
+        "status": "partial_failure" if res["failed"] > 0 else "success",
         "orgId": org_id,
-        "accepted": len(accepted_ids),
-        "rejected": rejected_count,
-        "duplicate": duplicate_count,
-        "failed": failed_count,
-        "acceptedIds": accepted_ids,
-        "errors": errors[:20],
+        "accepted": res["accepted"],
+        "rejected": res["rejected"],
+        "dlq": res["dlq"],
+        "duplicate": res["duplicate"],
+        "failed": res["failed"],
+        "acceptedIds": res["acceptedIds"],
+        "errors": res["errors"],
     }

@@ -1,5 +1,5 @@
 import { apiClient, USE_MOCK_API } from './client';
-import { Incident } from '../../types';
+import { Incident, IncidentWorknote, SecurityEvent } from '../../types';
 import { mockStateStore } from '../mock/mockStore';
 
 export const incidentsApi = {
@@ -21,9 +21,13 @@ export const incidentsApi = {
     return response.data;
   },
 
-  async updateIncidentStatus(id: string, status: Incident['status']): Promise<Incident | null> {
+  async updateIncidentStatus(
+    id: string,
+    status: Incident['status'],
+    closureClassification?: string,
+    notes?: string
+  ): Promise<Incident | null> {
     if (USE_MOCK_API) {
-      await new Promise((r) => setTimeout(r, 300));
       const inc = mockStateStore.incidents.find((i) => i.id === id);
       if (inc) {
         inc.status = status;
@@ -31,7 +35,47 @@ export const incidentsApi = {
       }
       return inc || null;
     }
-    const response = await apiClient.patch<Incident>(`/incidents/${id}/status`, { status });
+    const response = await apiClient.patch<Incident>(`/incidents/${id}/status`, {
+      status,
+      closureClassification,
+      notes,
+    });
+    return response.data;
+  },
+
+  async assignIncident(id: string, assignedAnalyst: string): Promise<Incident> {
+    const response = await apiClient.patch<Incident>(`/incidents/${id}/assign`, { assignedAnalyst });
+    return response.data;
+  },
+
+  async addWorknote(id: string, note: string): Promise<IncidentWorknote> {
+    const response = await apiClient.post<IncidentWorknote>(`/incidents/${id}/notes`, { note });
+    return response.data;
+  },
+
+  async getIncidentEvents(id: string): Promise<{ incidentId: string; eventIds: string[]; events: SecurityEvent[] }> {
+    const response = await apiClient.get(`/incidents/${id}/events`);
+    return response.data;
+  },
+
+  async correlateLiveAlerts(payload?: {
+    windowMinutes?: number;
+    minRuleLevel?: number;
+  }): Promise<{
+    synced: boolean;
+    indexer_connected: boolean;
+    indexer_error?: string | null;
+    alertsScanned: number;
+    qualifiedAlerts: number;
+    correlatedClusters: number;
+    createdIncidents: number;
+    updatedIncidents: number;
+    incidents: Incident[];
+  }> {
+    const response = await apiClient.post('/incidents/correlate-live', payload ?? {
+      windowMinutes: 60,
+      minRuleLevel: 7,
+    });
     return response.data;
   },
 };

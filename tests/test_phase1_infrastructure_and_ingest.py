@@ -36,7 +36,7 @@ def test_phase1_health_and_readiness_endpoints():
 
 def test_phase1_opensearch_index_template_and_mocked_bulk_search():
     idx = daily_logs_index_name(datetime.datetime(2026, 11, 28, tzinfo=datetime.timezone.utc))
-    assert idx == "siem-logs-2026.11.28"
+    assert idx == "cybershark-logs-2026.11.28"
     props = SIEM_LOGS_INDEX_TEMPLATE["template"]["mappings"]["properties"]
     assert props["source_ip"]["type"] == "ip"
     assert props["@timestamp"]["type"] == "date"

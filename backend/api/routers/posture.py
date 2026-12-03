@@ -11,9 +11,12 @@ from backend.database.models import (
     ConnectorModel,
     DetectionRuleModel,
     ForwarderModel,
+    UserModel,
 )
 from backend.api.deps import get_current_user, get_current_tenant_id
 from backend.engine.event_store import event_store
+from backend.infrastructure.wazuh_client import wazuh_client
+from backend.inventory.base import sanitize_engine_brand
 
 router = APIRouter(prefix="/posture", tags=["Security Posture"])
 
@@ -196,3 +199,92 @@ def get_security_posture_metrics(
         "platformAuditEventCount": platform_audit_count,
         "quarantinedEventCount": quarantined_count,
     }
+
+
+@router.get("/sca/{agent_id}")
+async def get_agent_sca_policies(
+    agent_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Fetch live Security Configuration Assessment (CIS Benchmark) policy summaries from CyberShark Engine."""
+    try:
+        res = await wazuh_client.get_sca_policies(agent_id)
+        data = res.get("data") or {}
+        policies = []
+        for p in data.get("affected_items", []):
+            policies.append({
+                "policyId": p.get("policy_id"),
+                "name": sanitize_engine_brand(p.get("name") or p.get("policy_id")),
+                "description": sanitize_engine_brand(p.get("description") or ""),
+                "score": p.get("score"),
+                "pass": p.get("pass", 0),
+                "fail": p.get("fail", 0),
+                "invalid": p.get("invalid", 0),
+                "totalChecks": p.get("total_checks", 0),
+                "endScan": p.get("end_scan"),
+                "hashFile": p.get("hash_file"),
+            })
+        return {
+            "orgId": tenant_id,
+            "agentId": agent_id,
+            "engine_connected": True,
+            "engine_error": None,
+            "policies": policies,
+        }
+    except Exception as exc:
+        return {
+            "orgId": tenant_id,
+            "agentId": agent_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "policies": [],
+        }
+
+
+@router.get("/sca/{agent_id}/checks/{policy_id}")
+async def get_agent_sca_checks(
+    agent_id: str,
+    policy_id: str,
+    result: Optional[str] = None,
+    limit: int = 500,
+    offset: int = 0,
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Fetch individual pass/fail/not-applicable CIS checks for a policy and endpoint."""
+    try:
+        res = await wazuh_client.get_sca_checks(agent_id, policy_id, limit=limit, offset=offset, result=result)
+        data = res.get("data") or {}
+        checks = []
+        for c in data.get("affected_items", []):
+            checks.append({
+                "id": c.get("id"),
+                "policyId": c.get("policy_id") or policy_id,
+                "title": sanitize_engine_brand(c.get("title") or ""),
+                "description": sanitize_engine_brand(c.get("description") or ""),
+                "rationale": sanitize_engine_brand(c.get("rationale") or ""),
+                "remediation": sanitize_engine_brand(c.get("remediation") or ""),
+                "command": c.get("command"),
+                "result": str(c.get("result") or "not applicable").lower(),
+                "compliance": c.get("compliance") or [],
+            })
+        return {
+            "orgId": tenant_id,
+            "agentId": agent_id,
+            "policyId": policy_id,
+            "engine_connected": True,
+            "engine_error": None,
+            "total": data.get("total_affected_items", len(checks)),
+            "checks": checks,
+        }
+    except Exception as exc:
+        return {
+            "orgId": tenant_id,
+            "agentId": agent_id,
+            "policyId": policy_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "total": 0,
+            "checks": [],
+        }

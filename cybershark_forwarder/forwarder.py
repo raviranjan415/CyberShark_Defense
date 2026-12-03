@@ -4,8 +4,9 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import signal
+import threading
 import time
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 from cybershark_forwarder.config import ForwarderConfig, resolve_windows_channels_for_profile
 from cybershark_forwarder.buffer import DiskBoundedQueue
 from cybershark_forwarder.client import ForwarderHTTPClient
@@ -95,10 +96,14 @@ class CyberSharkForwarder:
 
         self.logger = _configure_forwarder_logging(config.buffer_dir)
         self.running = False
+        self._stop_event = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
         self.last_heartbeat = 0.0
         self.last_heartbeat_attempt = 0.0
         self.started_at = time.time()
         self.loop_errors: Dict[str, str] = {}
+        self.last_delivery_error: Optional[str] = None
+        self._state_lock = threading.RLock()
 
     def collect_once(self) -> List[dict]:
         collected: List[dict] = []
@@ -108,62 +113,168 @@ class CyberSharkForwarder:
                 items = c.collect()
                 if items:
                     collected.extend(items)
-                self.loop_errors.pop(cname, None)
+                with self._state_lock:
+                    self.loop_errors.pop(cname, None)
             except Exception as exc:
-                self.loop_errors[cname] = f"Collector failure: {exc}"
-                self.logger.exception("[Forwarder] Collector %s raised error (continuing cleanly): %s", cname, exc)
+                err_msg = f"Collector failure: {exc}"
+                with self._state_lock:
+                    self.loop_errors[cname] = err_msg
+                self.logger.error("[Forwarder] Collector %s raised error (continuing cleanly): %s", cname, exc, exc_info=True)
         return collected
 
     def _build_heartbeat_metrics(self) -> dict:
         metrics = SystemCollector.get_metrics()
-        errors: Dict[str, str] = dict(self.loop_errors)
-        channel_status: Dict[str, object] = {}
+        with self._state_lock:
+            errors: Dict[str, str] = dict(self.loop_errors)
+            delivery_err = self.last_delivery_error
+        collector_status: Dict[str, Any] = {}
         for c in self.collectors:
+            cname = c.__class__.__name__
             if getattr(c, "collection_errors", None):
                 errors.update(c.collection_errors)
             if hasattr(c, "get_channel_status"):
                 try:
-                    channel_status = c.get_channel_status()
-                except Exception:
-                    pass
+                    ch_st = c.get_channel_status()
+                    collector_status[cname] = ch_st
+                    collector_status["activeChannels"] = ch_st.get("activeChannels", [])
+                except Exception as exc:
+                    collector_status[cname] = {"error": str(exc)}
+            elif hasattr(c, "get_collector_status"):
+                try:
+                    collector_status[cname] = c.get_collector_status()
+                except Exception as exc:
+                    collector_status[cname] = {"error": str(exc)}
+            else:
+                collector_status[cname] = {"status": "error" if cname in errors else "active"}
+
+        if delivery_err:
+            errors["delivery"] = delivery_err
+
+        last_err_text = None
+        if errors:
+            k, v = next(iter(errors.items()))
+            last_err_text = f"{k}: {v}"
+
         try:
             os_user = getpass.getuser()
         except Exception:
             os_user = None
+
+        collected = self.buffer.collected_count
+        delivered = self.buffer.delivered_count
+        dropped = self.buffer.dropped_count
+        pending = self.buffer.get_pending_count()
+        buf_util = self.buffer.get_buffer_utilization()
+
         metrics.update({
-            "eventsCollected": self.buffer.collected_count,
-            "eventsDelivered": self.buffer.delivered_count,
-            "eventsFailed": self.buffer.dropped_count,
-            "pendingEvents": self.buffer.get_pending_count(),
-            "bufferUtilization": self.buffer.get_buffer_utilization(),
+            "eventsCollected": collected,
+            "eventsDelivered": delivered,
+            "eventsFailed": dropped,
+            "pendingEvents": pending,
+            "events_collected": collected,
+            "events_sent": delivered,
+            "events_buffered": pending,
+            "bufferUtilization": buf_util,
             "uptimeSeconds": round(max(0.0, time.time() - self.started_at), 1),
             "osUser": os_user,
             "hostname": self.config.hostname,
-            "channelStatus": channel_status or None,
+            "lastError": last_err_text,
+            "last_error": last_err_text,
+            "channelStatus": collector_status or None,
+            "collectorStatus": collector_status or None,
+            "collector_status": collector_status or None,
             "collectionErrors": errors,
         })
         return metrics
 
+    def _send_one_heartbeat(self, raise_on_fail: bool = False) -> bool:
+        self.last_heartbeat_attempt = time.time()
+        metrics = self._build_heartbeat_metrics()
+        hb_ok = self.client.send_heartbeat(metrics)
+        if hb_ok:
+            self.last_heartbeat = time.time()
+            self.logger.info(
+                "[Heartbeat] OK (%s) | collected=%d sent=%d buffered=%d util=%.1f%% last_error=%s",
+                self.config.forwarder_id,
+                metrics["events_collected"],
+                metrics["events_sent"],
+                metrics["events_buffered"],
+                metrics["bufferUtilization"],
+                metrics["last_error"] or "none",
+            )
+            return True
+        err_msg = self.client.last_error or "Authenticated heartbeat failed"
+        self.logger.error(
+            "[Heartbeat] FAILED (http=%s): %s | buffered=%d",
+            self.client.last_status_code,
+            err_msg,
+            metrics["events_buffered"],
+        )
+        if raise_on_fail:
+            raise RuntimeError(err_msg)
+        return False
+
+    def _heartbeat_loop(self):
+        """Dedicated non-blocking heartbeat thread decoupled from log collection and batch retries."""
+        self.logger.info("[Forwarder] Dedicated heartbeat thread started (interval=%.1fs).", self.config.heartbeat_interval_seconds)
+        while self.running and not self._stop_event.is_set():
+            try:
+                if self.config.forwarder_id and self.config.secret_token:
+                    ok = self._send_one_heartbeat(raise_on_fail=False)
+                    wait_secs = self.config.heartbeat_interval_seconds if ok else min(5.0, self.config.heartbeat_interval_seconds)
+                else:
+                    wait_secs = 2.0
+            except Exception as exc:
+                self.logger.error("[HeartbeatThread] Unexpected heartbeat error (staying alive): %s", exc, exc_info=True)
+                wait_secs = min(5.0, self.config.heartbeat_interval_seconds)
+            self._stop_event.wait(wait_secs)
+        self.logger.info("[Forwarder] Dedicated heartbeat thread exited.")
+
     def start(self, run_once: bool = False):
         self.running = True
+        self._stop_event.clear()
         self.started_at = time.time()
         self.logger.info(
-            "Starting CyberShark Forwarder v%s on %s (server=%s, profile=%s)",
+            "Starting CyberShark Forwarder v%s on %s (server=%s, profile=%s, sqlite_buffer=%s)",
             self.config.version,
             self.config.hostname,
             self.config.server_url,
             self.config.collection_profile,
+            self.buffer.db_path,
         )
 
         enrolled = self.client.enroll()
         if run_once and not enrolled:
             raise RuntimeError(self.client.last_error or "Forwarder enrollment failed")
 
-        while self.running:
+        for c in self.collectors:
+            try:
+                c.start()
+            except Exception as exc:
+                self.logger.error("[Forwarder] Collector %s start error: %s", c.__class__.__name__, exc)
+
+        if not run_once:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="CyberSharkHeartbeatThread",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+
+        while self.running and not self._stop_event.is_set():
             try:
                 new_events = self.collect_once()
+                enqueued_now = 0
                 for ev in new_events:
-                    self.buffer.enqueue(ev)
+                    if self.buffer.enqueue(ev):
+                        enqueued_now += 1
+                if enqueued_now > 0 or new_events:
+                    self.logger.info(
+                        "[Collector] Collected %d events (queued=%d, pending_buffer=%d).",
+                        len(new_events),
+                        enqueued_now,
+                        self.buffer.get_pending_count(),
+                    )
 
                 if not self.config.forwarder_id:
                     if self.config.enrollment_token:
@@ -172,65 +283,67 @@ class CyberSharkForwarder:
                         self.client.enroll()
 
                 if self.config.forwarder_id and self.client.credential_state != "REVOKED_OR_SUSPENDED":
-                    # Drain queued batches promptly (up to 10 batches per tick)
                     for _ in range(10):
+                        if self._stop_event.is_set():
+                            break
                         batch = self.buffer.get_batch(batch_size=self.config.batch_size)
                         if not batch:
                             break
                         success = self.client.send_events(batch)
                         if success:
                             self.buffer.acknowledge_batch(len(batch))
+                            with self._state_lock:
+                                self.last_delivery_error = None
+                            self.logger.info(
+                                "[Ingest] Flushed batch of %d event(s) (total_sent=%d, pending_buffer=%d).",
+                                len(batch),
+                                self.buffer.delivered_count,
+                                self.buffer.get_pending_count(),
+                            )
                         else:
+                            err_msg = self.client.last_error or "Event ingestion failed"
+                            with self._state_lock:
+                                self.last_delivery_error = f"HTTP {self.client.last_status_code}: {err_msg}" if self.client.last_status_code else err_msg
+                            self.logger.error(
+                                "[Ingest] Batch delivery FAILED (status=%s, pending_buffer=%d): %s",
+                                self.client.last_status_code,
+                                self.buffer.get_pending_count(),
+                                err_msg,
+                            )
                             if run_once:
-                                raise RuntimeError(self.client.last_error or "Event ingestion failed")
-                            if self.client.last_status_code in (401, 403, 404):
-                                self.logger.warning(
-                                    "[Forwarder] Delivery stopped (%s): %s",
-                                    self.client.last_status_code,
-                                    self.client.last_error,
-                                )
+                                raise RuntimeError(err_msg)
                             break
 
-                now = time.time()
-                hb_due = (now - self.last_heartbeat) >= self.config.heartbeat_interval_seconds
-                retry_due = (now - self.last_heartbeat_attempt) >= min(5.0, self.config.heartbeat_interval_seconds)
-                if hb_due and retry_due:
-                    self.last_heartbeat_attempt = now
-                    metrics = self._build_heartbeat_metrics()
-                    hb_ok = self.client.send_heartbeat(metrics)
-                    if hb_ok:
-                        self.last_heartbeat = time.time()
-                    else:
-                        if run_once:
-                            raise RuntimeError(self.client.last_error or "Authenticated heartbeat failed")
-                        self.logger.warning(
-                            "[Forwarder] Heartbeat delivery failed (will retry rapidly): %s",
-                            self.client.last_error,
-                        )
+                if run_once:
+                    self._send_one_heartbeat(raise_on_fail=True)
+                    break
             except Exception as exc:
                 if run_once:
                     raise
-                self.loop_errors["main_loop"] = str(exc)
-                self.logger.exception("[Forwarder] Unexpected loop error (daemon staying alive): %s", exc)
-
-            if run_once:
-                break
+                with self._state_lock:
+                    self.loop_errors["main_loop"] = str(exc)
+                self.logger.error("[Forwarder] Unexpected loop error (daemon staying alive): %s", exc, exc_info=True)
 
             sleep_secs = self.config.flush_interval_seconds
             if self.client.credential_state in ("REVOKED_OR_SUSPENDED", "UNREGISTERED", "AUTH_FAILED"):
                 sleep_secs = max(sleep_secs, 10.0)
-            time.sleep(sleep_secs)
+            self._stop_event.wait(sleep_secs)
 
+        self._stop_event.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=3.0)
         for c in self.collectors:
             try:
                 c.stop()
             except Exception:
                 pass
         self.client.close()
+        self.buffer.close()
         self.logger.info("[Forwarder] Forwarder stopped gracefully.")
 
     def stop(self):
         self.running = False
+        self._stop_event.set()
 
 
 def main():

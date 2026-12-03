@@ -1,59 +1,79 @@
-import os
+import datetime
 import json
+import logging
+import os
 import re
 import socket
-import datetime
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
+
 from cybershark_forwarder.collectors.base import BaseCollector
+from cybershark_forwarder.severity import raw_os_level_to_severity
+
+logger = logging.getLogger("cybershark.forwarder.file_tailer")
+
 
 class FileTailerCollector(BaseCollector):
     """
-    Robust log file tailer with checkpoint tracking, log rotation handling,
-    and automatic security log parsing for Linux, Windows, and application logs.
+    Crash-safe log file tailer tracking both byte offset AND filesystem inode
+    inside JSON checkpoints to survive log rotations and copytruncate cleanly.
+    Never silently swallows permission/read failures.
     """
+
     def __init__(self, file_path: str, source_name: str = "Host Log", checkpoint_path: Optional[str] = None):
         self.file_path = file_path
         self.source_name = source_name
         self.checkpoint_path = checkpoint_path or (file_path + ".fwd_offset")
-        self.current_offset = self._load_offset()
-        self.last_inode = None
+        self.current_offset, self.last_inode = self._load_checkpoint()
+        self.collection_errors: Dict[str, str] = {}
 
-    def _load_offset(self) -> int:
+    def _load_checkpoint(self) -> tuple[int, Optional[int]]:
         if os.path.exists(self.checkpoint_path):
             try:
                 with open(self.checkpoint_path, "r", encoding="utf-8") as f:
-                    return int(f.read().strip())
-            except Exception:
-                return 0
-        return 0
+                    raw = f.read().strip()
+                if not raw:
+                    return 0, None
+                if raw.startswith("{"):
+                    data = json.loads(raw)
+                    return int(data.get("offset", 0)), data.get("inode")
+                return int(raw), None
+            except Exception as exc:
+                logger.warning("[FileTailer] Checkpoint read warning for %s: %s", self.checkpoint_path, exc)
+                return 0, None
+        return 0, None
 
-    def _save_offset(self, offset: int):
+    def _save_checkpoint(self, offset: int, inode: Optional[int]):
         self.current_offset = offset
+        self.last_inode = inode
         try:
+            parent = os.path.dirname(os.path.abspath(self.checkpoint_path))
+            os.makedirs(parent, exist_ok=True)
             with open(self.checkpoint_path, "w", encoding="utf-8") as f:
-                f.write(str(offset))
-        except Exception:
-            pass
+                json.dump({"offset": offset, "inode": inode}, f)
+        except Exception as exc:
+            self.collection_errors[self.checkpoint_path] = f"Checkpoint write error: {exc}"
+            logger.error("[FileTailer] Failed saving checkpoint %s: %s", self.checkpoint_path, exc)
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._save_checkpoint(self.current_offset, self.last_inode)
 
     def _parse_log_line(self, line_clean: str) -> Dict[str, Any]:
-        """Parse raw log line into normalized security telemetry event."""
-        # 1. Attempt JSON parsing
+        """Collect raw log line with OS-level severity only (central backend normalizes & scores threats)."""
         if line_clean.startswith("{") and line_clean.endswith("}"):
             try:
                 data = json.loads(line_clean)
+                raw_lvl = raw_os_level_to_severity(data.get("severity_raw") or data.get("severity") or data.get("level"))
                 return {
                     "id": data.get("id") or f"EVT-{uuid.uuid4().hex[:8].upper()}",
-                    "timestamp": data.get("timestamp") or datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                    "timestamp": data.get("timestamp") or datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                     "source": data.get("source") or self.source_name,
                     "eventType": data.get("eventType") or data.get("event_type") or "Log Line Ingested",
-                    "severity": data.get("severity") or "info",
+                    "severity_raw": raw_lvl,
+                    "severity": raw_lvl,
                     "host": data.get("host") or socket.gethostname(),
                     "user": data.get("user") or None,
                     "sourceIp": data.get("sourceIp") or data.get("source_ip") or None,
@@ -63,44 +83,40 @@ class FileTailerCollector(BaseCollector):
             except Exception:
                 pass
 
-        # 2. Heuristic regex extraction for security logs
         event_type = "Log Line Ingested"
-        severity = "info"
+        raw_lvl = "info"
+        low = line_clean.lower()
+        if any(k in low for k in ("critical", "crit ", "fatal", "emerg")):
+            raw_lvl = "critical"
+        elif any(k in low for k in ("error", " err ", "failed", "failure", "denied")):
+            raw_lvl = "error"
+        elif any(k in low for k in ("warning", "warn")):
+            raw_lvl = "warning"
+
         user = None
         source_ip = None
         destination_ip = None
         host = socket.gethostname()
 
-        # SSH / Auth Failure
         ssh_fail = re.search(r"failed password for (?:invalid user )?([a-zA-Z0-9_\.\-]+) from ([\d\.]+)", line_clean, re.I)
         if ssh_fail:
             user = ssh_fail.group(1)
             source_ip = ssh_fail.group(2)
             event_type = "Authentication Failure"
-            severity = "high"
+            raw_lvl = "warning"
 
-        # SSH / Auth Success
         ssh_ok = re.search(r"accepted (?:password|publickey) for ([a-zA-Z0-9_\.\-]+) from ([\d\.]+)", line_clean, re.I)
         if ssh_ok:
             user = ssh_ok.group(1)
             source_ip = ssh_ok.group(2)
             event_type = "User Logon"
-            severity = "info"
 
-        # Suspicious Process / Command Execution
-        if re.search(r"(?:powershell|cmd|bash|sh).*?(?:-enc|encodedcommand|downloadstring|invoke-expression|bypass|iex )", line_clean, re.I):
-            event_type = "Suspicious Process Execution"
-            severity = "critical"
-
-        # Windows Event Log ID indicators
         if "EventID: 4625" in line_clean or "EventID 4625" in line_clean:
             event_type = "Failed Windows Logon"
-            severity = "high"
+            raw_lvl = "warning"
         elif "EventID: 4624" in line_clean or "EventID 4624" in line_clean:
             event_type = "Successful Windows Logon"
-            severity = "info"
 
-        # Firewall packet drop / blocked connection
         net_block = re.search(r"SRC=([\d\.]+)\s+DST=([\d\.]+)", line_clean)
         if net_block:
             source_ip = net_block.group(1)
@@ -108,10 +124,11 @@ class FileTailerCollector(BaseCollector):
 
         return {
             "id": f"EVT-{uuid.uuid4().hex[:8].upper()}",
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "source": self.source_name,
             "eventType": event_type,
-            "severity": severity,
+            "severity_raw": raw_lvl,
+            "severity": raw_lvl,
             "host": host,
             "user": user,
             "sourceIp": source_ip,
@@ -127,13 +144,18 @@ class FileTailerCollector(BaseCollector):
             st = os.stat(self.file_path)
             current_size = st.st_size
             current_inode = getattr(st, "st_ino", None)
-            # Check for log rotation (inode change or file truncated)
             if (current_inode and self.last_inode and current_inode != self.last_inode) or current_size < self.current_offset:
+                logger.info(
+                    "[FileTailer] Detected log rotation/truncation on %s (old_inode=%s new_inode=%s size=%d < offset=%d); resetting offset to 0.",
+                    self.file_path,
+                    self.last_inode,
+                    current_inode,
+                    current_size,
+                    self.current_offset,
+                )
                 self.current_offset = 0
-            if current_inode:
-                self.last_inode = current_inode
 
-            events = []
+            events: List[Dict[str, Any]] = []
             with open(self.file_path, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(self.current_offset)
                 while True:
@@ -142,10 +164,17 @@ class FileTailerCollector(BaseCollector):
                         break
                     line_clean = line.strip()
                     if line_clean:
-                        ev = self._parse_log_line(line_clean)
-                        events.append(ev)
-                self._save_offset(f.tell())
+                        events.append(self._parse_log_line(line_clean))
+                self._save_checkpoint(f.tell(), current_inode)
+            self.collection_errors.pop(self.file_path, None)
             return events
-        except Exception as e:
-            print(f"[FileTailer] Error reading {self.file_path}: {e}")
+        except PermissionError as exc:
+            err_msg = f"Permission denied reading '{self.file_path}': {exc}"
+            self.collection_errors[self.file_path] = err_msg
+            logger.error("[FileTailer] %s", err_msg)
+            raise
+        except Exception as exc:
+            err_msg = f"Failed reading '{self.file_path}': {exc}"
+            self.collection_errors[self.file_path] = err_msg
+            logger.error("[FileTailer] %s", err_msg)
             return []

@@ -6,9 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import AssetModel, UserModel
+from backend.database.models import AssetModel, ForwarderModel, UserModel
 from backend.api.deps import get_current_user, require_permission, get_current_tenant_id, verify_tenant_access
 from backend.engine.audit_logger import log_audit_event
+from backend.infrastructure.wazuh_client import wazuh_client
+from backend.inventory import inventory_registry, sanitize_engine_brand
 
 router = APIRouter(prefix="/assets", tags=["Monitored Assets & Devices"])
 
@@ -39,6 +41,175 @@ def get_assets(
 ):
     assets = db.query(AssetModel).filter(AssetModel.org_id == tenant_id).all()
     return [a.to_dict() for a in assets]
+
+
+def _resolve_engine_agent_id(db: Session, asset_id: str, tenant_id: str) -> tuple[Optional[AssetModel], str]:
+    asset = db.query(AssetModel).filter(
+        (AssetModel.id == asset_id) | (AssetModel.hostname == asset_id)
+    ).first()
+    if asset:
+        verify_tenant_access(asset.org_id, tenant_id)
+        fwd = db.query(ForwarderModel).filter(
+            ForwarderModel.org_id == tenant_id,
+            (ForwarderModel.assigned_asset_id == asset.id) | (ForwarderModel.hostname == asset.hostname),
+        ).first()
+        if fwd and fwd.id.isdigit():
+            return asset, fwd.id
+        return asset, (asset.id if asset.id.isdigit() else asset.hostname)
+    return None, asset_id
+
+
+@router.get("/inventory/modules")
+def list_inventory_modules(current_user: UserModel = Depends(get_current_user)):
+    """List pluggable CyberShark Inventory modules registered in `backend/inventory/`."""
+    return {
+        "modules": inventory_registry.list_descriptors(),
+        "total": len(inventory_registry.list_descriptors()),
+    }
+
+
+@router.get("/{asset_id}/inventory")
+async def get_asset_live_inventory(
+    asset_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Collect live Syscollector/custom inventory modules and compute dynamic asset criticality."""
+    asset, resolved_agent_id = _resolve_engine_agent_id(db, asset_id, tenant_id)
+    modules_data = await inventory_registry.collect_all(resolved_agent_id)
+    core = modules_data.get("core-endpoint-hygiene", {})
+    engine_connected = bool(core.get("engine_connected"))
+    engine_error = core.get("engine_error")
+
+    base_risk = asset.risk_score if asset and asset.risk_score is not None else 10
+    exposed_ports = (core.get("summary") or {}).get("exposedRiskPorts", [])
+    dynamic_risk = min(100, base_risk + (len(exposed_ports) * 15))
+    criticality = (
+        "CRITICAL" if dynamic_risk >= 75 else
+        ("HIGH" if dynamic_risk >= 50 else ("MEDIUM" if dynamic_risk >= 25 else "LOW"))
+    )
+
+    if asset and engine_connected:
+        if core.get("ports"):
+            mapped_ports = []
+            for p in core["ports"][:50]:
+                loc = p.get("local") if isinstance(p.get("local"), dict) else {}
+                port_val = loc.get("port") or p.get("port")
+                if port_val is not None:
+                    mapped_ports.append({
+                        "port": port_val,
+                        "protocol": str(p.get("protocol") or "tcp").upper(),
+                        "service": str(p.get("process") or p.get("state") or "listening"),
+                        "state": str(p.get("state") or "OPEN").upper(),
+                    })
+            if mapped_ports:
+                asset.open_ports = json.dumps(mapped_ports)
+        asset.risk_score = dynamic_risk
+        asset.last_seen = datetime.datetime.now(datetime.timezone.utc)
+        db.commit()
+
+    return {
+        "assetId": asset.id if asset else asset_id,
+        "agentId": resolved_agent_id,
+        "hostname": asset.hostname if asset else asset_id,
+        "engine_connected": engine_connected,
+        "engine_error": engine_error,
+        "computedRiskScore": dynamic_risk,
+        "dynamicCriticality": criticality,
+        "inventory": core,
+        "modules": modules_data,
+    }
+
+
+@router.get("/{asset_id}/fim")
+async def get_asset_fim_records(
+    asset_id: str,
+    limit: int = 200,
+    offset: int = 0,
+    search: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Fetch live File Integrity Monitoring (FIM) records for an asset."""
+    asset, resolved_agent_id = _resolve_engine_agent_id(db, asset_id, tenant_id)
+    try:
+        res = await wazuh_client.get_syscheck_files(resolved_agent_id, limit=limit, offset=offset, search=search)
+        data = res.get("data") or {}
+        items = data.get("affected_items", [])
+        records = [
+            {
+                "path": item.get("file") or item.get("path"),
+                "type": item.get("type") or "file",
+                "size": item.get("size"),
+                "md5": item.get("md5"),
+                "sha1": item.get("sha1"),
+                "sha256": item.get("sha256"),
+                "owner": item.get("uname") or item.get("uid"),
+                "group": item.get("gname") or item.get("gid"),
+                "permissions": item.get("perm"),
+                "modifiedAt": item.get("mtime") or item.get("date"),
+                "changes": item.get("changes") or item.get("attributes"),
+            }
+            for item in items
+        ]
+        return {
+            "assetId": asset.id if asset else asset_id,
+            "agentId": resolved_agent_id,
+            "engine_connected": True,
+            "engine_error": None,
+            "total": data.get("total_affected_items", len(records)),
+            "records": records,
+        }
+    except Exception as exc:
+        return {
+            "assetId": asset.id if asset else asset_id,
+            "agentId": resolved_agent_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "total": 0,
+            "records": [],
+        }
+
+
+@router.post("/{asset_id}/fim/scan")
+async def trigger_asset_fim_scan(
+    asset_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Trigger on-demand File Integrity Monitoring scan on the target endpoint."""
+    asset, resolved_agent_id = _resolve_engine_agent_id(db, asset_id, tenant_id)
+    try:
+        res = await wazuh_client.run_syscheck_scan([resolved_agent_id])
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="ASSET_FIM_SCAN_TRIGGERED",
+            entity_type="ASSET",
+            entity_id=asset.id if asset else resolved_agent_id,
+            org_id=tenant_id,
+            metadata={"agentId": resolved_agent_id},
+        )
+        return {
+            "triggered": True,
+            "assetId": asset.id if asset else asset_id,
+            "agentId": resolved_agent_id,
+            "engine_connected": True,
+            "engine_error": None,
+            "data": res.get("data"),
+        }
+    except Exception as exc:
+        return {
+            "triggered": False,
+            "assetId": asset.id if asset else asset_id,
+            "agentId": resolved_agent_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+        }
 
 @router.get("/{asset_id}")
 def get_asset_by_id(

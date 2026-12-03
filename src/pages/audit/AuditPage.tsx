@@ -6,17 +6,35 @@ import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
 import { formatTimestamp, truncateHash } from '../../utils/formatters';
-import { FileSpreadsheet, Search, Key, ShieldCheck, CheckCircle2, RefreshCw } from 'lucide-react';
+import { FileSpreadsheet, Search, ShieldCheck, CheckCircle2, AlertTriangle, RefreshCw, Download } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
 export const AuditPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [verifyResult, setVerifyResult] = useState<any>(null);
+  const [verifying, setVerifying] = useState(false);
 
-  const { data: auditLogs, isLoading, refetch } = useQuery({
+  const { data: auditLogs, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['audit-logs-list'],
     queryFn: auditApi.getAuditLogs,
     refetchInterval: 5000,
   });
+
+  const handleVerifyIntegrity = async () => {
+    setVerifying(true);
+    try {
+      const res = await auditApi.verifyAuditChain();
+      setVerifyResult(res);
+    } catch (e: any) {
+      setVerifyResult({
+        valid: false,
+        status: 'ERROR',
+        tamperedEntries: [{ id: 'API', reason: e?.response?.data?.detail || e?.message || 'Verification failed' }],
+      });
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   const filtered = (auditLogs || []).filter((log) => {
     if (searchQuery.trim()) {
@@ -32,6 +50,22 @@ export const AuditPage: React.FC = () => {
     return true;
   });
 
+  const tamperedSet = new Set<string>(
+    verifyResult
+      ? verifyResult.tampered_entry_ids || verifyResult.invalidEntries || []
+      : []
+  );
+
+  const handleExportAudit = () => {
+    const blob = new Blob([JSON.stringify(filtered, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cybershark-audit-ledger-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -41,12 +75,25 @@ export const AuditPage: React.FC = () => {
             <FileSpreadsheet className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm font-bold font-mono text-slate-100 uppercase tracking-wide">
                 IMMUTABLE AUDIT TRAIL & DECISION PROVENANCE
               </h1>
-              <span className="text-[10px] font-mono px-2 py-0.5 bg-emerald-950/80 border border-emerald-800/80 text-emerald-300 rounded font-semibold">
-                SHA-256 LEDGER VALIDATED
+              <span
+                className={cn(
+                  'text-[10px] font-mono px-2 py-0.5 border rounded font-semibold',
+                  verifyResult
+                    ? verifyResult.valid
+                      ? 'bg-emerald-950/80 border-emerald-800/80 text-emerald-300'
+                      : 'bg-red-950/80 border-red-700 text-red-300'
+                    : 'bg-emerald-950/80 border-emerald-800/80 text-emerald-300'
+                )}
+              >
+                {verifyResult
+                  ? verifyResult.valid
+                    ? 'CHAIN VALID'
+                    : 'TAMPER DETECTED'
+                  : 'SHA-256 HASH CHAIN'}
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
@@ -55,7 +102,16 @@ export const AuditPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="xs"
+            onClick={handleVerifyIntegrity}
+            isLoading={verifying}
+            leftIcon={<ShieldCheck className="w-3.5 h-3.5" />}
+          >
+            Verify Audit Chain Integrity
+          </Button>
           <Button
             variant="secondary"
             size="xs"
@@ -64,8 +120,58 @@ export const AuditPage: React.FC = () => {
           >
             Sync Ledger
           </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={handleExportAudit}
+            leftIcon={<Download className="w-3.5 h-3.5" />}
+          >
+            Export JSON
+          </Button>
         </div>
       </div>
+
+      {verifyResult && (
+        <div
+          className={cn(
+            'p-3 rounded-lg border font-mono text-xs flex flex-wrap items-center justify-between gap-2',
+            verifyResult.valid
+              ? 'bg-emerald-950/50 border-emerald-700 text-emerald-200'
+              : 'bg-red-950/60 border-red-700 text-red-200'
+          )}
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              {verifyResult.valid ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-400" />
+              )}
+              <strong>
+                {verifyResult.valid ? 'CHAIN VALID' : 'TAMPER DETECTED'} — Status: {verifyResult.status}
+              </strong>
+              <span>
+                ({verifyResult.checked_count ?? verifyResult.totalEntries ?? 0} entries checked
+                {verifyResult.headHash ? `, head=${verifyResult.headHash.slice(0, 16)}...` : ''})
+              </span>
+            </div>
+            {!verifyResult.valid && tamperedSet.size > 0 && (
+              <div className="text-[11px] text-red-300">
+                Tampered Entry IDs ({tamperedSet.size}): {Array.from(tamperedSet).join(', ')}
+              </div>
+            )}
+          </div>
+          <button onClick={() => setVerifyResult(null)} className="underline text-slate-300">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {isError && (
+        <div className="p-3 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200">
+          Failed to load audit records: {String((error as any)?.response?.data?.detail || (error as any)?.message || 'Error')}
+        </div>
+      )}
 
       {/* Filter */}
       <div className="bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs">
@@ -100,8 +206,16 @@ export const AuditPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#182235]/60">
-              {filtered.map((log) => (
-                <tr key={log.id} className="soc-table-row transition-colors">
+              {filtered.map((log) => {
+                const isTamperedRow = tamperedSet.has(log.id) || log.status === 'TAMPERED' || log.chainValid === false;
+                return (
+                <tr
+                  key={log.id}
+                  className={cn(
+                    'soc-table-row transition-colors',
+                    isTamperedRow && 'bg-red-950/40 border-l-4 border-l-red-500'
+                  )}
+                >
                   <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap text-[11px]">
                     {formatTimestamp(log.timestamp)}
                   </td>
@@ -128,13 +242,21 @@ export const AuditPage: React.FC = () => {
                     {truncateHash(log.hashSha256)}
                   </td>
                   <td className="py-2.5 px-3 whitespace-nowrap">
-                    <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 bg-emerald-950/60 text-emerald-300 border border-emerald-800/80 rounded font-semibold">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                      <span>{log.status}</span>
-                    </span>
+                    {isTamperedRow ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 bg-red-950/80 text-red-300 border border-red-700 rounded font-semibold">
+                        <AlertTriangle className="w-3 h-3 text-red-400" />
+                        <span>TAMPERED ({log.id})</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 bg-emerald-950/60 text-emerald-300 border border-emerald-800/80 rounded font-semibold">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                        <span>{log.status}</span>
+                      </span>
+                    )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}

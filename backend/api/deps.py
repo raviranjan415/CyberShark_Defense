@@ -94,9 +94,20 @@ def create_access_token(data: dict, expires_delta: Optional[datetime.timedelta] 
         expire = now + expires_delta
     else:
         expire = now + datetime.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire, "iat": now, "jti": str(uuid.uuid4())})
+    to_encode.update({"exp": expire, "iat": now, "jti": str(uuid.uuid4()), "token_type": "access"})
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
+
+
+def create_refresh_token(data: dict, expires_delta: Optional[datetime.timedelta] = None) -> str:
+    to_encode = data.copy()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if expires_delta:
+        expire = now + expires_delta
+    else:
+        expire = now + datetime.timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({"exp": expire, "iat": now, "jti": str(uuid.uuid4()), "token_type": "refresh"})
+    return jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 # Canonical Enterprise RBAC Permission Matrix (10 Canonical Roles)
 ROLE_PERMISSIONS: Dict[str, List[str]] = {
@@ -193,9 +204,13 @@ def get_current_user(
 
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        if payload.get("token_type") == "refresh":
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token cannot be used as access token")
         user_id: str = payload.get("sub")
         if user_id is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
+    except HTTPException:
+        raise
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has expired. Please re-authenticate.")
     except Exception:
@@ -237,15 +252,39 @@ def get_current_user(
 
     return user
 
+ROLE_ALIASES: Dict[str, str] = {
+    "SUPERADMIN": "SUPER_ADMIN",
+    "SUPER_ADMIN": "SUPER_ADMIN",
+    "ORGADMIN": "ORG_ADMIN",
+    "ORG_ADMIN": "ORG_ADMIN",
+    "SOCMANAGER": "SOC_MANAGER",
+    "SOC_MANAGER": "SOC_MANAGER",
+    "L3ANALYST": "L3_ANALYST",
+    "L3_ANALYST": "L3_ANALYST",
+    "L2ANALYST": "L2_ANALYST",
+    "L2_ANALYST": "L2_ANALYST",
+    "L1ANALYST": "L1_ANALYST",
+    "L1_ANALYST": "L1_ANALYST",
+    "READONLYAUDITOR": "AUDITOR",
+    "AUDITOR": "AUDITOR",
+}
+
+
+def canonical_role(role: str) -> str:
+    clean = (role or "").strip().upper().replace("-", "").replace(" ", "")
+    return ROLE_ALIASES.get(clean, (role or "").strip().upper())
+
+
 def require_permission(permission: str):
     """Enforces server-side granular RBAC permissions."""
     def permission_checker(current_user: UserModel = Depends(get_current_user)):
         user_dict = current_user.to_dict()
         user_perms = user_dict.get("permissions", [])
-        role_allowed_perms = ROLE_PERMISSIONS.get(current_user.role, [])
+        norm_role = canonical_role(current_user.role)
+        role_allowed_perms = ROLE_PERMISSIONS.get(norm_role, [])
         all_perms = set(user_perms + role_allowed_perms)
-        
-        if current_user.role == "SUPER_ADMIN" or permission in all_perms:
+
+        if norm_role == "SUPER_ADMIN" or permission in all_perms:
             return current_user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -253,10 +292,12 @@ def require_permission(permission: str):
         )
     return permission_checker
 
+
 def require_role(allowed_roles: List[str]):
     """Enforces server-side role check."""
+    allowed_norm = {canonical_role(r) for r in allowed_roles}
     def role_checker(current_user: UserModel = Depends(get_current_user)):
-        if current_user.role in allowed_roles:
+        if canonical_role(current_user.role) in allowed_norm:
             return current_user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

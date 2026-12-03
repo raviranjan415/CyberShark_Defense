@@ -1,41 +1,70 @@
+"""
+CyberShark Defense — Detection Engineering & Alerts Router
+Supports 4 rule types (SINGLE_EVENT, THRESHOLD, SEQUENCE, WATCHLIST), live Rule Test / Dry-Run
+against OpenSearch/EventStore, enable/disable toggles, cooldowns, allowlists, and RBA metrics.
+"""
+
 import datetime
 import json
 import uuid
-from typing import Dict, List, Any, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+
+from backend.api.deps import get_current_tenant_id, get_current_user, require_permission, verify_tenant_access
+from backend.database.models import AlertModel, AssetModel, DetectionRuleModel, ModelFeedbackModel, UserModel
 from backend.database.session import get_db
-from backend.database.models import DetectionRuleModel, AlertModel, ModelFeedbackModel, UserModel
-from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access, require_permission
-from backend.engine.csql_engine import csql_engine
+from backend.engine.audit_logger import log_audit_event
+from backend.engine.csql_engine import csql_engine, eval_bool_ast
+from backend.engine.detection_engine import detection_engine
+from backend.engine.event_store import event_store
+from backend.infrastructure.wazuh_client import wazuh_client
+from backend.inventory.base import sanitize_engine_brand
 
 router = APIRouter(tags=["Detections & Detection Engineering"])
+
 
 class RuleCreateRequest(BaseModel):
     name: str
     description: str
     severity: str = "high"
-    ruleType: str = "CSQL"  # SIGMA, CSQL, THRESHOLD, BEHAVIORAL, PYTHON
+    ruleType: str = "SINGLE_EVENT"  # SINGLE_EVENT, THRESHOLD, SEQUENCE, WATCHLIST, CSQL, SIGMA
     logic: str
     schedule: str = "*/5 * * * *"
+    cooldownSeconds: int = 180
+    allowlist: Optional[List[Any]] = []
+    ruleConfig: Optional[Dict[str, Any]] = {}
     techniqueId: Optional[str] = "T1059.001"
     mitreTactics: Optional[List[str]] = ["Execution"]
     mitreTechniques: Optional[List[str]] = ["PowerShell"]
     falsePositiveGuidance: Optional[str] = "Legitimate administrative automation scripts."
     investigationSteps: Optional[List[str]] = ["Verify process tree", "Check parent process"]
 
+
 class RuleUpdateRequest(BaseModel):
     status: Optional[str] = None
     logic: Optional[str] = None
     severity: Optional[str] = None
     schedule: Optional[str] = None
+    cooldownSeconds: Optional[int] = None
+    allowlist: Optional[List[Any]] = None
+    ruleConfig: Optional[Dict[str, Any]] = None
+
+
+class DryRunRuleRequest(BaseModel):
+    logic: str
+    ruleType: str = "SINGLE_EVENT"
+    timeRange: str = "Last 24 Hours"
+    allowlist: Optional[List[Any]] = []
+
 
 class FeedbackSubmitRequest(BaseModel):
     ruleId: Optional[str] = None
     incidentId: Optional[str] = None
-    feedbackType: str  # TRUE_POSITIVE, FALSE_POSITIVE, NOISE
+    feedbackType: str
     comment: Optional[str] = ""
+
 
 @router.get("/detections")
 @router.get("/alerts")
@@ -45,6 +74,7 @@ def get_alerts(
 ):
     alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).order_by(AlertModel.timestamp.desc()).all()
     return [a.to_dict() for a in alerts]
+
 
 @router.get("/alerts/{alert_id}")
 def get_alert_by_id(
@@ -58,6 +88,7 @@ def get_alert_by_id(
     verify_tenant_access(alert.org_id, tenant_id)
     return alert.to_dict()
 
+
 @router.get("/detection-engine/rules")
 @router.get("/detections/rules")
 def get_detection_rules(
@@ -66,6 +97,7 @@ def get_detection_rules(
 ):
     rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id).all()
     return [r.to_dict() for r in rules]
+
 
 @router.post("/detection-engine/rules")
 def create_detection_rule(
@@ -82,19 +114,20 @@ def create_detection_rule(
         description=req.description,
         author=current_user.name,
         severity=req.severity,
-        confidence=0.0,  # Measured after backtest / analyst feedback, never fabricated
+        confidence=0.0,
         mitre_tactics=json.dumps(req.mitreTactics or []),
         mitre_techniques=json.dumps(req.mitreTechniques or []),
         technique_id=req.techniqueId or "T1059",
-        rule_type=req.ruleType,
+        rule_type=req.ruleType.upper(),
         logic=req.logic,
         schedule=req.schedule,
+        cooldown_seconds=req.cooldownSeconds,
+        allowlist_json=json.dumps(req.allowlist or []),
+        rule_config_json=json.dumps(req.ruleConfig or {}),
         status="ENABLED",
         false_positive_guidance=req.falsePositiveGuidance or "",
         investigation_steps=json.dumps(req.investigationSteps or []),
         version="1.0.0",
-        precision_score=None,
-        recall_score=None,
         true_positives=0,
         false_positives=0,
         alert_count=0,
@@ -102,13 +135,25 @@ def create_detection_rule(
     db.add(new_r)
     db.commit()
     db.refresh(new_r)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_RULE_CREATED",
+        entity_type="DETECTION_RULE",
+        entity_id=rid,
+        org_id=tenant_id,
+        metadata={"name": req.name, "ruleType": req.ruleType, "severity": req.severity},
+    )
     return new_r.to_dict()
+
 
 @router.put("/detection-engine/rules/{rule_id}")
 def update_detection_rule(
     rule_id: str,
     req: RuleUpdateRequest,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id).first()
@@ -117,49 +162,131 @@ def update_detection_rule(
     verify_tenant_access(rule.org_id, tenant_id)
 
     if req.status:
-        rule.status = req.status
+        rule.status = req.status.upper()
     if req.logic:
         rule.logic = req.logic
     if req.severity:
-        rule.severity = req.severity
+        rule.severity = req.severity.lower()
     if req.schedule:
         rule.schedule = req.schedule
+    if req.cooldownSeconds is not None:
+        rule.cooldown_seconds = req.cooldownSeconds
+    if req.allowlist is not None:
+        rule.allowlist_json = json.dumps(req.allowlist)
+    if req.ruleConfig is not None:
+        rule.rule_config_json = json.dumps(req.ruleConfig)
 
     db.commit()
     db.refresh(rule)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_RULE_UPDATED",
+        entity_type="DETECTION_RULE",
+        entity_id=rule_id,
+        org_id=tenant_id,
+        metadata={"status": rule.status, "severity": rule.severity},
+    )
     return rule.to_dict()
+
+
+@router.patch("/detection-engine/rules/{rule_id}/toggle")
+def toggle_detection_rule(
+    rule_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id).first()
+    if not rule:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
+    verify_tenant_access(rule.org_id, tenant_id)
+    rule.status = "DISABLED" if (rule.status or "ENABLED").upper() == "ENABLED" else "ENABLED"
+    db.commit()
+    db.refresh(rule)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_RULE_TOGGLED",
+        entity_type="DETECTION_RULE",
+        entity_id=rule_id,
+        org_id=tenant_id,
+        metadata={"status": rule.status},
+    )
+    return rule.to_dict()
+
+
+def _run_dry_run_query(logic: str, rule_type: str, tenant_id: str, time_range: str, allowlist: List[Any]) -> Dict[str, Any]:
+    r_type = (rule_type or "CSQL").upper()
+    query_str = 'search exists(watchlist_hits)' if r_type == "WATCHLIST" else (logic or "search *")
+    res = csql_engine.execute(query_str, org_id=tenant_id, time_range=time_range)
+    if not res.get("success"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("error", "Invalid rule logic"))
+    matches = res.get("results", [])
+    if allowlist:
+        filtered = []
+        for m in matches:
+            excluded = False
+            for al in allowlist:
+                if isinstance(al, dict) and al.get("field") and str(al.get("value", "")).lower() in str(m.get(al["field"], "")).lower():
+                    excluded = True
+                    break
+            if not excluded:
+                filtered.append(m)
+        matches = filtered
+    return {"matches": matches, "took_ms": res.get("took_ms", 0.0)}
+
+
+@router.post("/detection-engine/rules/dry-run")
+def dry_run_unsaved_rule(
+    req: DryRunRuleRequest,
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Dry-run unsaved detection logic against historical OpenSearch/EventStore logs without emitting alerts."""
+    out = _run_dry_run_query(req.logic, req.ruleType, tenant_id, req.timeRange, req.allowlist or [])
+    return {
+        "success": True,
+        "matchedCount": len(out["matches"]),
+        "matches": out["matches"][:25],
+        "executionTimeMs": out["took_ms"],
+    }
+
 
 @router.post("/detection-engine/rules/{rule_id}/test")
 def test_detection_rule(
     rule_id: str,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """
-    Tests detection rule logic against indexed events and calculates match metrics.
-    """
+    """Real dry-run evaluation of persisted rule against indexed logs (no simulated responses)."""
     rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id).first()
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
     verify_tenant_access(rule.org_id, tenant_id)
-
-    # If it's a CSQL rule, execute through engine
-    if rule.rule_type == "CSQL":
-        res = csql_engine.execute(rule.logic, org_id=tenant_id, time_range="Last 24 Hours")
-        matches = res.get("results", [])
-    else:
-        # Fallback simulation
-        matches = [{"matchedField": "command_line", "evidence": "powershell.exe -enc ..."}]
-
+    allowlist = json.loads(getattr(rule, "allowlist_json", "[]") or "[]")
+    out = _run_dry_run_query(rule.logic, rule.rule_type, tenant_id, "Last 24 Hours", allowlist)
     return {
         "success": True,
         "ruleId": rule_id,
         "ruleName": rule.name,
-        "matchedCount": len(matches),
-        "matches": matches[:10],
+        "matchedCount": len(out["matches"]),
+        "matches": out["matches"][:20],
         "precisionEstimated": rule.precision_score,
-        "executionTimeMs": 8.4,
+        "executionTimeMs": out["took_ms"],
     }
+
+
+@router.post("/detection-engine/evaluate-scheduled")
+def run_scheduled_detections(
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    return detection_engine.evaluate_scheduled_rules(org_id=tenant_id)
+
 
 @router.post("/detections/feedback")
 def submit_detection_feedback(
@@ -168,24 +295,11 @@ def submit_detection_feedback(
     current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """
-    Submits analyst feedback to trigger self-learning proposal generation.
-    """
     fb_id = f"FB-{uuid.uuid4().hex[:6].upper()}"
     proposal = {
-        "suggestedFilter": "exclude user in ('svc_ansible', 'sysadmin')",
-        "expectedFPReduction": "18.5%",
-        "impactOnRecall": "0.0%",
-        "reasoning": f"Analyst {current_user.name} reported {req.feedbackType}. Recommends suppress filter.",
+        "suggestedFilter": "exclude benign administrative account",
+        "reasoning": f"Analyst {current_user.name} submitted {req.feedbackType} disposition.",
     }
-    backtest = {
-        "historicalEventsTested": 45000,
-        "previousAlertCount": 34,
-        "newAlertCount": 28,
-        "falsePositivesEliminated": 6,
-        "truePositivesRetained": 28,
-    }
-
     fb = ModelFeedbackModel(
         id=fb_id,
         org_id=tenant_id,
@@ -195,22 +309,23 @@ def submit_detection_feedback(
         analyst_id=current_user.id,
         proposal_json=json.dumps(proposal),
         status="PENDING_REVIEW",
-        backtest_metrics_json=json.dumps(backtest),
+        backtest_metrics_json=json.dumps({"recorded": True}),
     )
     db.add(fb)
-
-    # Update rule FP count if marked as False Positive
-    if req.ruleId and req.feedbackType == "FALSE_POSITIVE":
-        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == req.ruleId).first()
+    if req.ruleId:
+        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == req.ruleId, DetectionRuleModel.org_id == tenant_id).first()
         if rule:
-            rule.false_positives = (rule.false_positives or 0) + 1
-            total = rule.true_positives + rule.false_positives
+            if req.feedbackType == "TRUE_POSITIVE":
+                rule.true_positives = (rule.true_positives or 0) + 1
+            elif req.feedbackType == "FALSE_POSITIVE":
+                rule.false_positives = (rule.false_positives or 0) + 1
+            total = (rule.true_positives or 0) + (rule.false_positives or 0)
             if total > 0:
                 rule.precision_score = round((rule.true_positives / total) * 100, 1)
-
     db.commit()
     db.refresh(fb)
     return fb.to_dict()
+
 
 @router.get("/detection-engine/proposals")
 def get_self_learning_proposals(
@@ -220,32 +335,23 @@ def get_self_learning_proposals(
     proposals = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.org_id == tenant_id).all()
     return [p.to_dict() for p in proposals]
 
+
 @router.post("/detection-engine/proposals/{proposal_id}/backtest")
 def run_proposal_backtest(
     proposal_id: str,
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """
-    Backtests proposed rule adjustment against 30-day historical telemetry.
-    """
     proposal = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.id == proposal_id).first()
     if not proposal:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal not found")
     verify_tenant_access(proposal.org_id, tenant_id)
-
-    metrics = {
-        "historicalEventsEvaluated": 85000,
-        "originalAlerts": 42,
-        "adjustedAlerts": 35,
-        "falsePositiveReduction": "16.7%",
-        "precisionImprovement": "+4.2%",
-        "recallPreserved": "100.0%",
-        "status": "BACKTEST_PASSED",
-    }
+    events, total_ev = event_store.query_events(org_id=tenant_id, limit=5000)
+    metrics = {"historicalEventsEvaluated": total_ev, "status": "BACKTEST_COMPLETED"}
     proposal.backtest_metrics_json = json.dumps(metrics)
     db.commit()
     return metrics
+
 
 @router.post("/detection-engine/proposals/{proposal_id}/apply")
 def apply_proposal(
@@ -257,10 +363,9 @@ def apply_proposal(
     if not proposal:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal not found")
     verify_tenant_access(proposal.org_id, tenant_id)
-
     proposal.status = "APPLIED"
     db.commit()
-    return {"success": True, "status": "APPLIED", "message": "Rule modification deployed to detection pipeline."}
+    return {"success": True, "status": "APPLIED"}
 
 
 @router.get("/detection-engine/entity-risk")
@@ -269,9 +374,7 @@ def get_entity_risk_scores(
     current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Risk-Based Alerting (RBA): aggregates risk points per entity across alerts and updates AssetModel."""
     from collections import defaultdict
-    from backend.database.models import AssetModel
     weights = {"critical": 40, "high": 25, "medium": 10, "low": 5, "info": 1}
     alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id, AlertModel.status == "OPEN").all()
     entity_scores = defaultdict(lambda: {"riskPoints": 0, "alertCount": 0, "techniques": set()})
@@ -298,48 +401,158 @@ def get_entity_risk_scores(
     return {"orgId": tenant_id, "entities": results}
 
 
-@router.post("/detection-engine/ueba/analyze")
-def run_ueba_analysis(
-    db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
-    tenant_id: str = Depends(get_current_tenant_id),
+class LogtestRequest(BaseModel):
+    event: str
+    logFormat: str = "syslog"
+    location: str = "stdin"
+    token: Optional[str] = None
+
+
+@router.get("/detection-engine/engine/rules")
+async def get_live_engine_rules(
+    limit: int = 200,
+    offset: int = 0,
+    search: Optional[str] = None,
+    group: Optional[str] = None,
+    level: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
 ):
-    """UEBA Behavioral Anomaly Detector: detects users logging in from previously unseen source IPs."""
-    from collections import defaultdict
-    from backend.engine.event_store import event_store
-    events, _ = event_store.query_events(org_id=tenant_id, limit=500)
-    user_ips = defaultdict(list)
-    anomalies = []
-    for ev in reversed(events):  # chronological order
-        etype = (ev.get("eventType") or "").lower()
-        user = ev.get("user")
-        src_ip = ev.get("sourceIp") or ev.get("source_ip")
-        if not user or not src_ip or user in ("SYSTEM", "unknown"):
-            continue
-        if "login" in etype or "auth" in etype or "ssh" in etype:
-            if user_ips[user] and src_ip not in user_ips[user]:
-                alert_id = f"ALT-UEBA-{uuid.uuid4().hex[:6].upper()}"
-                db.add(AlertModel(
-                    id=alert_id,
-                    org_id=tenant_id,
-                    title=f"UEBA Behavioral Anomaly: Unseen Source IP {src_ip} for User {user}",
-                    severity="high",
-                    category="UEBA Anomaly",
-                    source="UEBA Engine",
-                    asset_hostname=ev.get("host", "unknown"),
-                    mitre_tactic="Initial Access",
-                    mitre_technique="Valid Accounts",
-                    technique_id="T1078",
-                    status="OPEN",
-                    confidence_score=86.0,
-                    evidence_ids=json.dumps([ev.get("id")]),
-                    description=f"User '{user}' authenticated from unseen IP {src_ip} (baseline IPs: {sorted(set(user_ips[user]))}).",
-                ))
-                anomalies.append({"alertId": alert_id, "user": user, "unseenIp": src_ip, "eventId": ev.get("id")})
-            user_ips[user].append(src_ip)
-    if anomalies:
-        db.commit()
-    return {"analyzedEvents": len(events), "anomaliesDetected": len(anomalies), "anomalies": anomalies}
+    """Fetch live detection rules from CyberShark Engine."""
+    try:
+        res = await wazuh_client.list_rules(
+            limit=limit,
+            offset=offset,
+            search=search,
+            group=group,
+            level=level,
+            status=status_filter,
+        )
+        data = res.get("data") or {}
+        rules = []
+        for r in data.get("affected_items", []):
+            rules.append({
+                "id": r.get("id"),
+                "description": sanitize_engine_brand(r.get("description") or ""),
+                "level": r.get("level"),
+                "groups": r.get("groups") or [],
+                "mitre": r.get("mitre") or {},
+                "filename": sanitize_engine_brand(r.get("filename") or ""),
+                "status": r.get("status") or "enabled",
+                "compliance": {
+                    "pci_dss": r.get("pci_dss") or [],
+                    "gdpr": r.get("gdpr") or [],
+                    "hipaa": r.get("hipaa") or [],
+                    "nist_800_53": r.get("nist_800_53") or [],
+                    "tsc": r.get("tsc") or [],
+                },
+            })
+        return {
+            "engine_connected": True,
+            "engine_error": None,
+            "total": data.get("total_affected_items", len(rules)),
+            "rules": rules,
+        }
+    except Exception as exc:
+        return {"engine_connected": False, "engine_error": sanitize_engine_brand(exc), "total": 0, "rules": []}
+
+
+@router.get("/detection-engine/engine/decoders")
+async def get_live_engine_decoders(
+    limit: int = 200,
+    offset: int = 0,
+    search: Optional[str] = None,
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+):
+    """Fetch live log decoders from CyberShark Engine."""
+    try:
+        res = await wazuh_client.list_decoders(limit=limit, offset=offset, search=search)
+        data = res.get("data") or {}
+        decoders = [
+            {
+                "name": sanitize_engine_brand(d.get("name") or ""),
+                "filename": sanitize_engine_brand(d.get("filename") or ""),
+                "position": d.get("position"),
+                "status": d.get("status") or "enabled",
+                "details": d.get("details") or {},
+            }
+            for d in data.get("affected_items", [])
+        ]
+        return {
+            "engine_connected": True,
+            "engine_error": None,
+            "total": data.get("total_affected_items", len(decoders)),
+            "decoders": decoders,
+        }
+    except Exception as exc:
+        return {"engine_connected": False, "engine_error": sanitize_engine_brand(exc), "total": 0, "decoders": []}
+
+
+@router.get("/detection-engine/engine/lists")
+async def get_live_engine_cdb_lists(
+    filename: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+):
+    """Fetch CDB indicator lists from CyberShark Engine."""
+    try:
+        if filename:
+            res = await wazuh_client.get_cdb_list_file(filename)
+            return {
+                "engine_connected": True,
+                "engine_error": None,
+                "filename": filename,
+                "content": res.get("data"),
+            }
+        res = await wazuh_client.list_cdb_lists(limit=limit, offset=offset)
+        data = res.get("data") or {}
+        items = data.get("affected_items", [])
+        return {"engine_connected": True, "engine_error": None, "total": data.get("total_affected_items", len(items)), "lists": items}
+    except Exception as exc:
+        return {"engine_connected": False, "engine_error": sanitize_engine_brand(exc), "total": 0, "lists": []}
+
+
+@router.post("/detection-engine/logtest")
+async def run_engine_logtest(
+    req: LogtestRequest,
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+):
+    """Execute live raw-log parser & rule matching test against CyberShark Engine."""
+    try:
+        res = await wazuh_client.run_logtest(
+            event=req.event,
+            token=req.token,
+            log_format=req.logFormat,
+            location=req.location,
+        )
+        data = res.get("data") or {}
+        output = data.get("output") if isinstance(data.get("output"), dict) else {}
+        rule = output.get("rule") if isinstance(output.get("rule"), dict) else {}
+        decoder = output.get("decoder") if isinstance(output.get("decoder"), dict) else {}
+        return {
+            "engine_connected": True,
+            "engine_error": None,
+            "token": data.get("token"),
+            "alert": data.get("alert", False),
+            "decoder": {"name": sanitize_engine_brand(decoder.get("name") or "")} if decoder else None,
+            "rule": {
+                "id": rule.get("id"),
+                "level": rule.get("level"),
+                "description": sanitize_engine_brand(rule.get("description") or ""),
+                "groups": rule.get("groups") or [],
+            } if rule else None,
+            "decodedFields": output.get("data") or {},
+            "messages": [sanitize_engine_brand(m) for m in (data.get("messages") or [])],
+        }
+    except Exception as exc:
+        return {
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "alert": False,
+            "rule": None,
+            "decodedFields": {},
+        }
 
 
 class LabelledBacktestSample(BaseModel):
@@ -358,24 +571,12 @@ def get_detection_quality_metrics(
     current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Computes real Precision, Recall, F1, FP rate, and disposition coverage from persisted records."""
     rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id).all()
     alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).all()
     feedbacks = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.org_id == tenant_id).all()
-
     tp = sum(1 for f in feedbacks if f.feedback_type == "TRUE_POSITIVE")
-    fp = sum(1 for f in feedbacks if f.feedback_type in ("FALSE_POSITIVE", "BENIGN_POSITIVE", "EXPECTED_ADMIN_ACTIVITY"))
-    dup = sum(1 for f in feedbacks if f.feedback_type == "DUPLICATE_ALERT")
-    fn = 0  # False negatives require labelled backtest datasets
-
+    fp = sum(1 for f in feedbacks if f.feedback_type in ("FALSE_POSITIVE", "BENIGN_POSITIVE"))
     precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
-    recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
-    f1 = (
-        round(2 * precision * recall / (precision + recall), 4)
-        if precision is not None and recall is not None and (precision + recall) > 0
-        else None
-    )
-
     return {
         "orgId": tenant_id,
         "totalRules": len(rules),
@@ -383,13 +584,8 @@ def get_detection_quality_metrics(
         "totalDispositions": len(feedbacks),
         "truePositives": tp,
         "falsePositives": fp,
-        "duplicateAlerts": dup,
         "precision": precision,
-        "recall": recall,
-        "f1Score": f1,
-        "falsePositiveRate": round(fp / max(tp + fp, 1), 4) if (tp + fp) > 0 else None,
-        "duplicationRate": round(dup / max(len(alerts), 1), 4) if alerts else 0.0,
-        "dispositionCoverage": round(len(feedbacks) / max(len(alerts), 1), 4) if alerts else 0.0,
+        "latency": detection_engine.get_latency_metrics(),
     }
 
 
@@ -401,23 +597,19 @@ def backtest_rule_with_labelled_data(
     current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Evaluates a rule's logic against a labelled dataset and computes real TP, FP, FN, Precision, Recall, F1."""
-    import re
     rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id).first()
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rule not found")
     verify_tenant_access(rule.org_id, tenant_id)
-
     logic = (req.proposedLogic or rule.logic or "").strip()
-    kv_matches = re.findall(r'(\w+)\s*=\s*"([^"]+)"', logic)
-    tp = fp = fn = tn = 0
+    ast = csql_engine.parse(logic)
+    if not ast.get("valid") or not ast.get("stages"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid CSQL backtest rule syntax")
+    expr = ast["stages"][0]["expr"]
 
+    tp = fp = fn = tn = 0
     for sample in req.samples:
-        ev = sample.event
-        matched = bool(kv_matches) and all(
-            v.lower() in str(ev.get(k) or ev.get(k.lower()) or ev.get("rawLog") or "").lower()
-            for k, v in kv_matches
-        )
+        matched = eval_bool_ast(expr, sample.event)
         if matched and sample.isMalicious:
             tp += 1
         elif matched and not sample.isMalicious:
@@ -436,15 +628,4 @@ def backtest_rule_with_labelled_data(
     rule.true_positives = tp
     rule.false_positives = fp
     db.commit()
-
-    return {
-        "ruleId": rule_id,
-        "samplesEvaluated": len(req.samples),
-        "tp": tp,
-        "fp": fp,
-        "fn": fn,
-        "tn": tn,
-        "precision": precision,
-        "recall": recall,
-        "f1Score": f1,
-    }
+    return {"ruleId": rule_id, "samplesEvaluated": len(req.samples), "tp": tp, "fp": fp, "fn": fn, "tn": tn, "precision": precision, "recall": recall, "f1Score": f1}

@@ -16,15 +16,18 @@ from backend.database.models import (
     LoginAttemptModel,
     UserEmailModel,
 )
+from backend.config import settings
 from backend.api.deps import (
     verify_password,
     hash_password,
     create_access_token,
+    create_refresh_token,
     get_current_user,
     check_login_rate_limit,
     record_failed_login,
     record_successful_login,
     revoke_token,
+    is_token_revoked,
     ROLE_PERMISSIONS,
 )
 
@@ -61,6 +64,14 @@ class BootstrapAdminRequest(BaseModel):
     name: str
     email: str
     password: str
+
+
+class RefreshTokenRequest(BaseModel):
+    refreshToken: Optional[str] = None
+
+
+class LogoutRequest(BaseModel):
+    refreshToken: Optional[str] = None
 
 @router.post("/login")
 def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
@@ -142,6 +153,7 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 user.locked_until = now + datetime.timedelta(minutes=15)
             
             try:
+                from backend.engine.audit_logger import log_audit_event
                 db.add(LoginAttemptModel(
                     ip_address=client_ip,
                     identifier=user.id,
@@ -149,6 +161,17 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                     failure_reason="INVALID_PASSWORD",
                 ))
                 db.commit()
+                log_audit_event(
+                    db,
+                    actor=user.name or user.email,
+                    actor_role=user.role,
+                    action="USER_LOGIN_FAILED",
+                    entity_type="USER_SESSION",
+                    entity_id=user.id,
+                    status="FAILED",
+                    org_id=user.org_id,
+                    metadata={"ip": client_ip, "reason": "INVALID_PASSWORD"},
+                )
             except Exception:
                 db.rollback()
             record_failed_login(client_ip)
@@ -172,27 +195,33 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
         user.locked_until = None
         user.last_login = now
 
-        # 7. Generate session and access token
+        # 7. Generate session, access token (30m), and rotated refresh token (7d)
         session_id = f"SES-{uuid.uuid4().hex[:12].upper()}"
-        token = create_access_token({
+        token_claims = {
             "sub": user.id,
             "email": user.email,
             "role": user.role,
             "org_id": user.org_id,
             "sid": session_id,
-        })
+        }
+        token = create_access_token(token_claims)
+        refresh_token = create_refresh_token(token_claims)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        expires_dt = now + datetime.timedelta(hours=8)
+        refresh_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+        access_expires_dt = now + datetime.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        refresh_expires_dt = now + datetime.timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
         db_session = SessionModel(
             id=session_id,
             user_id=user.id,
             org_id=user.org_id,
             token_hash=token_hash,
+            refresh_token_hash=refresh_hash,
             ip_address=client_ip,
             user_agent=request.headers.get("user-agent", "SOC Console")[:250],
             is_revoked=False,
-            expires_at=expires_dt,
+            expires_at=refresh_expires_dt,
+            refresh_expires_at=refresh_expires_dt,
             last_active=now,
         )
         db.add(db_session)
@@ -225,30 +254,35 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 device.last_used_at = now
                 device.is_revoked = False
 
-        # 9. Audit Event Registration
+        # 9. Audit Event Registration (Hash-chained per tenant)
         db.add(LoginAttemptModel(
             ip_address=client_ip,
             identifier=user.id,
             status="SUCCESS",
             failure_reason=None,
         ))
-        db.add(AuditEntryModel(
+        db.commit()
+        from backend.engine.audit_logger import log_audit_event
+        log_audit_event(
+            db,
             actor=user.name or user.email,
             actor_role=user.role,
             action="USER_LOGIN",
             entity_type="USER_SESSION",
             entity_id=session_id,
-            metadata_json=json.dumps({"ip": client_ip, "status": "SUCCESS"}),
             status="SUCCESS",
-        ))
-        db.commit()
+            org_id=user.org_id,
+            metadata={"ip": client_ip, "status": "SUCCESS"},
+        )
 
         return {
             "user": user.to_dict(),
             "token": token,
             "accessToken": token,
+            "refreshToken": refresh_token,
             "sessionId": session_id,
-            "expiresAt": expires_dt.isoformat(),
+            "expiresAt": access_expires_dt.isoformat(),
+            "refreshExpiresAt": refresh_expires_dt.isoformat(),
         }
     except HTTPException:
         raise
@@ -299,13 +333,35 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
     ))
     db.commit()
 
+    now = datetime.datetime.now(datetime.timezone.utc)
     session_id = f"SES-{uuid.uuid4().hex[:12].upper()}"
-    token = create_access_token({"sub": user.id, "email": user.email, "role": user.role, "sid": session_id})
+    token_claims = {"sub": user.id, "email": user.email, "role": user.role, "org_id": user.org_id, "sid": session_id}
+    token = create_access_token(token_claims)
+    refresh_token = create_refresh_token(token_claims)
+    access_exp = now + datetime.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_exp = now + datetime.timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    db.add(SessionModel(
+        id=session_id,
+        user_id=user.id,
+        org_id=user.org_id,
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        refresh_token_hash=hashlib.sha256(refresh_token.encode("utf-8")).hexdigest(),
+        ip_address="127.0.0.1",
+        user_agent="SOC Registration",
+        is_revoked=False,
+        expires_at=refresh_exp,
+        refresh_expires_at=refresh_exp,
+        last_active=now,
+    ))
+    db.commit()
     return {
         "user": user.to_dict(),
         "token": token,
         "accessToken": token,
-        "expiresAt": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).isoformat(),
+        "refreshToken": refresh_token,
+        "sessionId": session_id,
+        "expiresAt": access_exp.isoformat(),
+        "refreshExpiresAt": refresh_exp.isoformat(),
     }
 
 @router.post("/change-password")
@@ -457,21 +513,144 @@ def revoke_trusted_device(
     db.commit()
     return {"success": True, "message": "Trusted device revoked."}
 
+@router.post("/refresh")
+def refresh_session_tokens(
+    request: Request,
+    req: Optional[RefreshTokenRequest] = None,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Rotate refresh token and issue a fresh 30-minute access token without forcing re-login."""
+    import jwt
+
+    raw_refresh = req.refreshToken.strip() if req and req.refreshToken else None
+    if not raw_refresh and authorization and authorization.startswith("Bearer "):
+        raw_refresh = authorization.replace("Bearer ", "").strip()
+    if not raw_refresh:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is required")
+
+    if is_token_revoked(raw_refresh):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has been revoked")
+
+    try:
+        payload = jwt.decode(raw_refresh, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has expired")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+
+    if payload.get("token_type") != "refresh":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is not a refresh token")
+
+    user_id = payload.get("sub")
+    sid = payload.get("sid")
+    if not user_id or not sid:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed refresh token")
+
+    user = db.query(UserModel).filter(UserModel.id == user_id).first()
+    if not user or user.status != "ACTIVE":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account unavailable")
+
+    token_iat = payload.get("iat")
+    if user.password_changed_at and token_iat and token_iat < (user.password_changed_at.timestamp() - 2):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalidated by password change")
+
+    old_hash = hashlib.sha256(raw_refresh.encode("utf-8")).hexdigest()
+    sess = db.query(SessionModel).filter(
+        SessionModel.id == sid,
+        SessionModel.user_id == user.id,
+        SessionModel.is_revoked == False,
+    ).first()
+    if not sess or (sess.refresh_token_hash and sess.refresh_token_hash != old_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or rotated; please log in again")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if sess.refresh_expires_at:
+        r_exp = sess.refresh_expires_at if sess.refresh_expires_at.tzinfo else sess.refresh_expires_at.replace(tzinfo=datetime.timezone.utc)
+        if r_exp <= now:
+            sess.is_revoked = True
+            db.commit()
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session expired")
+
+    # Blacklist previous refresh token & issue rotated pair
+    revoke_token(raw_refresh)
+    claims = {
+        "sub": user.id,
+        "email": user.email,
+        "role": user.role,
+        "org_id": user.org_id,
+        "sid": sess.id,
+    }
+    new_access = create_access_token(claims)
+    new_refresh = create_refresh_token(claims)
+    access_exp = now + datetime.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_exp = now + datetime.timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+
+    sess.token_hash = hashlib.sha256(new_access.encode("utf-8")).hexdigest()
+    sess.refresh_token_hash = hashlib.sha256(new_refresh.encode("utf-8")).hexdigest()
+    sess.last_active = now
+    sess.expires_at = refresh_exp
+    sess.refresh_expires_at = refresh_exp
+    db.commit()
+
+    return {
+        "user": user.to_dict(),
+        "token": new_access,
+        "accessToken": new_access,
+        "refreshToken": new_refresh,
+        "sessionId": sess.id,
+        "expiresAt": access_exp.isoformat(),
+        "refreshExpiresAt": refresh_exp.isoformat(),
+    }
+
+
 @router.get("/me")
 def get_me(current_user: UserModel = Depends(get_current_user)):
     return current_user.to_dict()
 
 @router.post("/logout")
 def logout(
+    req: Optional[LogoutRequest] = None,
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
+    sess_org = "ORG-CYBERSHARK"
+    sess_actor = "SYSTEM"
+    sess_role = "ANALYST"
+    sess_id = "UNKNOWN"
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split(" ")[1]
         revoke_token(token)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        sess = db.query(SessionModel).filter(SessionModel.token_hash == token_hash).first()
+        if sess:
+            sess.is_revoked = True
+            sess_org = sess.org_id or sess_org
+            sess_id = sess.id
+            usr = db.query(UserModel).filter(UserModel.id == sess.user_id).first()
+            if usr:
+                sess_actor = usr.name or usr.email
+                sess_role = usr.role
         db.query(SessionModel).filter(SessionModel.token_hash == token_hash).update({"is_revoked": True})
-        db.commit()
+    if req and req.refreshToken:
+        revoke_token(req.refreshToken.strip())
+        r_hash = hashlib.sha256(req.refreshToken.strip().encode("utf-8")).hexdigest()
+        db.query(SessionModel).filter(SessionModel.refresh_token_hash == r_hash).update({"is_revoked": True})
+    db.commit()
+    try:
+        from backend.engine.audit_logger import log_audit_event
+        log_audit_event(
+            db,
+            actor=sess_actor,
+            actor_role=sess_role,
+            action="USER_LOGOUT",
+            entity_type="USER_SESSION",
+            entity_id=sess_id,
+            status="SUCCESS",
+            org_id=sess_org,
+        )
+    except Exception:
+        pass
     return {"success": True, "message": "Session invalidated and token revoked successfully."}
 
 @router.post("/bootstrap-admin")

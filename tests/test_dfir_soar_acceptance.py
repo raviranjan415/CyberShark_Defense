@@ -323,10 +323,26 @@ def test_workflow_b_multi_tier_analyst_escalation(l1_token, l2_token, l3_token):
     headers_l2 = {"Authorization": f"Bearer {l2_token}"}
     headers_l3 = {"Authorization": f"Bearer {l3_token}"}
 
-    # Step 1: Create initial alert/incident detected at L1 triage
-    inc_resp = client.post(
+    # Step 1: Verify strict RBAC blocks L1_ANALYST from direct incident creation (403);
+    # authorized L2_ANALYST creates the initial escalated incident before L1 triage escalation.
+    l1_denied = client.post(
         "/api/v1/incidents",
         headers=headers_l1,
+        json={
+            "title": "Unauthorized L1 Direct Incident Creation Probe",
+            "severity": "HIGH",
+            "priority": "P2",
+            "businessImpact": "CRITICAL",
+            "summary": "Verify L1 direct creation remains blocked under hardened RBAC.",
+            "affectedAssetIds": ["DC-01"],
+            "attackerIps": ["203.0.113.88"],
+        },
+    )
+    assert l1_denied.status_code == 403
+
+    inc_resp = client.post(
+        "/api/v1/incidents",
+        headers=headers_l2,
         json={
             "title": "Anomalous Outbound SSH Traffic from Domain Controller",
             "severity": "HIGH",

@@ -1,9 +1,12 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useLiveStreamStore } from '../../store/liveStreamStore';
-import { SecurityEvent, Severity, EventSource } from '../../types';
+import { socketService } from '../../services/websocket/socketService';
+import { USE_MOCK_API } from '../../services/api/client';
+import { eventsApi } from '../../services/api/events';
+import { SecurityEvent, EventSource } from '../../types';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
-import { TechnicalId } from '../../components/security/TechnicalId';
 import { Button } from '../../components/ui/Button';
 import { Drawer } from '../../components/ui/Drawer';
 import { Tabs } from '../../components/ui/Tabs';
@@ -13,7 +16,6 @@ import {
   Play,
   Pause,
   ArrowDown,
-  Filter,
   Search,
   Copy,
   Check,
@@ -22,9 +24,21 @@ import {
   Sliders,
   ExternalLink,
   ShieldAlert,
+  AlertTriangle,
+  RefreshCw,
+  Code2,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '../../utils/cn';
+
+function getEventField(evt: SecurityEvent, key: 'summary' | 'host' | 'srcIp' | 'dstIp' | 'user'): string {
+  const anyEvt = evt as any;
+  if (key === 'summary') return evt.eventType || anyEvt.rule || anyEvt.message || 'Security Event';
+  if (key === 'host') return evt.host || anyEvt.agent_name || '—';
+  if (key === 'srcIp') return evt.sourceIp || anyEvt.src_ip || '—';
+  if (key === 'dstIp') return evt.destinationIp || anyEvt.dst_ip || '—';
+  return evt.user || '—';
+}
 
 export const LiveMonitorPage: React.FC = () => {
   const {
@@ -42,7 +56,19 @@ export const LiveMonitorPage: React.FC = () => {
     currentEps,
   } = useLiveStreamStore();
 
+  const { data: indexerProbe, refetch: refetchIndexer } = useQuery({
+    queryKey: ['live-monitor-indexer-health'],
+    queryFn: () => eventsApi.getLogsGet({ page: 1, limit: 1 }),
+    refetchInterval: 15000,
+  });
+
+  const indexerConnected = indexerProbe?.indexer_connected !== false;
+  const indexerError = indexerProbe?.indexer_error || null;
+
   const [searchQuery, setSearchQuery] = useState('');
+  useEffect(() => {
+    socketService.sendFilter(searchQuery);
+  }, [searchQuery]);
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [activeDrawerTab, setActiveDrawerTab] = useState<'normalized' | 'raw' | 'json'>('normalized');
@@ -57,20 +83,25 @@ export const LiveMonitorPage: React.FC = () => {
     }
   }, [events, autoScroll, isPaused]);
 
-  // Filtered Events
+  // Filtered Events (null-safe on real telemetry fields)
   const filteredEvents = useMemo(() => {
     return events.filter((e) => {
       if (severityFilter !== 'all' && e.severity !== severityFilter) return false;
       if (sourceFilter !== 'all' && e.source !== sourceFilter) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
+        const summary = getEventField(e, 'summary').toLowerCase();
+        const hostVal = getEventField(e, 'host').toLowerCase();
+        const userVal = getEventField(e, 'user').toLowerCase();
+        const srcIp = getEventField(e, 'srcIp');
+        const dstIp = getEventField(e, 'dstIp');
         return (
-          e.eventType.toLowerCase().includes(q) ||
-          e.host.toLowerCase().includes(q) ||
-          e.user.toLowerCase().includes(q) ||
-          e.sourceIp.includes(q) ||
-          e.destinationIp.includes(q) ||
-          e.id.toLowerCase().includes(q)
+          summary.includes(q) ||
+          hostVal.includes(q) ||
+          userVal.includes(q) ||
+          srcIp.includes(q) ||
+          dstIp.includes(q) ||
+          String(e.id || '').toLowerCase().includes(q)
         );
       }
       return true;
@@ -101,7 +132,7 @@ export const LiveMonitorPage: React.FC = () => {
             <Radio className="w-5 h-5 live-indicator" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm font-bold font-mono text-slate-100 uppercase tracking-wide">
                 LIVE SIEM SECURITY TELEMETRY STREAM
               </h1>
@@ -109,21 +140,49 @@ export const LiveMonitorPage: React.FC = () => {
                 className={cn(
                   'text-[10px] font-mono px-2 py-0.5 rounded font-semibold',
                   wsStatus === 'LIVE'
-                    ? 'bg-cyan-950 text-cyan-300 border border-cyan-800'
-                    : 'bg-red-950 text-red-300 border border-red-800'
+                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                    : wsStatus === 'RECONNECTING'
+                      ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                      : 'bg-red-950 text-red-300 border border-red-800'
                 )}
               >
                 {wsStatus} ({currentEps.toLocaleString()} EPS)
               </span>
+              <span
+                className={cn(
+                  'text-[10px] font-mono px-2 py-0.5 rounded font-semibold',
+                  indexerConnected
+                    ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-800/80'
+                    : 'bg-amber-950 text-amber-300 border border-amber-700'
+                )}
+              >
+                {indexerConnected ? 'INDEXER ONLINE' : 'INDEXER OFFLINE'}
+              </span>
+              {!USE_MOCK_API && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#080d17] border border-[#1f2d47] text-slate-400">
+                  REAL STREAM ONLY
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              High-throughput ingestion pipe with hardware cryptographic hashing and AI anomaly tagging.
+              High-throughput live WebSocket ingestion pipe with normalized telemetry inspection and CSQL pivot.
             </p>
           </div>
         </div>
 
         {/* Action Controls */}
         <div className="flex items-center gap-2">
+          {wsStatus !== 'LIVE' && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => socketService.connect()}
+              leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+            >
+              Reconnect
+            </Button>
+          )}
+
           {/* Pause / Resume Button */}
           <Button
             variant={isPaused ? 'accent' : 'secondary'}
@@ -154,6 +213,27 @@ export const LiveMonitorPage: React.FC = () => {
           </Button>
         </div>
       </div>
+
+      {/* Diagnostic Banner when Indexer Offline */}
+      {!indexerConnected && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-950/60 border border-amber-700/80 text-amber-200 rounded-lg px-4 py-2 font-mono text-xs">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              <strong>CyberShark Indexer Offline:</strong>{' '}
+              {indexerError || 'Indexer health probe failed; only live WebSocket frames are buffered.'}
+            </span>
+          </div>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => refetchIndexer()}
+            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+          >
+            Retry Health Check
+          </Button>
+        </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-[#080d17] border border-[#182235] p-2.5 rounded-lg font-mono text-xs">
@@ -230,7 +310,13 @@ export const LiveMonitorPage: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-[#182235]/60">
-            {filteredEvents.map((evt) => (
+            {filteredEvents.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="py-12 px-4 text-center text-slate-400 font-mono text-xs">
+                  0 events found — check connected forwarders ({wsStatus})
+                </td>
+              </tr>
+            ) : filteredEvents.map((evt) => (
               <tr
                 key={evt.id}
                 onClick={() => openEventDrawer(evt)}
@@ -245,16 +331,16 @@ export const LiveMonitorPage: React.FC = () => {
                   </span>
                 </td>
                 <td className="py-2 px-3 text-slate-200 font-sans font-medium max-w-[200px] truncate">
-                  {evt.eventType}
+                  {getEventField(evt, 'summary')}
                 </td>
                 <td className="py-2 px-3 whitespace-nowrap">
                   <SeverityBadge severity={evt.severity} size="xs" />
                 </td>
-                <td className="py-2 px-3 text-cyan-300 whitespace-nowrap">{evt.host}</td>
-                <td className="py-2 px-3 text-slate-300 whitespace-nowrap">{evt.user}</td>
-                <td className="py-2 px-3 text-slate-300 whitespace-nowrap">{evt.sourceIp}</td>
+                <td className="py-2 px-3 text-cyan-300 whitespace-nowrap">{getEventField(evt, 'host')}</td>
+                <td className="py-2 px-3 text-slate-300 whitespace-nowrap">{getEventField(evt, 'user')}</td>
+                <td className="py-2 px-3 text-slate-300 whitespace-nowrap">{getEventField(evt, 'srcIp')}</td>
                 <td className="py-2 px-3 text-slate-400 whitespace-nowrap">
-                  {evt.destinationIp}
+                  {getEventField(evt, 'dstIp')}
                   {evt.destinationPort ? `:${evt.destinationPort}` : ''}
                 </td>
                 <td className="py-2 px-3 whitespace-nowrap">
@@ -297,6 +383,13 @@ export const LiveMonitorPage: React.FC = () => {
                 >
                   {copiedId ? 'Event ID Copied' : 'Copy Event ID'}
                 </Button>
+                <Link
+                  to={`/search?q=${encodeURIComponent(`search host="${getEventField(selectedEvent, 'host')}" | head 50`)}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-cyan-950/60 border border-cyan-800 rounded text-cyan-300 hover:bg-cyan-900/60 font-sans"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Pivot to CSQL</span>
+                </Link>
               </div>
 
               {selectedEvent.incidentId && (

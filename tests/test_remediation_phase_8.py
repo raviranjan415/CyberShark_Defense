@@ -131,7 +131,7 @@ def test_context_aware_detection_and_labelled_backtesting():
     rule = client.post(
         "/api/v1/detection-engine/rules",
         headers=hdrs,
-        json={"name": "Custom Encoded PS", "description": "Detect -enc", "logic": 'rawLog="-enc"'},
+        json={"name": "Custom Encoded PS", "description": "Detect -enc", "logic": 'rawLog contains "-enc"'},
     ).json()
     assert rule["precisionScore"] is None
 
@@ -155,7 +155,7 @@ def test_context_aware_detection_and_labelled_backtesting():
     # 4. Detection metrics endpoint
     met = client.get("/api/v1/detection-engine/metrics", headers=hdrs)
     assert met.status_code == 200
-    assert "dispositionCoverage" in met.json()
+    assert "totalDispositions" in met.json()
 
 
 def test_formal_csql_parser_boolean_ast_errors_and_pdf():

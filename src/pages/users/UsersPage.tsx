@@ -67,9 +67,10 @@ export const UsersPage: React.FC = () => {
     department: 'Security Operations',
   });
 
-  const { data: users, isLoading, error } = useQuery({
+  const { data: users, isLoading, error, refetch } = useQuery({
     queryKey: ['users-list'],
     queryFn: () => usersApi.getUsers(),
+    retry: false,
   });
 
   const updateMutation = useMutation({
@@ -293,10 +294,22 @@ export const UsersPage: React.FC = () => {
             <div className="p-8">
               <LoadingSpinner size="lg" text="Retrieving verified user accounts..." />
             </div>
-          ) : error || !users || users.length === 0 ? (
+          ) : error ? (
+            <div className="p-6 m-4 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold">Failed to Load Identity Directory</div>
+                <div>
+                  {String((error as any)?.response?.data?.detail || (error as any)?.message || 'Unable to query /users endpoint')}
+                </div>
+              </div>
+              <Button variant="secondary" size="xs" onClick={() => refetch()}>
+                Retry
+              </Button>
+            </div>
+          ) : !users || users.length === 0 ? (
             <EmptyState
               title="No Users Found"
-              description="Unable to load identity records from PostgreSQL database."
+              description="No user identity records matched in the tenant directory."
             />
           ) : (
             <table className="w-full text-left font-mono text-xs border-collapse">

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import UserModel, ForensicReportModel
-from backend.api.deps import get_current_user, require_role, require_permission
+from backend.api.deps import get_current_user, get_current_tenant_id, require_role, require_permission
 from backend.dfir.orchestrator import forensic_orchestrator
 from backend.dfir.framework import AdapterRegistry
 from backend.dfir.report_service import forensic_report_service
@@ -237,6 +237,96 @@ def add_graph_node(
         except Exception:
             pass
     return node.to_dict()
+
+class ExpandGraphRequest(BaseModel):
+    nodeId: Optional[str] = None
+    entityType: Optional[str] = None
+    entityValue: Optional[str] = None
+    severity: Optional[str] = None
+    startTime: Optional[str] = None
+    endTime: Optional[str] = None
+
+
+@router.get("/graph")
+async def get_dfir_attack_graph(
+    caseId: Optional[str] = None,
+    incidentId: Optional[str] = None,
+    severity: Optional[str] = None,
+    startTime: Optional[str] = None,
+    endTime: Optional[str] = None,
+    minConfidence: float = 0.0,
+    includeLive: bool = True,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Build correlated investigation Attack Graph from incidents, evidence, live alerts, CVEs, FIM & Syscollector."""
+    from backend.dfir.graph_service import evidence_graph_service
+    target_case = caseId or incidentId
+    return await evidence_graph_service.build_attack_graph(
+        db=db,
+        org_id=tenant_id,
+        case_id=target_case,
+        severity=severity,
+        start_time=startTime,
+        end_time=endTime,
+        min_confidence=minConfidence,
+        include_live=includeLive,
+    )
+
+
+@router.get("/graph/expand")
+async def expand_dfir_graph_node_get(
+    nodeId: Optional[str] = None,
+    entityType: Optional[str] = None,
+    entityValue: Optional[str] = None,
+    severity: Optional[str] = None,
+    startTime: Optional[str] = None,
+    endTime: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Expand 1-hop neighbors for a graph node via live telemetry, FIM, Syscollector, CVEs, and DB links."""
+    from backend.dfir.graph_service import evidence_graph_service
+    try:
+        return await evidence_graph_service.expand_node(
+            db=db,
+            org_id=tenant_id,
+            node_id=nodeId,
+            entity_type=entityType,
+            entity_value=entityValue,
+            severity=severity,
+            start_time=startTime,
+            end_time=endTime,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
+@router.post("/graph/expand")
+async def expand_dfir_graph_node_post(
+    req: ExpandGraphRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Expand 1-hop neighbors for a graph node via live telemetry, FIM, Syscollector, CVEs, and DB links."""
+    from backend.dfir.graph_service import evidence_graph_service
+    try:
+        return await evidence_graph_service.expand_node(
+            db=db,
+            org_id=tenant_id,
+            node_id=req.nodeId,
+            entity_type=req.entityType,
+            entity_value=req.entityValue,
+            severity=req.severity,
+            start_time=req.startTime,
+            end_time=req.endTime,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
 
 @router.post("/graph/edges")
 def add_graph_edge(

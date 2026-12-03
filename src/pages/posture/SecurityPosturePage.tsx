@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { apiClient } from '../../services/api/client';
+import { engineApi, postureApi, EngineAgent, ScaPolicy, ScaCheck } from '../../services/api/engine';
 import {
   ShieldAlert,
   Flame,
@@ -14,6 +15,7 @@ import {
   ExternalLink,
   RefreshCw,
   Search,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   BarChart,
@@ -31,11 +33,78 @@ export const SecurityPosturePage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
 
+  // Configuration Assessment (SCA / CIS Benchmark) state
+  const [agents, setAgents] = useState<EngineAgent[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string>('001');
+  const [scaPolicies, setScaPolicies] = useState<ScaPolicy[]>([]);
+  const [scaEngineConnected, setScaEngineConnected] = useState<boolean>(true);
+  const [scaEngineError, setScaEngineError] = useState<string | null>(null);
+  const [selectedPolicyId, setSelectedPolicyId] = useState<string>('');
+  const [scaChecks, setScaChecks] = useState<ScaCheck[]>([]);
+  const [scaResultFilter, setScaResultFilter] = useState<string>('all');
+  const [scaLoading, setScaLoading] = useState<boolean>(false);
+  const [expandedCheckId, setExpandedCheckId] = useState<string | number | null>(null);
+
+  const fetchScaPolicies = async (agentId: string) => {
+    if (!agentId.trim()) return;
+    setScaLoading(true);
+    try {
+      const res = await postureApi.getScaPolicies(agentId.trim());
+      setScaEngineConnected(res.engine_connected);
+      setScaEngineError(res.engine_error || null);
+      setScaPolicies(res.policies || []);
+      if (res.policies && res.policies.length > 0) {
+        const firstPid = res.policies[0].policyId;
+        setSelectedPolicyId(firstPid);
+        const chk = await postureApi.getScaChecks(agentId.trim(), firstPid, {
+          result: scaResultFilter !== 'all' ? scaResultFilter : undefined,
+        });
+        setScaChecks(chk.checks || []);
+      } else {
+        setSelectedPolicyId('');
+        setScaChecks([]);
+      }
+    } catch (e: any) {
+      setScaEngineConnected(false);
+      setScaEngineError(String(e?.response?.data?.detail || e?.message || 'SCA check unavailable'));
+      setScaPolicies([]);
+      setScaChecks([]);
+    } finally {
+      setScaLoading(false);
+    }
+  };
+
+  const fetchScaChecksOnly = async (agentId: string, policyId: string, resultFilter: string) => {
+    if (!agentId.trim() || !policyId) return;
+    setScaLoading(true);
+    try {
+      const chk = await postureApi.getScaChecks(agentId.trim(), policyId, {
+        result: resultFilter !== 'all' ? resultFilter : undefined,
+      });
+      setScaChecks(chk.checks || []);
+    } catch {
+      setScaChecks([]);
+    } finally {
+      setScaLoading(false);
+    }
+  };
+
   const fetchPosture = async () => {
     setLoading(true);
     try {
-      const res = await apiClient.get('/posture');
+      const [res, ovRes] = await Promise.all([
+        apiClient.get('/posture'),
+        engineApi.getOverview().catch(() => null),
+      ]);
       setData(res.data);
+      if (ovRes?.agents && ovRes.agents.length > 0) {
+        setAgents(ovRes.agents);
+        const firstId = ovRes.agents[0].id;
+        setSelectedAgentId(firstId);
+        fetchScaPolicies(firstId);
+      } else {
+        fetchScaPolicies(selectedAgentId);
+      }
     } catch (err) {
       console.error('Failed to load posture metrics:', err);
     } finally {
@@ -400,6 +469,190 @@ export const SecurityPosturePage: React.FC = () => {
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Row 5: Configuration Assessment & CIS Benchmark Compliance (SCA) */}
+      <div className="bg-[#0c1220] border border-[#182235] p-3.5 rounded-lg space-y-3 font-mono text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
+          <div>
+            <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-cyan-400" />
+              CONFIGURATION ASSESSMENT &amp; CIS BENCHMARK COMPLIANCE (SCA)
+            </span>
+            <span className="text-[10px] text-slate-400 block mt-0.5">
+              Live endpoint hardening checks, policy pass/fail posture, rationale, and remediation scripts.
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {agents.length > 0 ? (
+              <select
+                value={selectedAgentId}
+                onChange={(e) => {
+                  const idVal = e.target.value;
+                  setSelectedAgentId(idVal);
+                  fetchScaPolicies(idVal);
+                }}
+                className="bg-[#070b14] border border-[#1e2d47] rounded px-2 py-1 text-cyan-300"
+              >
+                {agents.map((ag) => (
+                  <option key={ag.id} value={ag.id}>
+                    {ag.hostname} (Agent {ag.id})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={selectedAgentId}
+                onChange={(e) => setSelectedAgentId(e.target.value)}
+                placeholder="Agent ID (e.g. 001)"
+                className="bg-[#070b14] border border-[#1e2d47] rounded px-2 py-1 text-cyan-300 w-32"
+              />
+            )}
+            <button
+              onClick={() => fetchScaPolicies(selectedAgentId)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-slate-200"
+            >
+              <RefreshCw className={`w-3 h-3 ${scaLoading ? 'animate-spin text-cyan-400' : ''}`} />
+              <span>Load SCA</span>
+            </button>
+          </div>
+        </div>
+
+        {!scaEngineConnected && (
+          <div className="p-2.5 bg-amber-950/40 border border-amber-800/70 rounded text-amber-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong>CyberShark Engine SCA Offline:</strong> {scaEngineError || 'Connect CyberShark Engine and select an agent to inspect live CIS benchmarks.'}
+              </span>
+            </div>
+            <button onClick={() => fetchScaPolicies(selectedAgentId)} className="underline text-amber-300 shrink-0">
+              Retry
+            </button>
+          </div>
+        )}
+
+        {scaPolicies.length === 0 ? (
+          <div className="py-6 text-center text-slate-500">
+            {scaEngineConnected
+              ? `0 SCA benchmark policies returned for agent ${selectedAgentId}.`
+              : 'No SCA policies loaded while CyberShark Engine is offline.'}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {/* Policy Summary Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {scaPolicies.map((pol) => (
+                <button
+                  key={pol.policyId}
+                  type="button"
+                  onClick={() => {
+                    setSelectedPolicyId(pol.policyId);
+                    fetchScaChecksOnly(selectedAgentId, pol.policyId, scaResultFilter);
+                  }}
+                  className={`text-left p-3 rounded border transition-colors ${
+                    selectedPolicyId === pol.policyId
+                      ? 'bg-cyan-950/30 border-cyan-600'
+                      : 'bg-[#070b14] border-[#16223b] hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-100 truncate">{pol.name}</span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 font-bold">
+                      {pol.score}%
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[10px] mt-1.5">
+                    <span className="text-emerald-400">Pass: {pol.pass}</span>
+                    <span className="text-red-400">Fail: {pol.fail}</span>
+                    <span className="text-slate-400">N/A: {pol.invalid}</span>
+                    <span className="text-slate-500 ml-auto">Total: {pol.totalChecks}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            {/* Policy Checks Filter + Table */}
+            {selectedPolicyId && (
+              <div className="bg-[#070b14] border border-[#16223b] rounded overflow-hidden">
+                <div className="p-2.5 border-b border-[#16223b] flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-cyan-300">
+                    BENCHMARK CHECKS — {selectedPolicyId} ({scaChecks.length})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {(['all', 'passed', 'failed', 'not applicable'] as const).map((rf) => (
+                      <button
+                        key={rf}
+                        onClick={() => {
+                          setScaResultFilter(rf);
+                          fetchScaChecksOnly(selectedAgentId, selectedPolicyId, rf);
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] capitalize ${
+                          scaResultFilter === rf
+                            ? 'bg-cyan-600 text-white font-bold'
+                            : 'bg-[#0c1220] text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {rf}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="max-h-80 overflow-y-auto divide-y divide-[#16223b]">
+                  {scaChecks.length === 0 ? (
+                    <div className="p-4 text-center text-slate-500">0 checks match the selected filter.</div>
+                  ) : (
+                    scaChecks.map((chk) => {
+                      const isExpanded = expandedCheckId === chk.id;
+                      const resLower = String(chk.result || '').toLowerCase();
+                      const resBadge =
+                        resLower === 'passed'
+                          ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                          : resLower === 'failed'
+                          ? 'bg-red-950 text-red-300 border-red-800'
+                          : 'bg-slate-900 text-slate-300 border-slate-700';
+                      return (
+                        <div key={chk.id} className="p-2.5 hover:bg-[#0c1220] transition-colors">
+                          <div
+                            onClick={() => setExpandedCheckId(isExpanded ? null : chk.id)}
+                            className="flex items-center justify-between gap-3 cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <span className="text-cyan-400 mr-2">#{chk.id}</span>
+                              <span className="text-slate-200 font-semibold">{chk.title}</span>
+                            </div>
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold border uppercase shrink-0 ${resBadge}`}>
+                              {chk.result || 'unknown'}
+                            </span>
+                          </div>
+                          {isExpanded && (
+                            <div className="mt-2 pt-2 border-t border-[#16223b] space-y-1.5 text-[11px] text-slate-300">
+                              {chk.rationale && (
+                                <div>
+                                  <strong className="text-slate-400">Rationale:</strong> {chk.rationale}
+                                </div>
+                              )}
+                              {chk.remediation && (
+                                <div>
+                                  <strong className="text-emerald-400">Remediation:</strong> {chk.remediation}
+                                </div>
+                              )}
+                              {chk.command && (
+                                <pre className="p-1.5 bg-[#060a12] border border-[#182235] rounded text-[10px] text-cyan-200 overflow-x-auto">
+                                  {chk.command}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

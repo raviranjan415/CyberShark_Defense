@@ -13,6 +13,7 @@ import { ForgotPasswordPage } from '../pages/auth/ForgotPasswordPage';
 import { SecurityPosturePage } from '../pages/posture/SecurityPosturePage';
 import { SearchAndReportingPage } from '../pages/search/SearchAndReportingPage';
 import { InvestigationsPage } from '../pages/investigations/InvestigationsPage';
+import { CollaborationPage } from '../pages/collaboration/CollaborationPage';
 import { DetectionEngineeringPage } from '../pages/detection-engineering/DetectionEngineeringPage';
 import { DataSourcesPage } from '../pages/data-sources/DataSourcesPage';
 import { ForwardersManagementPage } from '../pages/forwarders/ForwardersManagementPage';
@@ -80,13 +81,42 @@ export const AppRoutes: React.FC = () => {
         <Route path="dashboard" element={<SecurityPosturePage />} />
         <Route path="search" element={<SearchAndReportingPage />} />
         <Route path="investigations" element={<InvestigationsPage />} />
+        <Route path="soc-chat" element={<CollaborationPage />} />
         <Route path="threat-hunting" element={<ThreatHuntingPage />} />
-        <Route path="detection-engineering" element={<DetectionEngineeringPage />} />
-        <Route path="data-sources" element={<DataSourcesPage />} />
-        <Route path="forwarders" element={<ForwardersManagementPage />} />
+        <Route
+          path="detection-engineering"
+          element={
+            <RBACRoute requiredPermission="VIEW_ALERTS">
+              <DetectionEngineeringPage />
+            </RBACRoute>
+          }
+        />
+        <Route
+          path="data-sources"
+          element={
+            <RBACRoute requiredPermission="MANAGE_CONNECTORS">
+              <DataSourcesPage />
+            </RBACRoute>
+          }
+        />
+        <Route
+          path="forwarders"
+          element={
+            <RBACRoute requiredPermission="MANAGE_CONNECTORS">
+              <ForwardersManagementPage />
+            </RBACRoute>
+          }
+        />
         <Route path="assets-vulnerabilities" element={<AssetsVulnerabilitiesPage />} />
         <Route path="soar" element={<AISoarPage />} />
-        <Route path="admin" element={<UsersPage />} />
+        <Route
+          path="admin"
+          element={
+            <RBACRoute requiredPermission="MANAGE_USERS">
+              <UsersPage />
+            </RBACRoute>
+          }
+        />
         <Route path="system-health" element={<SystemHealthPage />} />
         <Route path="live-monitor" element={<LiveMonitorPage />} />
         
@@ -174,7 +204,14 @@ export const AppRoutes: React.FC = () => {
         <Route path="ai-soar" element={<AISoarPage />} />
         <Route path="playbooks" element={<PlaybooksPage />} />
         <Route path="automation" element={<AutomationPage />} />
-        <Route path="policy-lab" element={<PolicyLabPage />} />
+        <Route
+          path="policy-lab"
+          element={
+            <RBACRoute requiredPermission="MANAGE_POLICIES">
+              <PolicyLabPage />
+            </RBACRoute>
+          }
+        />
         
         <Route
           path="audit"

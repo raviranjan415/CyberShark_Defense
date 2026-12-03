@@ -2,17 +2,55 @@ import { apiClient, USE_MOCK_API } from './client';
 import { SecurityEvent } from '../../types';
 import { mockStateStore } from '../mock/mockStore';
 
+export interface NormalizedLogEvent extends SecurityEvent {
+  host_ip?: string;
+  rule_id?: string;
+  rule?: string;
+  mitre?: string | string[];
+  src_ip?: string;
+  dst_ip?: string;
+  process?: string;
+  file?: string;
+  filePath?: string;
+  message?: string;
+  raw_event?: Record<string, any> | string;
+  agent_id?: string;
+  agent_name?: string;
+  batch_id?: string;
+  event_type?: string;
+  _id?: string;
+  _index?: string;
+}
+
 export interface EventQueryParams {
   query?: string;
+  batchId?: string;
   severity?: string;
   source?: string;
   host?: string;
+  agentId?: string;
   user?: string;
   sourceIp?: string;
   destinationIp?: string;
   timeRange?: string;
+  startTime?: string;
+  endTime?: string;
+  sortOrder?: 'asc' | 'desc';
+  excludeFilters?: Array<{ field: string; value: string }>;
   page?: number;
   limit?: number;
+}
+
+export interface LogSearchResponse {
+  events: NormalizedLogEvent[];
+  total: number;
+  histogram?: Array<{ start?: string; timestamp?: string; count: number; critical?: number; high?: number }>;
+  facets?: Record<string, Array<{ value?: string; key?: string; count: number }>>;
+  took_ms?: number;
+  backend?: string;
+  indexer_connected?: boolean;
+  indexer_error?: string | null;
+  indexPattern?: string;
 }
 
 export const eventsApi = {
@@ -53,6 +91,48 @@ export const eventsApi = {
     }
     const response = await apiClient.get<{ events: SecurityEvent[]; total: number }>('/events', {
       params,
+    });
+    return response.data;
+  },
+
+  async searchLogs(params?: EventQueryParams): Promise<LogSearchResponse> {
+    const response = await apiClient.post<LogSearchResponse>('/logs/search', {
+      query: params?.query || undefined,
+      batchId: params?.batchId || undefined,
+      severity: params?.severity && params.severity !== 'all' ? params.severity : undefined,
+      agentId: params?.agentId || undefined,
+      hostname: params?.host || undefined,
+      user: params?.user || undefined,
+      sourceIp: params?.sourceIp || undefined,
+      destinationIp: params?.destinationIp || undefined,
+      startTime: params?.startTime || undefined,
+      endTime: params?.endTime || undefined,
+      excludeFilters: params?.excludeFilters?.length ? params.excludeFilters : undefined,
+      page: params?.page || 1,
+      size: params?.limit || 50,
+      sortOrder: params?.sortOrder || 'desc',
+    });
+    return response.data;
+  },
+
+  async getLogsGet(params?: EventQueryParams): Promise<LogSearchResponse> {
+    const response = await apiClient.get<LogSearchResponse>('/logs', {
+      params: {
+        q: params?.query || undefined,
+        batch_id: params?.batchId || undefined,
+        severity: params?.severity && params.severity !== 'all' ? params.severity : undefined,
+        host: params?.host || undefined,
+        agentId: params?.agentId || undefined,
+        user: params?.user || undefined,
+        sourceIp: params?.sourceIp || undefined,
+        destinationIp: params?.destinationIp || undefined,
+        startTime: params?.startTime || undefined,
+        endTime: params?.endTime || undefined,
+        timeRange: params?.timeRange || undefined,
+        page: params?.page || 1,
+        size: params?.limit || 50,
+        sortOrder: params?.sortOrder || 'desc',
+      },
     });
     return response.data;
   },

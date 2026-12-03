@@ -3,6 +3,53 @@ import { EvidenceItem, EvidenceGraphData } from '../../types';
 import { mockStateStore } from '../mock/mockStore';
 import { MOCK_EVIDENCE_GRAPH } from '../../mocks/mockData';
 
+export interface CustodyChainEntry {
+  id: string;
+  orgId?: string;
+  evidenceId?: string;
+  action: string;
+  actor: string;
+  actorRole?: string;
+  previousCustodian?: string;
+  newCustodian?: string;
+  hashSha256?: string;
+  verificationPassed?: boolean;
+  notes?: string;
+  timestamp: string;
+}
+
+export interface EvidenceCaptureResponse {
+  captured: boolean;
+  engine_connected: boolean;
+  engine_error?: string | null;
+  assetId: string;
+  agentId?: string;
+  fileCount?: number;
+  evidence?: EvidenceItem;
+  chainOfCustody?: CustodyChainEntry[];
+}
+
+export interface EvidenceIntegrityVerificationResult {
+  evidenceId?: string;
+  verificationStatus?: string;
+  verified: boolean;
+  integrity_valid?: boolean;
+  isIntegrityIntact?: boolean;
+  expectedSha256?: string;
+  computedSha256?: string;
+  hash: string;
+  trustScore: number;
+  status?: string;
+  chainOfCustody?: CustodyChainEntry[];
+  provenanceChain?: Array<{
+    step: string;
+    actor: string;
+    timestamp: string;
+    signature: string;
+  }>;
+  timestamp: string;
+}
+
 export const evidenceApi = {
   async getEvidenceList(): Promise<EvidenceItem[]> {
     if (USE_MOCK_API) {
@@ -35,23 +82,64 @@ export const evidenceApi = {
     return response.data;
   },
 
-  async verifyEvidenceIntegrity(evidenceId: string): Promise<{
-    verified: boolean;
-    hash: string;
-    trustScore: number;
-    timestamp: string;
-  }> {
+  async verifyEvidenceIntegrity(
+    evidenceId: string,
+    currentPayload?: string
+  ): Promise<EvidenceIntegrityVerificationResult> {
     if (USE_MOCK_API) {
       await new Promise((r) => setTimeout(r, 400));
       const ev = mockStateStore.evidence.find((e) => e.id === evidenceId);
       return {
         verified: true,
+        integrity_valid: true,
         hash: ev?.contentHashSha256 || 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
         trustScore: ev?.trustScore || 93,
         timestamp: new Date().toISOString(),
       };
     }
-    const response = await apiClient.post(`/evidence/${evidenceId}/verify-integrity`);
+    const response = await apiClient.post<EvidenceIntegrityVerificationResult>(
+      `/evidence/${evidenceId}/verify`,
+      currentPayload !== undefined ? { currentPayload } : {}
+    );
+    return response.data;
+  },
+
+  async getCustodyChain(evidenceId: string): Promise<{
+    evidenceId: string;
+    contentHashSha256: string;
+    integrity_valid: boolean;
+    integrityStatus: string;
+    chainOfCustody: CustodyChainEntry[];
+  }> {
+    const response = await apiClient.get(`/evidence/${evidenceId}/custody`);
+    return response.data;
+  },
+
+  async transferCustody(
+    evidenceId: string,
+    payload: { previousCustodian: string; newCustodian: string; notes: string }
+  ): Promise<Record<string, unknown>> {
+    const response = await apiClient.post(`/evidence/${evidenceId}/transfer`, payload);
+    return response.data;
+  },
+
+  async captureFimSnapshot(payload: {
+    assetId: string;
+    caseId?: string;
+    incidentId?: string;
+    limit?: number;
+    search?: string;
+  }): Promise<EvidenceCaptureResponse> {
+    const response = await apiClient.post<EvidenceCaptureResponse>('/evidence/capture/fim', payload);
+    return response.data;
+  },
+
+  async captureInventorySnapshot(payload: {
+    assetId: string;
+    caseId?: string;
+    incidentId?: string;
+  }): Promise<EvidenceCaptureResponse> {
+    const response = await apiClient.post<EvidenceCaptureResponse>('/evidence/capture/inventory', payload);
     return response.data;
   },
 };

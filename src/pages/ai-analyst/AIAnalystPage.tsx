@@ -10,24 +10,32 @@ import { cn } from '../../utils/cn';
 export const AIAnalystPage: React.FC = () => {
   const [query, setQuery] = useState("Summarize today's critical incidents.");
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [investigationReports, setInvestigationReports] = useState<AIInvestigationReport[]>([]);
 
   const suggestedQuestions = [
     "Summarize today's critical incidents.",
-    "Why is this asset high risk (WEB-SRV-01)?",
-    "Show suspicious login activity.",
-    "What evidence supports incident INC-00124?",
-    "Which vulnerabilities require immediate attention?",
-    "Which MITRE techniques are involved in current attacks?",
-    "Investigate malicious C2 IP 198.51.100.24.",
+    "Show high-risk assets with active alerts.",
+    "Show suspicious authentication activity.",
+    "Which MITRE ATT&CK techniques appeared in the last 24h?",
+    "Which critical CVEs require immediate remediation?",
   ];
 
   const handleAsk = async (q: string) => {
     if (!q.trim()) return;
     setLoading(true);
+    setErrorMsg(null);
     try {
       const report = await aiApi.askAIAnalyst(q);
       setInvestigationReports((prev) => [report, ...prev]);
+    } catch (err: any) {
+      setErrorMsg(
+        String(
+          err?.response?.data?.detail ||
+            err?.message ||
+            'AI investigation request failed. Verify CyberShark AI backend connectivity.'
+        )
+      );
     } finally {
       setLoading(false);
     }
@@ -120,10 +128,28 @@ export const AIAnalystPage: React.FC = () => {
 
       {/* Investigation Reports Stack */}
       <div className="space-y-4">
+        {errorMsg && (
+          <div className="p-3 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200 flex items-center justify-between gap-3">
+            <span>
+              <strong>AI Investigation Failed:</strong> {errorMsg}
+            </span>
+            <Button variant="secondary" size="xs" onClick={() => handleAsk(query)}>
+              Retry
+            </Button>
+          </div>
+        )}
+
         {loading && (
           <div className="bg-[#0e1526] border border-cyan-900/50 rounded-lg p-6 text-center animate-pulse">
             <LoadingSpinner size="md" text="CyberShark AI correlating telemetry streams and evaluating 9-dimensional evidence trust..." />
           </div>
+        )}
+
+        {!loading && !errorMsg && investigationReports.length === 0 && (
+          <EmptyState
+            title="No Investigation Reports Generated"
+            description="Submit a security question above to run an evidence-grounded AI triage investigation."
+          />
         )}
 
         {investigationReports.map((report) => (

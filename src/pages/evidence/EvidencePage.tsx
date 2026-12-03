@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { evidenceApi } from '../../services/api/evidence';
+import { evidenceApi, EvidenceCaptureResponse, EvidenceIntegrityVerificationResult } from '../../services/api/evidence';
+import { assetsApi } from '../../services/api/assets';
 import { dfirApi, ForensicJobItem, ForensicReportItem, ForensicAdapterInfo } from '../../services/api/dfir';
 import { EvidenceItem } from '../../types';
 import { IntegrityStatusBadge } from '../../components/evidence/IntegrityStatusBadge';
@@ -30,6 +31,10 @@ import {
   Download,
   Eye,
   X,
+  Camera,
+  HardDrive,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
@@ -49,6 +54,16 @@ export const EvidencePage: React.FC = () => {
   const [newJobCaseId, setNewJobCaseId] = useState('INC-2026-001');
   const [newJobEndpoint, setNewJobEndpoint] = useState('DESKTOP-001');
 
+  // Live Snapshot Capture Modal states
+  const [showCaptureModal, setShowCaptureModal] = useState(false);
+  const [captureKind, setCaptureKind] = useState<'FIM' | 'INVENTORY'>('FIM');
+  const [captureAssetId, setCaptureAssetId] = useState('');
+  const [captureIncidentId, setCaptureIncidentId] = useState('');
+  const [captureSearchFilter, setCaptureSearchFilter] = useState('');
+  const [captureResult, setCaptureResult] = useState<EvidenceCaptureResponse | null>(null);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [verifyBanner, setVerifyBanner] = useState<EvidenceIntegrityVerificationResult | null>(null);
+
   // SOAR Execution state
   const [soarIncidentId, setSoarIncidentId] = useState('INC-2026-001');
   const [soarTarget, setSoarTarget] = useState('DESKTOP-001');
@@ -57,9 +72,15 @@ export const EvidencePage: React.FC = () => {
   const [isExecutingSoar, setIsExecutingSoar] = useState(false);
 
   // Queries
-  const { data: evidenceList, isLoading: loadingEvidence } = useQuery({
+  const { data: evidenceList, isLoading: loadingEvidence, isError: evidenceIsError, error: evidenceError, refetch: refetchEvidence } = useQuery({
     queryKey: ['evidence-inventory'],
     queryFn: evidenceApi.getEvidenceList,
+  });
+
+  const { data: availableAssets } = useQuery({
+    queryKey: ['assets-list-for-evidence'],
+    queryFn: assetsApi.getAssets,
+    retry: false,
   });
 
   const { data: jobsList, isLoading: loadingJobs } = useQuery({
@@ -86,8 +107,43 @@ export const EvidencePage: React.FC = () => {
   // Verify Integrity Mutation
   const verifyMutation = useMutation({
     mutationFn: (evidenceId: string) => evidenceApi.verifyEvidenceIntegrity(evidenceId),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      setVerifyBanner(res);
       queryClient.invalidateQueries({ queryKey: ['evidence-inventory'] });
+    },
+  });
+
+  // Live FIM / Inventory Capture Mutation
+  const liveCaptureMutation = useMutation({
+    mutationFn: async () => {
+      const targetAsset = captureAssetId.trim();
+      if (!targetAsset) {
+        throw new Error('Asset ID or Agent ID is required for live capture.');
+      }
+      if (captureKind === 'FIM') {
+        return evidenceApi.captureFimSnapshot({
+          assetId: targetAsset,
+          incidentId: captureIncidentId.trim() || undefined,
+          limit: 50,
+          search: captureSearchFilter.trim() || undefined,
+        });
+      }
+      return evidenceApi.captureInventorySnapshot({
+        assetId: targetAsset,
+        incidentId: captureIncidentId.trim() || undefined,
+      });
+    },
+    onSuccess: (res) => {
+      setCaptureError(null);
+      setCaptureResult(res);
+      queryClient.invalidateQueries({ queryKey: ['evidence-inventory'] });
+      queryClient.invalidateQueries({ queryKey: ['dfir-attack-graph'] });
+    },
+    onError: (err: any) => {
+      setCaptureResult(null);
+      setCaptureError(
+        String(err?.response?.data?.detail || err?.message || 'Live snapshot capture request failed')
+      );
     },
   });
 
@@ -188,7 +244,24 @@ export const EvidencePage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setCaptureKind('FIM');
+              setCaptureResult(null);
+              setCaptureError(null);
+              if (!captureAssetId && availableAssets?.[0]) {
+                setCaptureAssetId(availableAssets[0].id || availableAssets[0].hostname);
+              }
+              setShowCaptureModal(true);
+            }}
+            className="font-mono text-xs inline-flex items-center gap-1.5"
+          >
+            <Camera className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Capture FIM / Inventory</span>
+          </Button>
           <Button
             size="sm"
             onClick={() => setShowNewJobModal(true)}
@@ -201,10 +274,94 @@ export const EvidencePage: React.FC = () => {
             to="/evidence-graph"
             className="px-3 py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] hover:border-cyan-500 rounded text-xs font-mono font-medium transition-all text-slate-200"
           >
-            Evidence Graph →
+            Attack Graph →
           </Link>
         </div>
       </div>
+
+      {/* Live Snapshot / Integrity Verification Feedback Banners */}
+      {evidenceIsError && (
+        <div className="p-3 bg-red-950/60 border border-red-800/80 rounded-lg font-mono text-xs text-red-200 flex items-center justify-between gap-3">
+          <span>
+            <strong>Failed to load Evidence Ledger:</strong>{' '}
+            {String((evidenceError as any)?.response?.data?.detail || (evidenceError as any)?.message || 'API error')}
+          </span>
+          <Button variant="secondary" size="xs" onClick={() => refetchEvidence()}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {captureError && (
+        <div className="p-3 bg-red-950/60 border border-red-800/80 rounded-lg font-mono text-xs text-red-200 flex items-center justify-between gap-3">
+          <span>
+            <strong>Live DFIR Capture Error:</strong> {captureError}
+          </span>
+          <button onClick={() => setCaptureError(null)} className="text-red-300 hover:underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {captureResult && !captureResult.engine_connected && (
+        <div className="p-3 bg-amber-950/50 border border-amber-800/80 rounded-lg font-mono text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 text-amber-400 flex-shrink-0" />
+            <span>
+              <strong>CyberShark Engine Offline:</strong>{' '}
+              {captureResult.engine_error || 'Unable to acquire live FIM or Inventory snapshot from CyberShark Engine (:55000).'}
+            </span>
+          </div>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => liveCaptureMutation.mutate()}
+            isLoading={liveCaptureMutation.isPending}
+            leftIcon={<RefreshCw className="w-3 h-3" />}
+          >
+            Retry Capture
+          </Button>
+        </div>
+      )}
+
+      {captureResult && captureResult.captured && (
+        <div className="p-3 bg-emerald-950/40 border border-emerald-800/70 rounded-lg font-mono text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            <span>
+              <strong>Live Snapshot Sealed:</strong> Evidence{' '}
+              <strong>{captureResult.evidence?.id}</strong> captured from endpoint{' '}
+              <strong>{captureResult.assetId}</strong> ({captureResult.fileCount ?? 1} records) with SHA-256 chain of custody.
+            </span>
+          </div>
+          {captureResult.evidence?.id && (
+            <Link to={`/evidence/${captureResult.evidence.id}`} className="text-cyan-300 hover:underline font-bold">
+              Inspect Custody Chain →
+            </Link>
+          )}
+        </div>
+      )}
+
+      {verifyBanner && (
+        <div
+          className={cn(
+            'p-3 border rounded-lg font-mono text-xs flex flex-wrap items-center justify-between gap-3',
+            verifyBanner.integrity_valid ?? verifyBanner.verified
+              ? 'bg-emerald-950/40 border-emerald-800/70 text-emerald-200'
+              : 'bg-red-950/60 border-red-800/80 text-red-200'
+          )}
+        >
+          <span>
+            <strong>Cryptographic Verification ({verifyBanner.evidenceId}):</strong>{' '}
+            {verifyBanner.integrity_valid ?? verifyBanner.verified ? 'VALID' : 'HASH MISMATCH DETECTED'} · Expected:{' '}
+            {truncateHash(verifyBanner.expectedSha256 || verifyBanner.hash)} · Computed:{' '}
+            {truncateHash(verifyBanner.computedSha256 || verifyBanner.hash)}
+          </span>
+          <button onClick={() => setVerifyBanner(null)} className="hover:underline">
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Navigation Tabs */}
       <div className="flex items-center gap-1 border-b border-[#1f2d47] pb-1 font-mono text-xs">
@@ -807,6 +964,126 @@ export const EvidencePage: React.FC = () => {
                 className="bg-cyan-600 hover:bg-cyan-500 text-white font-mono text-xs"
               >
                 {launchJobMutation.isPending ? 'Dispatching...' : 'Dispatch Job'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Capture Live FIM or Endpoint Inventory Snapshot */}
+      {showCaptureModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#0b101b] border border-[#1f2d47] rounded-lg max-w-lg w-full p-4 shadow-2xl space-y-4 font-mono text-xs">
+            <div className="flex items-center justify-between border-b border-[#1f2d47] pb-3">
+              <h3 className="font-bold text-sm text-slate-100 flex items-center gap-2">
+                {captureKind === 'FIM' ? (
+                  <Camera className="w-4 h-4 text-cyan-400" />
+                ) : (
+                  <HardDrive className="w-4 h-4 text-cyan-400" />
+                )}
+                Acquire Live Endpoint DFIR Snapshot
+              </h3>
+              <button onClick={() => setShowCaptureModal(false)} className="text-slate-400 hover:text-slate-200">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setCaptureKind('FIM')}
+                className={cn(
+                  'p-2 rounded border text-left transition-colors',
+                  captureKind === 'FIM'
+                    ? 'bg-cyan-950/60 border-cyan-500 text-cyan-200 font-bold'
+                    : 'bg-[#080d17] border-[#1f2d47] text-slate-400 hover:text-slate-200'
+                )}
+              >
+                <div>FIM Snapshot</div>
+                <div className="text-[10px] font-sans text-slate-400">Live Syscheck file integrity state</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCaptureKind('INVENTORY')}
+                className={cn(
+                  'p-2 rounded border text-left transition-colors',
+                  captureKind === 'INVENTORY'
+                    ? 'bg-cyan-950/60 border-cyan-500 text-cyan-200 font-bold'
+                    : 'bg-[#080d17] border-[#1f2d47] text-slate-400 hover:text-slate-200'
+                )}
+              >
+                <div>Inventory Snapshot</div>
+                <div className="text-[10px] font-sans text-slate-400">Processes, open ports & packages</div>
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {availableAssets && availableAssets.length > 0 && (
+                <div>
+                  <label className="text-slate-400 block mb-1">Select Managed Endpoint</label>
+                  <select
+                    value={captureAssetId}
+                    onChange={(e) => setCaptureAssetId(e.target.value)}
+                    className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200"
+                  >
+                    <option value="">-- Enter manual Asset / Agent ID below --</option>
+                    {availableAssets.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.hostname} ({a.id} · {a.ip})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="text-slate-400 block mb-1">Target Asset or Agent ID *</label>
+                <input
+                  value={captureAssetId}
+                  onChange={(e) => setCaptureAssetId(e.target.value)}
+                  placeholder="e.g. AST-001 or 001"
+                  className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200"
+                />
+              </div>
+
+              <div>
+                <label className="text-slate-400 block mb-1">Link Incident ID (Optional)</label>
+                <input
+                  value={captureIncidentId}
+                  onChange={(e) => setCaptureIncidentId(e.target.value)}
+                  placeholder="e.g. INC-00124"
+                  className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200"
+                />
+              </div>
+
+              {captureKind === 'FIM' && (
+                <div>
+                  <label className="text-slate-400 block mb-1">Path / Filename Filter (Optional)</label>
+                  <input
+                    value={captureSearchFilter}
+                    onChange={(e) => setCaptureSearchFilter(e.target.value)}
+                    placeholder="e.g. /etc/passwd or cmd.exe"
+                    className="w-full bg-[#080d17] border border-[#1f2d47] p-2 rounded text-slate-200"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#1f2d47] pt-3">
+              <Button size="sm" variant="ghost" onClick={() => setShowCaptureModal(false)}>
+                Close
+              </Button>
+              <Button
+                size="sm"
+                isLoading={liveCaptureMutation.isPending}
+                onClick={() => {
+                  liveCaptureMutation.mutate(undefined, {
+                    onSettled: () => setShowCaptureModal(false),
+                  });
+                }}
+                className="bg-cyan-600 hover:bg-cyan-500 text-white font-mono text-xs"
+              >
+                Acquire Live Snapshot
               </Button>
             </div>
           </div>

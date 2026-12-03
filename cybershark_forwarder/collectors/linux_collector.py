@@ -90,11 +90,20 @@ class LinuxSystemCollector(BaseCollector):
             self.collection_errors["journald"] = str(exc)[:200]
         return events
 
+    def get_collector_status(self) -> Dict[str, Any]:
+        return {
+            "activePaths": [t.file_path for t in self.tailers],
+            "tailerCount": len(self.tailers),
+            "journaldAvailable": os.path.exists("/run/log/journal") or os.path.exists("/var/log/journal"),
+            "errors": dict(self.collection_errors),
+        }
+
     def collect(self) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         for tailer in self.tailers:
             try:
                 events.extend(tailer.collect())
+                self.collection_errors.pop(tailer.file_path, None)
             except PermissionError as exc:
                 self.collection_errors[tailer.file_path] = f"Permission denied: {exc}"
             except Exception as exc:

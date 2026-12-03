@@ -8,8 +8,9 @@ def temp_buffer(tmp_path):
     buffer_dir = str(tmp_path / "fwd_buffer_test")
     queue = DiskBoundedQueue(buffer_dir=buffer_dir, max_events=10)
     yield queue
+    queue.close()
     if os.path.exists(buffer_dir):
-        shutil.rmtree(buffer_dir)
+        shutil.rmtree(buffer_dir, ignore_errors=True)
 
 def test_buffer_enqueue_and_batch_retrieval(temp_buffer):
     ev1 = {"id": "EVT-001", "eventType": "Logon Success", "host": "HOST-A"}

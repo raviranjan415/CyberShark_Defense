@@ -1,12 +1,16 @@
 import datetime
 import hashlib
 import json
+import logging
 import os
 import time
 import threading
 from typing import Dict, List, Optional, Any, Tuple
 from collections import defaultdict
 import bisect
+from backend.config import settings
+
+logger = logging.getLogger("cybershark.event_store")
 
 VALID_SOURCE_TYPES = (
     "ENDPOINT_FORWARDER",
@@ -99,23 +103,33 @@ class EventStore:
         """Validate minimum required telemetry schema before indexing."""
         if not isinstance(event, dict):
             return False, "Event payload must be a JSON object"
+        if event.get("_parse_error") or event.get("parsed_ok") is False:
+            return False, str(event.get("_parse_error") or event.get("parse_error") or "Parse failure")
         has_content = any(
             isinstance(event.get(k), str) and event.get(k).strip()
-            for k in ("rawLog", "message", "eventType", "event_type", "title")
-        )
+            for k in ("rawLog", "raw_event", "raw_message", "message", "eventType", "event_type", "title")
+        ) or event.get("eventId") is not None
         if not has_content:
             return False, "Missing required telemetry payload (rawLog, message, or eventType)"
-        src_type = event.get("sourceType")
-        if src_type and src_type not in VALID_SOURCE_TYPES:
-            return False, f"Invalid sourceType '{src_type}'"
         return True, None
 
-    def quarantine_event(self, event: Any, reason: str, org_id: str = "ORG-CYBERSHARK") -> Dict[str, Any]:
+    def quarantine_event(self, event: Any, reason: str, org_id: str = "ORG-CYBERSHARK", dlq_id: Optional[str] = None) -> Dict[str, Any]:
         """Isolate malformed or rejected events into dead-letter quarantine."""
+        import uuid
+        ev_id = dlq_id or (event.get("event_id") if isinstance(event, dict) else None) or f"DLQ-{uuid.uuid4().hex[:10].upper()}"
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         record = {
-            "quarantinedAt": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+            "event_id": ev_id,
+            "id": ev_id,
+            "quarantinedAt": now_iso,
+            "ingested_at": now_iso,
+            "@timestamp": now_iso,
             "orgId": org_id,
+            "org_id": org_id,
+            "parsed_ok": False,
+            "parse_error": reason,
             "reason": reason,
+            "raw_event": event if isinstance(event, str) else json.dumps(event),
             "rawPayload": event,
         }
         with self.lock:
@@ -123,6 +137,13 @@ class EventStore:
             if len(self._quarantined_events) > 1000:
                 self._quarantined_events.pop(0)
         return record
+
+    def remove_quarantined_event(self, event_id: str, org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            for idx, q in enumerate(self._quarantined_events):
+                if (q.get("event_id") == event_id or q.get("id") == event_id) and (not org_id or q.get("orgId") == org_id):
+                    return self._quarantined_events.pop(idx)
+            return None
 
     def get_quarantined_events(self, org_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         with self.lock:
@@ -190,18 +211,24 @@ class EventStore:
                 val_str = str(val).lower().strip()
                 index_map[val_str].add(event_id)
 
-        # Full-text token indexing
-        text_corpus = f"{event.get('eventType', '')} {event.get('rawLog', '')} {event.get('message', '')} {event.get('host', '')} {event.get('user', '')} {event.get('sourceIp', '')}"
+        # Full-text token indexing (include id, agent/forwarder id, and core text fields)
+        text_corpus = (
+            f"{event.get('id', '')} {event.get('event_id', '')} "
+            f"{event.get('forwarderId', '')} {event.get('agent_id', '')} "
+            f"{event.get('eventType', '')} {event.get('rawLog', '')} "
+            f"{event.get('message', '')} {event.get('host', '')} "
+            f"{event.get('user', '')} {event.get('sourceIp', '')}"
+        )
         for token in self._tokenize(text_corpus):
             self._token_index[token].add(event_id)
 
-        # Append to persistent storage
-        if persist:
+        # Append to persistent JSONL storage ONLY when OpenSearch is explicitly disabled (never silent fallback)
+        if persist and not settings.OPENSEARCH_ENABLED and self.persist_path:
             try:
                 with open(self.persist_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(event) + "\n")
             except Exception as e:
-                print(f"[EventStore] Error persisting event: {e}")
+                logger.error("[EventStore] Error persisting event: %s", e)
 
         # Evict oldest if exceeding capacity
         if len(self._events) > self.max_events:
@@ -276,12 +303,12 @@ class EventStore:
                     except Exception as e:
                         print(f"[EventStore] Listener notification error: {e}")
 
-            if to_persist and self.persist_path:
+            if to_persist and self.persist_path and not settings.OPENSEARCH_ENABLED:
                 try:
                     with open(self.persist_path, "a", encoding="utf-8") as f:
                         f.write("\n".join(json.dumps(e) for e in to_persist) + "\n")
                 except Exception as e:
-                    print(f"[EventStore] Error persisting batch: {e}")
+                    logger.error("[EventStore] Error persisting batch: %s", e)
 
         return result
 

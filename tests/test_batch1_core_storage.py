@@ -3,9 +3,9 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.config import settings
-from backend.core.postgres import postgres_health_check
-from backend.core.opensearch import opensearch_service, daily_logs_index_name
-from backend.core.redis_bus import RedisEventBus
+from backend.infrastructure.postgres import postgres_health_check
+from backend.infrastructure.opensearch import opensearch_service, daily_logs_index_name
+from backend.infrastructure.redis import RedisService
 
 client = TestClient(app)
 
@@ -16,7 +16,7 @@ def test_batch1_postgres_health_and_ready_endpoint():
     assert pg["status"] == "healthy"
 
     # Simulated DB failure reports degraded honestly
-    with patch("backend.core.postgres.engine.connect", side_effect=RuntimeError("db down")):
+    with patch("backend.infrastructure.postgres.engine.connect", side_effect=RuntimeError("db down")):
         pg_err = postgres_health_check()
         assert pg_err["connected"] is False
         assert pg_err["status"] == "error"
@@ -39,7 +39,7 @@ def test_batch1_redis_streams_bus_publish_consume_ack():
     ]
     mock_redis.xack.return_value = 1
 
-    bus = RedisEventBus()
+    bus = RedisService()
     prev = settings.REDIS_ENABLED
     try:
         settings.REDIS_ENABLED = True
@@ -58,4 +58,4 @@ def test_batch1_redis_streams_bus_publish_consume_ack():
 
 def test_batch1_core_opensearch_exports():
     assert opensearch_service is not None
-    assert daily_logs_index_name().startswith("siem-logs-")
+    assert daily_logs_index_name().startswith("cybershark-logs-")

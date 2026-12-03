@@ -2,12 +2,17 @@
 // CYBERSHARK DEFENSE - DOMAIN TYPE DEFINITIONS
 // ==========================================
 
-export type UserRole = 
-  | 'SUPER_ADMIN' 
-  | 'L3_ANALYST' 
-  | 'L2_ANALYST' 
-  | 'L1_ANALYST' 
-  | 'AUDITOR' 
+export type UserRole =
+  | 'SUPER_ADMIN'
+  | 'ORG_ADMIN'
+  | 'SOC_LEAD'
+  | 'SOC_ANALYST_L2'
+  | 'SOC_ANALYST_L1'
+  | 'L3_ANALYST'
+  | 'L2_ANALYST'
+  | 'L1_ANALYST'
+  | 'AUDITOR'
+  | 'READ_ONLY'
   | 'EMPLOYEE';
 
 export type Permission = 
@@ -42,7 +47,10 @@ export interface User {
 export interface AuthSession {
   user: User;
   token: string;
+  accessToken?: string;
+  refreshToken?: string;
   expiresAt: string;
+  refreshExpiresAt?: string;
 }
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -99,19 +107,39 @@ export interface Alert {
   description: string;
 }
 
-export type IncidentStatus = 'ACTIVE' | 'TRIAGE' | 'CONTAINMENT' | 'ERADICATION' | 'CLOSED';
+export type IncidentStatus =
+  | 'NEW'
+  | 'TRIAGING'
+  | 'IN_PROGRESS'
+  | 'CONTAINED'
+  | 'RESOLVED'
+  | 'CLOSED'
+  | 'ACTIVE'
+  | 'TRIAGE'
+  | 'CONTAINMENT'
+  | 'ERADICATION';
+
+export interface IncidentWorknote {
+  id: string;
+  author: string;
+  authorRole: string;
+  note: string;
+  createdAt: string;
+}
 
 export interface IncidentTimelineEvent {
-  id: string;
+  id?: string;
   timestamp: string;
-  title: string;
-  stage: string;
-  description: string;
-  severity: Severity;
-  source: string;
+  title?: string;
+  event?: string;
+  stage?: string;
+  description?: string;
+  severity?: Severity;
+  source?: string;
   evidenceId?: string;
   actor?: string;
-  status: 'confirmed' | 'suspected' | 'mitigated';
+  notes?: string;
+  status?: 'confirmed' | 'suspected' | 'mitigated';
 }
 
 export interface Incident {
@@ -120,6 +148,7 @@ export interface Incident {
   severity: Severity;
   status: IncidentStatus;
   confidence: number;
+  riskScore?: number;
   assignedAnalyst: string;
   createdAt: string;
   updatedAt: string;
@@ -134,6 +163,14 @@ export interface Incident {
   recommendedActionIds: string[];
   containmentStatus: string;
   soarActionId?: string;
+  lifecyclePhase?: string;
+  priority?: string;
+  slaDueAt?: string | null;
+  slaMinutes?: number;
+  slaRemainingSeconds?: number | null;
+  slaBreached?: boolean;
+  closureClassification?: string | null;
+  worknotes?: IncidentWorknote[];
 }
 
 export type AssetType = 'SERVER' | 'WORKSTATION' | 'FIREWALL' | 'CLOUD_INSTANCE' | 'DATABASE' | 'CONTAINER_HOST';
@@ -257,6 +294,23 @@ export interface EvidenceItem {
   associatedThreats: string[];
   summary: string;
   rawPayloadSample: string;
+  integrity_valid?: boolean;
+  legalHold?: boolean;
+  legalHoldReason?: string;
+  chainOfCustody?: Array<{
+    id: string;
+    orgId?: string;
+    evidenceId?: string;
+    action: string;
+    actor: string;
+    actorRole?: string;
+    previousCustodian?: string;
+    newCustodian?: string;
+    hashSha256?: string;
+    verificationPassed?: boolean;
+    notes?: string;
+    timestamp: string;
+  }>;
 }
 
 export interface EvidenceGraphNode {
@@ -276,10 +330,24 @@ export interface EvidenceGraphNode {
     | 'SOARAction'
     | 'Parcel'
     | 'Policy'
-    | 'ResearchDataset';
+    | 'ResearchDataset'
+    | 'host'
+    | 'user'
+    | 'src_ip'
+    | 'dst_ip'
+    | 'process'
+    | 'file'
+    | 'cve'
+    | 'mitre'
+    | 'incident'
+    | 'evidence';
+  entityType?: string;
+  entityKey?: string;
   severity?: Severity;
   riskScore?: number;
   trustScore?: number;
+  csql_pivot_query?: string;
+  metadata?: Record<string, unknown>;
   details?: Record<string, unknown>;
   x?: number;
   y?: number;
@@ -289,13 +357,17 @@ export interface EvidenceGraphLink {
   source: string;
   target: string;
   relationship: string;
-  supportingEvidenceIds: string[];
+  description?: string;
+  evidenceId?: string;
+  csql_pivot_query?: string;
+  supportingEvidenceIds?: string[];
   confidence: number;
 }
 
 export interface EvidenceGraphData {
   nodes: EvidenceGraphNode[];
   links: EvidenceGraphLink[];
+  edges?: EvidenceGraphLink[];
 }
 
 export interface MITRETechnique {
@@ -366,7 +438,15 @@ export interface SOARWorkflowStep {
 export interface SOARActionRequest {
   id: string;
   title: string;
-  actionType: 'ISOLATE_ENDPOINT' | 'REVOKE_USER_SESSION' | 'BLOCK_IP_FIREWALL' | 'QUARANTINE_FILE' | 'ROLLBACK_CONFIG';
+  actionType:
+    | 'ISOLATE_ENDPOINT'
+    | 'REVOKE_USER_SESSION'
+    | 'BLOCK_IP_FIREWALL'
+    | 'BLOCK_IP'
+    | 'QUARANTINE_FILE'
+    | 'ROLLBACK_CONFIG'
+    | 'RESTART_AGENT'
+    | 'RUN_FIM_SCAN';
   targetEntity: string;
   targetType: 'ENDPOINT' | 'USER' | 'NETWORK' | 'FILE';
   incidentId: string;
@@ -382,12 +462,31 @@ export interface SOARActionRequest {
     description: string;
     affectedServices: string[];
   };
-  approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'EXECUTED' | 'VERIFIED';
+  approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'EXECUTED' | 'VERIFIED' | 'ROLLED_BACK';
   requestedAt: string;
   approvedBy?: string;
   executedAt?: string;
   verificationDetails?: string;
   auditHash?: string;
+  command?: string;
+  arguments?: string[];
+  targetAgentIds?: string[];
+  dispatchMode?: string;
+  expectedRollback?: string;
+  ttlSeconds?: number;
+  engine_connected?: boolean;
+  engine_error?: string | null;
+  activeResponse?: {
+    command?: string;
+    arguments?: string[];
+    targetAgentIds?: string[];
+    response?: Record<string, unknown>;
+    [k: string]: unknown;
+  };
+  rollbackMetadata?: Record<string, unknown>;
+  rollbackDetails?: string;
+  rolledBackBy?: string;
+  rolledBackAt?: string;
 }
 
 export interface Playbook {
@@ -443,7 +542,9 @@ export interface AuditEntry {
   entityId: string;
   evidenceId: string;
   hashSha256: string;
-  status: 'VERIFIED' | 'TAMPERED_CHECK_PASSED';
+  prevHashSha256?: string;
+  status: 'VERIFIED' | 'TAMPERED_CHECK_PASSED' | 'TAMPERED';
+  chainValid?: boolean;
   metadata?: Record<string, unknown>;
 }
 
@@ -476,13 +577,21 @@ export interface DashboardMetrics {
   totalEvents: number;
   openIncidents: number;
   criticalIncidents: number;
+  openIncidentsBySeverity?: Record<string, number>;
   criticalAlerts: number;
   monitoredAssets: number;
   healthyAssets?: number;
+  onlineForwarders?: number;
+  offlineForwarders?: number;
+  totalForwarders?: number;
   eventsPerSecond: number;
   averageEvidenceTrust: number;
   activeThreatActors: number;
   pendingApprovals: number;
+  topTriggeredRules?: Array<{ rule: string; count: number }>;
+  topTargetedHosts?: Array<{ host: string; count: number }>;
+  topTargetedUsers?: Array<{ user: string; count: number }>;
+  mitreCoveredTechniquesCount?: number;
 }
 
 export type WSConnectionStatus = 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'OFFLINE';

@@ -1,15 +1,20 @@
-import React, { useState, useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { evidenceApi } from '../../services/api/evidence';
-import { EvidenceGraphNode, EvidenceGraphLink } from '../../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useQuery, useMutation } from '@tanstack/react-query';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  dfirApi,
+  AttackGraphNode,
+  AttackGraphEdge,
+  AttackGraphTimelineEvent,
+} from '../../services/api/dfir';
+import { incidentsApi } from '../../services/api/incidents';
 import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { Button } from '../../components/ui/Button';
-import { LoadingSpinner } from '../../components/ui/LoadingStates';
+import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
+import { formatTimestamp } from '../../utils/formatters';
 import {
   Share2,
-  Filter,
   RefreshCw,
   Search,
   Server,
@@ -23,81 +28,344 @@ import {
   Sparkles,
   Zap,
   Lock,
-  ExternalLink,
-  Layers,
+  Terminal,
+  FileCode2,
+  GitBranch,
+  Clock,
+  AlertTriangle,
+  WifiOff,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
-export const EvidenceGraphPage: React.FC = () => {
-  const { data: graphData, isLoading, refetch } = useQuery({
-    queryKey: ['evidence-graph-data'],
-    queryFn: evidenceApi.getEvidenceGraph,
+type PositionedNode = AttackGraphNode & { x: number; y: number };
+
+const normalizeEntityType = (rawType?: string): string => {
+  const t = (rawType || 'unknown').trim();
+  const lower = t.toLowerCase();
+  switch (lower) {
+    case 'asset':
+    case 'host':
+      return 'host';
+    case 'user':
+      return 'user';
+    case 'ip':
+    case 'src_ip':
+      return 'src_ip';
+    case 'dst_ip':
+      return 'dst_ip';
+    case 'process':
+      return 'process';
+    case 'file':
+      return 'file';
+    case 'cve':
+      return 'cve';
+    case 'mitre':
+      return 'mitre';
+    case 'incident':
+      return 'incident';
+    case 'evidence':
+      return 'evidence';
+    case 'threat':
+      return 'threat';
+    case 'aidecision':
+      return 'aidecision';
+    case 'soaraction':
+      return 'soaraction';
+    case 'policy':
+      return 'policy';
+    default:
+      return lower;
+  }
+};
+
+const COLUMN_X_BY_TYPE: Record<string, number> = {
+  src_ip: 95,
+  dst_ip: 145,
+  threat: 95,
+  user: 260,
+  host: 315,
+  process: 485,
+  file: 525,
+  cve: 485,
+  evidence: 525,
+  incident: 685,
+  mitre: 715,
+  aidecision: 845,
+  soaraction: 845,
+  policy: 845,
+};
+
+const computeDeterministicPositions = (nodes: AttackGraphNode[]): PositionedNode[] => {
+  const buckets = new Map<number, AttackGraphNode[]>();
+
+  nodes.forEach((node) => {
+    const norm = normalizeEntityType(node.entityType || node.type);
+    const colX = COLUMN_X_BY_TYPE[norm] ?? 485;
+    const bucketKey = Math.round(colX / 160);
+    const existing = buckets.get(bucketKey) || [];
+    existing.push(node);
+    buckets.set(bucketKey, existing);
   });
 
-  const [selectedNode, setSelectedNode] = useState<EvidenceGraphNode | null>(null);
-  const [selectedLink, setSelectedLink] = useState<EvidenceGraphLink | null>(null);
+  const positioned = new Map<string, { x: number; y: number }>();
+  const minY = 56;
+  const maxY = 418;
+
+  buckets.forEach((bucketNodes) => {
+    const sorted = [...bucketNodes].sort((a, b) => a.id.localeCompare(b.id));
+    const count = sorted.length;
+    sorted.forEach((node, idx) => {
+      const norm = normalizeEntityType(node.entityType || node.type);
+      const baseX = COLUMN_X_BY_TYPE[norm] ?? 485;
+      const staggerX = count > 4 ? (idx % 2 === 0 ? -18 : 18) : 0;
+      const y =
+        count === 1
+          ? 235
+          : Math.round(minY + (idx * (maxY - minY)) / Math.max(1, count - 1));
+      positioned.set(node.id, { x: baseX + staggerX, y });
+    });
+  });
+
+  return nodes.map((node) => {
+    const coords = positioned.get(node.id) || { x: 460, y: 235 };
+    return {
+      ...node,
+      x: coords.x,
+      y: coords.y,
+    };
+  });
+};
+
+const buildFallbackCsqlPivot = (node: AttackGraphNode): string => {
+  if (node.csql_pivot_query && node.csql_pivot_query.trim()) {
+    return node.csql_pivot_query;
+  }
+  const key = node.entityKey || node.label || node.id;
+  const safeKey = key.replace(/"/g, '\\"');
+  const norm = normalizeEntityType(node.entityType || node.type);
+  switch (norm) {
+    case 'src_ip':
+      return `src_ip = "${safeKey}"`;
+    case 'dst_ip':
+      return `dst_ip = "${safeKey}"`;
+    case 'host':
+      return `host = "${safeKey}"`;
+    case 'user':
+      return `user = "${safeKey}"`;
+    case 'process':
+      return `process = "${safeKey}"`;
+    case 'file':
+      return `file.path = "${safeKey}"`;
+    case 'mitre':
+      return `rule.mitre.id = "${safeKey}"`;
+    case 'cve':
+      return `vulnerability.cve = "${safeKey}"`;
+    default:
+      return `"${safeKey}"`;
+  }
+};
+
+const computeStartTimeIso = (rangeKey: string): string | undefined => {
+  const now = Date.now();
+  switch (rangeKey) {
+    case '1h':
+      return new Date(now - 60 * 60 * 1000).toISOString();
+    case '24h':
+      return new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    case '7d':
+      return new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+    default:
+      return undefined;
+  }
+};
+
+const TYPE_FILTER_OPTIONS = [
+  { id: 'all', label: 'All Entities' },
+  { id: 'host', label: 'Host' },
+  { id: 'user', label: 'User' },
+  { id: 'src_ip', label: 'Src IP' },
+  { id: 'dst_ip', label: 'Dst IP' },
+  { id: 'process', label: 'Process' },
+  { id: 'file', label: 'File' },
+  { id: 'cve', label: 'CVE' },
+  { id: 'mitre', label: 'MITRE' },
+  { id: 'incident', label: 'Incident' },
+  { id: 'evidence', label: 'Evidence' },
+];
+
+export const EvidenceGraphPage: React.FC = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialIncidentId = searchParams.get('incidentId') || '';
+  const initialCaseId = searchParams.get('caseId') || '';
+
+  const [incidentFilter, setIncidentFilter] = useState<string>(initialIncidentId);
+  const [caseFilter, setCaseFilter] = useState<string>(initialCaseId);
+  const [severityFilter, setSeverityFilter] = useState<string>('all');
+  const [timeRange, setTimeRange] = useState<string>('24h');
+  const [includeLive, setIncludeLive] = useState<boolean>(true);
   const [activeTypeFilter, setActiveTypeFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [zoomLevel, setZoomLevel] = useState<number>(1);
 
-  const nodeTypes = [
-    'all',
-    'Asset',
-    'User',
-    'IP',
-    'Incident',
-    'CVE',
-    'Threat',
-    'Evidence',
-    'MITRE',
-    'AIDecision',
-    'SOARAction',
-    'Policy',
-  ];
+  const [selectedNode, setSelectedNode] = useState<AttackGraphNode | null>(null);
+  const [selectedLink, setSelectedLink] = useState<AttackGraphEdge | null>(null);
+  const [expandedNodes, setExpandedNodes] = useState<AttackGraphNode[]>([]);
+  const [expandedEdges, setExpandedEdges] = useState<AttackGraphEdge[]>([]);
+  const [expandedTimeline, setExpandedTimeline] = useState<AttackGraphTimelineEvent[]>([]);
+  const [expandNotice, setExpandNotice] = useState<string | null>(null);
 
-  // Preset fixed coordinates for structured graph layout
-  const layoutNodes = useMemo(() => {
-    if (!graphData) return [];
+  useEffect(() => {
+    const paramIncident = searchParams.get('incidentId') || '';
+    const paramCase = searchParams.get('caseId') || '';
+    if (paramIncident !== incidentFilter) setIncidentFilter(paramIncident);
+    if (paramCase !== caseFilter) setCaseFilter(paramCase);
+  }, [searchParams]);
 
-    const positions: Record<string, { x: number; y: number }> = {
-      'IP-198-51-100-24': { x: 80, y: 120 },
-      'THR-001': { x: 80, y: 280 },
-      'AST-001': { x: 260, y: 120 },
-      'CVE-2024-38077': { x: 260, y: 20 },
-      'USR-003': { x: 260, y: 380 },
-      'AST-002': { x: 440, y: 380 },
-      'INC-00124': { x: 440, y: 180 },
-      'EV-10234': { x: 260, y: 260 },
-      'EV-10235': { x: 170, y: 200 },
-      'EV-10241': { x: 440, y: 290 },
-      'EV-10242': { x: 260, y: 320 },
-      'T1059.001': { x: 620, y: 330 },
-      'T1071.001': { x: 620, y: 250 },
-      'AI-DEC-01': { x: 620, y: 160 },
-      'SOAR-ACT-001': { x: 780, y: 160 },
-      'POL-IR-004': { x: 780, y: 270 },
-      'USR-001': { x: 780, y: 50 },
-    };
+  const startTimeIso = useMemo(() => computeStartTimeIso(timeRange), [timeRange]);
 
-    return graphData.nodes.map((node) => ({
-      ...node,
-      x: positions[node.id]?.x || Math.random() * 600 + 100,
-      y: positions[node.id]?.y || Math.random() * 300 + 50,
-    }));
-  }, [graphData]);
+  const { data: incidentsList } = useQuery({
+    queryKey: ['incidents-list-for-graph'],
+    queryFn: incidentsApi.getIncidents,
+    retry: false,
+  });
 
-  // Filter nodes & links
+  const {
+    data: graphData,
+    isLoading,
+    isFetching,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
+    queryKey: [
+      'dfir-attack-graph',
+      incidentFilter,
+      caseFilter,
+      severityFilter,
+      timeRange,
+      includeLive,
+    ],
+    queryFn: () =>
+      dfirApi.getAttackGraph({
+        incidentId: incidentFilter || undefined,
+        caseId: caseFilter || undefined,
+        severity: severityFilter === 'all' ? undefined : severityFilter,
+        startTime: startTimeIso,
+        includeLive,
+      }),
+    retry: false,
+  });
+
+  useEffect(() => {
+    setExpandedNodes([]);
+    setExpandedEdges([]);
+    setExpandedTimeline([]);
+    setExpandNotice(null);
+    setSelectedNode(null);
+    setSelectedLink(null);
+  }, [incidentFilter, caseFilter, severityFilter, timeRange, includeLive]);
+
+  const expandMutation = useMutation({
+    mutationFn: (node: AttackGraphNode) =>
+      dfirApi.expandAttackGraph({
+        nodeId: node.id,
+        entityType: node.entityType || node.type,
+        entityValue: node.entityKey || node.label,
+        severity: severityFilter === 'all' ? undefined : severityFilter,
+        startTime: startTimeIso,
+      }),
+    onSuccess: (res) => {
+      setExpandedNodes((prev) => {
+        const map = new Map<string, AttackGraphNode>();
+        prev.forEach((n) => map.set(n.id, n));
+        (res.nodes || []).forEach((n) => map.set(n.id, n));
+        return Array.from(map.values());
+      });
+      setExpandedEdges((prev) => {
+        const seen = new Set(prev.map((e) => `${e.source}->${e.target}:${e.relationship}`));
+        const merged = [...prev];
+        (res.edges || res.links || []).forEach((e) => {
+          const sig = `${e.source}->${e.target}:${e.relationship}`;
+          if (!seen.has(sig)) {
+            seen.add(sig);
+            merged.push(e);
+          }
+        });
+        return merged;
+      });
+      setExpandedTimeline((prev) => {
+        const seen = new Set(prev.map((t) => `${t.timestamp}:${t.source}:${t.target}:${t.relationship}`));
+        const merged = [...prev];
+        (res.timeline || []).forEach((t) => {
+          const sig = `${t.timestamp}:${t.source}:${t.target}:${t.relationship}`;
+          if (!seen.has(sig)) {
+            seen.add(sig);
+            merged.push(t);
+          }
+        });
+        return merged;
+      });
+      setExpandNotice(
+        `Expanded ${res.nodeCount} related nodes & ${res.edgeCount} edges from ${res.rootNodeId}`
+      );
+    },
+  });
+
+  const mergedNodes = useMemo(() => {
+    const map = new Map<string, AttackGraphNode>();
+    (graphData?.nodes || []).forEach((n) => map.set(n.id, n));
+    expandedNodes.forEach((n) => {
+      if (!map.has(n.id)) map.set(n.id, n);
+    });
+    return Array.from(map.values());
+  }, [graphData, expandedNodes]);
+
+  const mergedEdges = useMemo(() => {
+    const base = graphData?.edges || graphData?.links || [];
+    const seen = new Set<string>();
+    const combined: AttackGraphEdge[] = [];
+    [...base, ...expandedEdges].forEach((e) => {
+      const sig = `${e.source}->${e.target}:${e.relationship}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        combined.push(e);
+      }
+    });
+    return combined;
+  }, [graphData, expandedEdges]);
+
+  const mergedTimeline = useMemo(() => {
+    const base = graphData?.timeline || [];
+    const seen = new Set<string>();
+    const combined: AttackGraphTimelineEvent[] = [];
+    [...base, ...expandedTimeline].forEach((t) => {
+      const sig = `${t.timestamp}:${t.source}:${t.target}:${t.relationship}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        combined.push(t);
+      }
+    });
+    return combined.sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+  }, [graphData, expandedTimeline]);
+
+  const layoutNodes = useMemo(
+    () => computeDeterministicPositions(mergedNodes),
+    [mergedNodes]
+  );
+
   const visibleNodes = useMemo(() => {
     return layoutNodes.filter((node) => {
-      if (activeTypeFilter !== 'all' && node.type !== activeTypeFilter) return false;
+      const normType = normalizeEntityType(node.entityType || node.type);
+      if (activeTypeFilter !== 'all' && normType !== activeTypeFilter) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         return (
           node.label.toLowerCase().includes(q) ||
           (node.subLabel && node.subLabel.toLowerCase().includes(q)) ||
-          node.type.toLowerCase().includes(q)
+          (node.entityKey && node.entityKey.toLowerCase().includes(q)) ||
+          normType.includes(q)
         );
       }
       return true;
@@ -107,72 +375,90 @@ export const EvidenceGraphPage: React.FC = () => {
   const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
 
   const visibleLinks = useMemo(() => {
-    if (!graphData) return [];
-    return graphData.links.filter(
+    return mergedEdges.filter(
       (l) => visibleNodeIds.has(l.source) && visibleNodeIds.has(l.target)
     );
-  }, [graphData, visibleNodeIds]);
+  }, [mergedEdges, visibleNodeIds]);
 
-  const getNodeColor = (type: EvidenceGraphNode['type']) => {
-    switch (type) {
-      case 'Incident':
-        return '#ef4444'; // Red
-      case 'Asset':
-        return '#06b6d4'; // Cyan
-      case 'Evidence':
-        return '#10b981'; // Emerald
-      case 'Threat':
-        return '#f97316'; // Orange
-      case 'MITRE':
-        return '#818cf8'; // Indigo
-      case 'AIDecision':
-        return '#a855f7'; // Purple
-      case 'SOARAction':
-        return '#eab308'; // Amber
-      case 'User':
-        return '#38bdf8'; // Sky
-      case 'IP':
-        return '#f43f5e'; // Rose
-      case 'CVE':
-        return '#fb923c'; // Orange
-      case 'Policy':
-        return '#64748b'; // Slate
+  const getNodeColor = (rawType: string) => {
+    switch (normalizeEntityType(rawType)) {
+      case 'incident':
+        return '#ef4444';
+      case 'host':
+        return '#06b6d4';
+      case 'evidence':
+        return '#10b981';
+      case 'threat':
+        return '#f97316';
+      case 'mitre':
+        return '#818cf8';
+      case 'aidecision':
+        return '#a855f7';
+      case 'soaraction':
+        return '#eab308';
+      case 'user':
+        return '#38bdf8';
+      case 'src_ip':
+        return '#f43f5e';
+      case 'dst_ip':
+        return '#fb7185';
+      case 'process':
+        return '#c084fc';
+      case 'file':
+        return '#34d399';
+      case 'cve':
+        return '#fb923c';
+      case 'policy':
+        return '#64748b';
       default:
         return '#94a3b8';
     }
   };
 
-  const getNodeIcon = (type: EvidenceGraphNode['type']) => {
-    switch (type) {
-      case 'Asset':
-        return <Server className="w-3 h-3" />;
-      case 'User':
-        return <User className="w-3 h-3" />;
-      case 'IP':
-        return <Radio className="w-3 h-3" />;
-      case 'Incident':
-        return <Flame className="w-3 h-3" />;
-      case 'CVE':
-        return <Bug className="w-3 h-3" />;
-      case 'Threat':
-        return <Globe2 className="w-3 h-3" />;
-      case 'Evidence':
-        return <FileCheck2 className="w-3 h-3" />;
-      case 'MITRE':
-        return <Crosshair className="w-3 h-3" />;
-      case 'AIDecision':
-        return <Sparkles className="w-3 h-3" />;
-      case 'SOARAction':
-        return <Zap className="w-3 h-3" />;
-      case 'Policy':
-        return <Lock className="w-3 h-3" />;
+  const getNodeIcon = (rawType: string) => {
+    switch (normalizeEntityType(rawType)) {
+      case 'host':
+        return <Server className="w-3.5 h-3.5" />;
+      case 'user':
+        return <User className="w-3.5 h-3.5" />;
+      case 'src_ip':
+      case 'dst_ip':
+        return <Radio className="w-3.5 h-3.5" />;
+      case 'process':
+        return <Terminal className="w-3.5 h-3.5" />;
+      case 'file':
+        return <FileCode2 className="w-3.5 h-3.5" />;
+      case 'incident':
+        return <Flame className="w-3.5 h-3.5" />;
+      case 'cve':
+        return <Bug className="w-3.5 h-3.5" />;
+      case 'threat':
+        return <Globe2 className="w-3.5 h-3.5" />;
+      case 'evidence':
+        return <FileCheck2 className="w-3.5 h-3.5" />;
+      case 'mitre':
+        return <Crosshair className="w-3.5 h-3.5" />;
+      case 'aidecision':
+        return <Sparkles className="w-3.5 h-3.5" />;
+      case 'soaraction':
+        return <Zap className="w-3.5 h-3.5" />;
+      case 'policy':
+        return <Lock className="w-3.5 h-3.5" />;
       default:
-        return <Share2 className="w-3 h-3" />;
+        return <Share2 className="w-3.5 h-3.5" />;
     }
   };
 
+  const handleIncidentSelection = (nextId: string) => {
+    setIncidentFilter(nextId);
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextId) nextParams.set('incidentId', nextId);
+    else nextParams.delete('incidentId');
+    setSearchParams(nextParams, { replace: true });
+  };
+
   return (
-    <div className="space-y-4 flex flex-col h-[calc(100vh-6.5rem)]">
+    <div className="space-y-4 flex flex-col min-h-[calc(100vh-6.5rem)]">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0c121e] border border-[#1f2d47] p-3.5 rounded-lg">
         <div className="flex items-center gap-3">
@@ -180,25 +466,39 @@ export const EvidenceGraphPage: React.FC = () => {
             <Share2 className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm font-bold font-mono text-slate-100 uppercase tracking-wide">
-                INTERACTIVE EVIDENCE RELATIONSHIP GRAPH
+                INTERACTIVE ATTACK & EVIDENCE GRAPH
               </h1>
-              <span className="text-[10px] font-mono px-1.5 py-0.2 bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 rounded font-semibold">
-                CROSS-SOURCE LINK ANALYSIS
+              <span className="text-[10px] font-mono px-1.5 py-0.5 bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 rounded font-semibold">
+                {mergedNodes.length} NODES · {mergedEdges.length} EDGES
               </span>
+              {incidentFilter && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 bg-red-950/60 border border-red-800/80 text-red-300 rounded font-semibold">
+                  SCOPED: {incidentFilter}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Multi-entity graph linking compromised endpoints, attacker infrastructure, MITRE techniques, and SOAR containment rules.
+              Live DFIR correlation linking attacker infrastructure, compromised hosts, processes, files, CVEs, MITRE tactics, and evidence chain.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => setZoomLevel((z) => Math.min(1.5, z + 0.1))}
+            onClick={() => refetch()}
+            isLoading={isFetching}
+            leftIcon={<RefreshCw className="w-3 h-3" />}
+          >
+            Refresh Graph
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => setZoomLevel((z) => Math.min(1.5, Number((z + 0.1).toFixed(2))))}
             leftIcon={<ZoomIn className="w-3 h-3" />}
           >
             Zoom In
@@ -206,7 +506,7 @@ export const EvidenceGraphPage: React.FC = () => {
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => setZoomLevel((z) => Math.max(0.7, z - 0.1))}
+            onClick={() => setZoomLevel((z) => Math.max(0.7, Number((z - 0.1).toFixed(2))))}
             leftIcon={<ZoomOut className="w-3 h-3" />}
           >
             Zoom Out
@@ -218,6 +518,12 @@ export const EvidenceGraphPage: React.FC = () => {
               setZoomLevel(1);
               setSelectedNode(null);
               setSelectedLink(null);
+              setActiveTypeFilter('all');
+              setSearchQuery('');
+              setExpandedNodes([]);
+              setExpandedEdges([]);
+              setExpandedTimeline([]);
+              setExpandNotice(null);
             }}
           >
             Reset
@@ -225,49 +531,176 @@ export const EvidenceGraphPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Filter Pills Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#080d17] border border-[#182235] p-2.5 rounded-lg font-mono text-xs">
-        <div className="flex items-center gap-2 flex-1 max-w-xs bg-[#0c1220] border border-[#1f2d47] px-2 py-1 rounded">
-          <Search className="w-3 h-3 text-slate-500" />
-          <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search graph nodes..."
-            className="w-full bg-transparent text-xs text-slate-200 focus:outline-none placeholder-slate-500"
-          />
+      {/* Live Engine / Indexer Connectivity Warnings */}
+      {isError && (
+        <div className="p-3 bg-red-950/60 border border-red-800/80 rounded-lg font-mono text-xs text-red-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 flex-shrink-0" />
+            <span>
+              <strong>Attack Graph API Failed:</strong>{' '}
+              {String((error as any)?.response?.data?.detail || (error as any)?.message || 'Unable to fetch /dfir/graph')}
+            </span>
+          </div>
+          <Button variant="secondary" size="xs" onClick={() => refetch()}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {graphData && (!graphData.engine_connected || !graphData.indexer_connected) && (
+        <div className="p-3 bg-amber-950/50 border border-amber-800/80 rounded-lg font-mono text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <WifiOff className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              {!graphData.indexer_connected && (
+                <div>
+                  <strong>CyberShark Indexer Offline:</strong>{' '}
+                  {graphData.indexer_error || 'Live alert correlation overlay unavailable; displaying stored PostgreSQL graph entities only.'}
+                </div>
+              )}
+              {!graphData.engine_connected && (
+                <div>
+                  <strong>CyberShark Engine Offline:</strong>{' '}
+                  {graphData.engine_error || 'Live endpoint enrichment unavailable.'}
+                </div>
+              )}
+            </div>
+          </div>
+          <Button variant="secondary" size="xs" onClick={() => refetch()} leftIcon={<RefreshCw className="w-3 h-3" />}>
+            Retry Live Sync
+          </Button>
+        </div>
+      )}
+
+      {/* Filter & Scope Controls */}
+      <div className="space-y-2.5 bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 flex-1 min-w-[200px] max-w-xs bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded">
+            <Search className="w-3.5 h-3.5 text-slate-500" />
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search host, IP, user, MITRE, CVE..."
+              className="w-full bg-transparent text-xs text-slate-200 focus:outline-none placeholder-slate-500"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500 text-[11px]">Incident:</span>
+            <select
+              value={incidentFilter}
+              onChange={(e) => handleIncidentSelection(e.target.value)}
+              className="bg-[#121b2f] border border-[#1f2d47] text-xs text-slate-200 px-2 py-1.5 rounded focus:outline-none max-w-[220px]"
+            >
+              <option value="">All Correlated Incidents</option>
+              {(incidentsList || []).map((inc) => (
+                <option key={inc.id} value={inc.id}>
+                  {inc.id} — {inc.title.slice(0, 34)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500 text-[11px]">Severity:</span>
+            <select
+              value={severityFilter}
+              onChange={(e) => setSeverityFilter(e.target.value)}
+              className="bg-[#121b2f] border border-[#1f2d47] text-xs text-slate-200 px-2 py-1.5 rounded focus:outline-none"
+            >
+              <option value="all">All Severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500 text-[11px]">Window:</span>
+            {(['1h', '24h', '7d', 'all'] as const).map((win) => (
+              <button
+                key={win}
+                onClick={() => setTimeRange(win)}
+                className={cn(
+                  'px-2 py-1 rounded text-[11px] transition-colors',
+                  timeRange === win
+                    ? 'bg-cyan-600 text-white font-bold'
+                    : 'bg-[#121b2f] text-slate-400 hover:text-slate-200'
+                )}
+              >
+                {win.toUpperCase()}
+              </button>
+            ))}
+          </div>
+
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer ml-auto">
+            <input
+              type="checkbox"
+              checked={includeLive}
+              onChange={(e) => setIncludeLive(e.target.checked)}
+              className="rounded border-[#2a3b5c] bg-[#0c1220] text-cyan-500 focus:ring-0"
+            />
+            <span>Live Indexer Alerts</span>
+          </label>
         </div>
 
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
-          {nodeTypes.map((t) => (
+        {/* Entity Type Pills */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-[#141f33]">
+          {TYPE_FILTER_OPTIONS.map((t) => (
             <button
-              key={t}
-              onClick={() => setActiveTypeFilter(t)}
+              key={t.id}
+              onClick={() => setActiveTypeFilter(t.id)}
               className={cn(
-                'px-2 py-0.5 rounded text-[11px] whitespace-nowrap transition-colors',
-                activeTypeFilter === t
+                'px-2.5 py-0.5 rounded text-[11px] whitespace-nowrap transition-colors',
+                activeTypeFilter === t.id
                   ? 'bg-cyan-600 text-white font-bold'
                   : 'bg-[#121b2f] text-slate-400 hover:text-slate-200'
               )}
             >
-              {t === 'all' ? 'All Entities' : t}
+              {t.label}
             </button>
           ))}
         </div>
       </div>
 
       {/* Main Canvas & Inspection Drawer */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-4 overflow-hidden">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-4 min-h-[460px]">
         {/* Graph Canvas Container (3 Cols) */}
         <div className="lg:col-span-3 bg-[#0a0f1d] border border-[#1f2d47] rounded-lg overflow-hidden relative flex items-center justify-center p-4">
           {isLoading ? (
-            <LoadingSpinner size="lg" text="Rendering entity relationships..." />
+            <LoadingSpinner size="lg" text="Correlating live attack graph entities..." />
+          ) : visibleNodes.length === 0 ? (
+            <EmptyState
+              title="No Attack Graph Entities Matched"
+              description={
+                incidentFilter || severityFilter !== 'all' || activeTypeFilter !== 'all' || searchQuery
+                  ? 'Try broadening the time window, clearing node filters, or running live alert correlation.'
+                  : 'Run Correlate Live Alerts from Incidents or ingest security alerts to build the kill-chain graph.'
+              }
+              action={
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => {
+                    setIncidentFilter('');
+                    setSeverityFilter('all');
+                    setActiveTypeFilter('all');
+                    setSearchQuery('');
+                    setTimeRange('all');
+                    setSearchParams({}, { replace: true });
+                  }}
+                >
+                  Reset Filters
+                </Button>
+              }
+            />
           ) : (
             <svg
-              className="w-full h-full min-h-[460px]"
-              viewBox="0 0 900 480"
+              className="w-full h-full min-h-[450px]"
+              viewBox="0 0 920 480"
               style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center center' }}
             >
-              {/* Grid pattern background in SVG */}
               <defs>
                 <pattern id="graphGrid" width="30" height="30" patternUnits="userSpaceOnUse">
                   <path d="M 30 0 L 0 0 0 30" fill="none" stroke="#131e33" strokeWidth="0.8" />
@@ -276,14 +709,14 @@ export const EvidenceGraphPage: React.FC = () => {
                   id="arrowhead"
                   markerWidth="8"
                   markerHeight="6"
-                  refX="14"
+                  refX="18"
                   refY="3"
                   orient="auto"
                 >
-                  <polygon points="0 0, 8 3, 0 6" fill="#3b5280" />
+                  <polygon points="0 0, 8 3, 0 6" fill="#4f6d9e" />
                 </marker>
               </defs>
-              <rect width="900" height="480" fill="url(#graphGrid)" />
+              <rect width="920" height="480" fill="url(#graphGrid)" />
 
               {/* Render Links / Edges */}
               {visibleLinks.map((link, idx) => {
@@ -292,11 +725,13 @@ export const EvidenceGraphPage: React.FC = () => {
                 if (!sourceNode || !targetNode) return null;
 
                 const isLinkSelected =
-                  selectedLink?.source === link.source && selectedLink?.target === link.target;
+                  selectedLink?.source === link.source &&
+                  selectedLink?.target === link.target &&
+                  selectedLink?.relationship === link.relationship;
 
                 return (
                   <g
-                    key={idx}
+                    key={`${link.source}-${link.target}-${link.relationship}-${idx}`}
                     onClick={() => {
                       setSelectedLink(link);
                       setSelectedNode(null);
@@ -308,17 +743,16 @@ export const EvidenceGraphPage: React.FC = () => {
                       y1={sourceNode.y}
                       x2={targetNode.x}
                       y2={targetNode.y}
-                      stroke={isLinkSelected ? '#06b6d4' : '#223452'}
+                      stroke={isLinkSelected ? '#06b6d4' : '#283d61'}
                       strokeWidth={isLinkSelected ? 2.5 : 1.5}
-                      strokeDasharray={link.confidence < 95 ? '4 2' : 'none'}
+                      strokeDasharray={link.confidence < 85 ? '4 3' : 'none'}
                       markerEnd="url(#arrowhead)"
                       className="group-hover:stroke-cyan-400 transition-colors"
                     />
-                    {/* Relationship label on mid-point */}
                     <text
-                      x={(sourceNode.x! + targetNode.x!) / 2}
-                      y={(sourceNode.y! + targetNode.y!) / 2 - 4}
-                      fill={isLinkSelected ? '#38bdf8' : '#64748b'}
+                      x={(sourceNode.x + targetNode.x) / 2}
+                      y={(sourceNode.y + targetNode.y) / 2 - 5}
+                      fill={isLinkSelected ? '#38bdf8' : '#7a8da8'}
                       fontSize="9"
                       fontFamily="JetBrains Mono"
                       textAnchor="middle"
@@ -333,7 +767,10 @@ export const EvidenceGraphPage: React.FC = () => {
               {/* Render Nodes */}
               {visibleNodes.map((node) => {
                 const isSelected = selectedNode?.id === node.id;
-                const color = getNodeColor(node.type);
+                const nodeType = node.entityType || node.type;
+                const color = getNodeColor(nodeType);
+                const shortLabel =
+                  node.label.length > 22 ? `${node.label.slice(0, 20)}..` : node.label;
 
                 return (
                   <g
@@ -345,24 +782,27 @@ export const EvidenceGraphPage: React.FC = () => {
                     }}
                     className="cursor-pointer group"
                   >
-                    {/* Outer halo when selected */}
                     {isSelected && (
-                      <circle r="22" fill="none" stroke="#06b6d4" strokeWidth="2" opacity="0.8" className="animate-pulse" />
+                      <circle
+                        r="22"
+                        fill="none"
+                        stroke="#06b6d4"
+                        strokeWidth="2"
+                        opacity="0.85"
+                        className="animate-pulse"
+                      />
                     )}
 
-                    {/* Node base circle */}
                     <circle
                       r="16"
                       fill="#0c121e"
                       stroke={color}
-                      strokeWidth={isSelected ? 2.5 : 1.5}
+                      strokeWidth={isSelected ? 2.5 : 1.75}
                       className="group-hover:scale-110 transition-transform"
                     />
 
-                    {/* Inner color dot */}
                     <circle r="5" fill={color} />
 
-                    {/* Node Text Label */}
                     <text
                       y="26"
                       fill={isSelected ? '#38bdf8' : '#e2e8f0'}
@@ -372,59 +812,81 @@ export const EvidenceGraphPage: React.FC = () => {
                       textAnchor="middle"
                       className="select-none pointer-events-none"
                     >
-                      {node.label}
+                      {shortLabel}
                     </text>
 
-                    {/* Sub-label */}
-                    {node.subLabel && (
-                      <text
-                        y="36"
-                        fill="#64748b"
-                        fontSize="8"
-                        fontFamily="JetBrains Mono"
-                        textAnchor="middle"
-                        className="select-none pointer-events-none"
-                      >
-                        {node.subLabel}
-                      </text>
-                    )}
+                    <text
+                      y="37"
+                      fill="#64748b"
+                      fontSize="8"
+                      fontFamily="JetBrains Mono"
+                      textAnchor="middle"
+                      className="select-none pointer-events-none uppercase"
+                    >
+                      {node.subLabel || normalizeEntityType(nodeType)}
+                    </text>
                   </g>
                 );
               })}
             </svg>
           )}
 
-          {/* Quick Graph Instructions Overlay */}
+          {/* Graph Helper Overlay */}
           <div className="absolute bottom-3 left-3 px-2.5 py-1 bg-[#090e18]/90 border border-[#1f2d47] rounded text-[10px] font-mono text-slate-400">
-            Click any node or relationship line to inspect supporting evidence
+            Click any node to Expand Neighbors or Pivot to CSQL · Layered left-to-right kill-chain layout
           </div>
         </div>
 
         {/* Right Inspection Panel (1 Col) */}
         <div className="bg-[#0e1526] border border-[#1f2d47] rounded-lg p-4 font-mono text-xs overflow-y-auto space-y-4">
-          <div className="border-b border-[#182235] pb-2">
+          <div className="border-b border-[#182235] pb-2 flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
-              INSPECTION INSPECTOR
+              ENTITY INSPECTOR
             </h3>
+            {expandNotice && (
+              <span className="text-[10px] text-emerald-400">Expanded</span>
+            )}
           </div>
 
-          {/* Selected Node Inspector */}
+          {expandNotice && (
+            <div className="p-2 bg-emerald-950/40 border border-emerald-800/70 rounded text-[11px] text-emerald-300">
+              {expandNotice}
+            </div>
+          )}
+
+          {expandMutation.isError && (
+            <div className="p-2 bg-red-950/50 border border-red-800/80 rounded text-[11px] text-red-300">
+              Expansion failed:{' '}
+              {String((expandMutation.error as any)?.response?.data?.detail || (expandMutation.error as any)?.message || 'Request failed')}
+            </div>
+          )}
+
           {selectedNode ? (
-            <div className="space-y-3 animate-in fade-in duration-100">
-              <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-slate-500 uppercase">{selectedNode.type}</span>
-                  {selectedNode.severity && <SeverityBadge severity={selectedNode.severity} size="xs" />}
+            <div className="space-y-3">
+              <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] text-cyan-300 uppercase">
+                    {getNodeIcon(selectedNode.entityType || selectedNode.type)}
+                    {normalizeEntityType(selectedNode.entityType || selectedNode.type)}
+                  </span>
+                  {selectedNode.severity && (
+                    <SeverityBadge severity={selectedNode.severity} size="xs" />
+                  )}
                 </div>
-                <h4 className="text-sm font-bold text-cyan-300">{selectedNode.label}</h4>
+                <h4 className="text-sm font-bold text-slate-100 break-all">{selectedNode.label}</h4>
                 {selectedNode.subLabel && (
                   <p className="text-[11px] text-slate-400 font-sans">{selectedNode.subLabel}</p>
+                )}
+                {selectedNode.entityKey && (
+                  <div className="text-[10px] text-slate-500 break-all">
+                    Key: <span className="text-slate-300">{selectedNode.entityKey}</span>
+                  </div>
                 )}
               </div>
 
               {selectedNode.riskScore !== undefined && (
                 <div className="flex justify-between bg-[#080d17] p-2 rounded border border-[#182235]">
-                  <span className="text-slate-400">Calculated Risk:</span>
+                  <span className="text-slate-400">Risk Score:</span>
                   <span className="text-red-400 font-bold">{selectedNode.riskScore}/100</span>
                 </div>
               )}
@@ -436,75 +898,179 @@ export const EvidenceGraphPage: React.FC = () => {
                 </div>
               )}
 
-              {/* Direct Link to Entity Page */}
-              <div className="pt-2">
-                {selectedNode.type === 'Asset' && (
+              {selectedNode.metadata && Object.keys(selectedNode.metadata).length > 0 && (
+                <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-1.5">
+                  <div className="text-[10px] text-slate-500 uppercase">Attributes</div>
+                  {Object.entries(selectedNode.metadata).slice(0, 8).map(([k, v]) => (
+                    <div key={k} className="flex justify-between gap-2 text-[11px]">
+                      <span className="text-slate-500 truncate">{k}:</span>
+                      <span className="text-slate-200 truncate text-right">{String(v)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Primary Graph Actions */}
+              <div className="space-y-2 pt-1">
+                <Button
+                  variant="primary"
+                  size="xs"
+                  className="w-full"
+                  onClick={() => expandMutation.mutate(selectedNode)}
+                  isLoading={expandMutation.isPending}
+                  leftIcon={<GitBranch className="w-3.5 h-3.5" />}
+                >
+                  Expand Neighbors
+                </Button>
+
+                <Link
+                  to={`/search?q=${encodeURIComponent(buildFallbackCsqlPivot(selectedNode))}`}
+                  className="w-full py-1.5 px-3 bg-cyan-950/60 hover:bg-cyan-600 text-cyan-200 hover:text-white border border-cyan-800/80 rounded text-center inline-flex items-center justify-center gap-1.5 transition-colors text-xs font-semibold"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>Pivot to CSQL →</span>
+                </Link>
+
+                {normalizeEntityType(selectedNode.entityType || selectedNode.type) === 'host' && (
                   <Link
-                    to={`/assets/${selectedNode.id}`}
-                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] hover:border-cyan-500 rounded text-center block transition-colors text-slate-200"
+                    to={`/assets/${selectedNode.entityKey || selectedNode.id}`}
+                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] rounded text-center block transition-colors text-slate-200"
                   >
                     Open Asset Record →
                   </Link>
                 )}
-                {selectedNode.type === 'Incident' && (
+                {normalizeEntityType(selectedNode.entityType || selectedNode.type) === 'incident' && (
                   <Link
-                    to={`/incidents/${selectedNode.id}`}
-                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] hover:border-cyan-500 rounded text-center block transition-colors text-slate-200"
+                    to={`/incidents/${selectedNode.entityKey || selectedNode.id}`}
+                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] rounded text-center block transition-colors text-slate-200"
                   >
                     Open Incident Workspace →
                   </Link>
                 )}
-                {selectedNode.type === 'Evidence' && (
+                {normalizeEntityType(selectedNode.entityType || selectedNode.type) === 'evidence' && (
                   <Link
-                    to={`/evidence/${selectedNode.id}`}
-                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] hover:border-cyan-500 rounded text-center block transition-colors text-slate-200"
+                    to={`/evidence/${selectedNode.entityKey || selectedNode.id}`}
+                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] rounded text-center block transition-colors text-slate-200"
                   >
-                    Inspect Trust Score →
-                  </Link>
-                )}
-                {selectedNode.type === 'SOARAction' && (
-                  <Link
-                    to="/ai-soar"
-                    className="w-full py-1.5 bg-[#16223b] hover:bg-cyan-600 hover:text-white border border-[#23334d] hover:border-cyan-500 rounded text-center block transition-colors text-slate-200"
-                  >
-                    Open SOAR Gate →
+                    Inspect Evidence Custody →
                   </Link>
                 )}
               </div>
             </div>
           ) : selectedLink ? (
-            /* Selected Link Inspector */
-            <div className="space-y-3 animate-in fade-in duration-100">
-              <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-1">
+            <div className="space-y-3">
+              <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-1.5">
                 <span className="text-[10px] text-slate-500 uppercase">Correlated Relationship</span>
-                <h4 className="text-xs font-bold text-cyan-300">
+                <h4 className="text-xs font-bold text-cyan-300 break-all">
                   {selectedLink.source} → {selectedLink.target}
                 </h4>
                 <div className="text-[11px] text-slate-300 font-sans">
-                  Type: <strong>{selectedLink.relationship}</strong>
+                  Relationship: <strong>{selectedLink.relationship}</strong>
                 </div>
+                {selectedLink.description && (
+                  <p className="text-[11px] text-slate-400 font-sans">{selectedLink.description}</p>
+                )}
                 <div className="text-[10px] text-slate-400">
-                  Correlation Confidence: <strong className="text-emerald-400">{selectedLink.confidence}%</strong>
+                  Confidence: <strong className="text-emerald-400">{selectedLink.confidence}%</strong>
                 </div>
               </div>
 
-              {selectedLink.supportingEvidenceIds.length > 0 && (
+              {(selectedLink.supportingEvidenceIds?.length || selectedLink.evidenceId) && (
                 <div className="space-y-2">
                   <span className="text-[10px] text-slate-400 uppercase block">Supporting Evidence</span>
                   <div className="flex flex-wrap gap-1.5">
-                    {selectedLink.supportingEvidenceIds.map((ev) => (
+                    {selectedLink.evidenceId && <AICitationBadge evidenceId={selectedLink.evidenceId} />}
+                    {(selectedLink.supportingEvidenceIds || []).map((ev) => (
                       <AICitationBadge key={ev} evidenceId={ev} />
                     ))}
                   </div>
                 </div>
               )}
+
+              {selectedLink.csql_pivot_query && (
+                <Link
+                  to={`/search?q=${encodeURIComponent(selectedLink.csql_pivot_query)}`}
+                  className="w-full py-1.5 px-3 bg-cyan-950/60 hover:bg-cyan-600 text-cyan-200 hover:text-white border border-cyan-800/80 rounded text-center inline-flex items-center justify-center gap-1.5 transition-colors text-xs font-semibold"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>Pivot Edge in CSQL →</span>
+                </Link>
+              )}
             </div>
           ) : (
-            <div className="text-slate-500 text-xs text-center py-10">
-              Select any graph entity or relationship edge to inspect forensic correlation and supporting evidence.
+            <div className="text-slate-500 text-xs text-center py-10 space-y-2">
+              <p>Select any graph node or relationship edge to inspect forensic attributes, expand 1-hop neighbors, or pivot directly to CSQL.</p>
             </div>
           )}
         </div>
+      </div>
+
+      {/* Chronological Kill-Chain Timeline Strip */}
+      <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 font-mono text-xs">
+            <Clock className="w-4 h-4 text-cyan-400" />
+            <h3 className="font-semibold text-slate-200 uppercase tracking-wider">
+              CHRONOLOGICAL KILL-CHAIN TIMELINE ({mergedTimeline.length})
+            </h3>
+          </div>
+          <span className="text-[11px] font-mono text-slate-500">
+            Click an event step to focus its graph entities or pivot into raw logs
+          </span>
+        </div>
+
+        {mergedTimeline.length === 0 ? (
+          <div className="text-xs font-mono text-slate-500 py-2">
+            No chronological attack edges recorded for the current filter scope.
+          </div>
+        ) : (
+          <div className="flex gap-2.5 overflow-x-auto pb-1">
+            {mergedTimeline.map((item, idx) => {
+              const targetNode = layoutNodes.find((n) => n.id === item.target) || layoutNodes.find((n) => n.id === item.source);
+              return (
+                <div
+                  key={`${item.timestamp}-${item.source}-${item.target}-${idx}`}
+                  onClick={() => {
+                    if (targetNode) {
+                      setSelectedNode(targetNode);
+                      setSelectedLink(null);
+                    }
+                  }}
+                  className="min-w-[260px] max-w-[300px] flex-shrink-0 p-2.5 bg-[#080d17] hover:bg-[#10182b] border border-[#182235] hover:border-cyan-700/80 rounded-lg cursor-pointer transition-colors space-y-1.5 font-mono"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="text-slate-400">{formatTimestamp(item.timestamp)}</span>
+                    {item.severity && <SeverityBadge severity={item.severity} size="xs" />}
+                  </div>
+                  <div className="text-[11px] font-semibold text-cyan-300 truncate">
+                    {item.sourceLabel || item.source} → {item.targetLabel || item.target}
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    {item.relationship}
+                    {item.description ? ` · ${item.description}` : ''}
+                  </div>
+                  <div className="flex items-center justify-between pt-0.5 text-[10px]">
+                    {item.evidenceId ? (
+                      <AICitationBadge evidenceId={item.evidenceId} />
+                    ) : (
+                      <span className="text-slate-600">Live Correlation</span>
+                    )}
+                    {item.csql_pivot_query && (
+                      <Link
+                        to={`/search?q=${encodeURIComponent(item.csql_pivot_query)}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-cyan-400 hover:underline inline-flex items-center gap-1"
+                      >
+                        <Terminal className="w-3 h-3" />
+                        CSQL
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,7 +1,6 @@
 """
-CyberShark Core PostgreSQL / SQLAlchemy Interface.
-Reuses the authoritative `backend.database.session` engine and provides
-explicit connectivity and schema readiness checks.
+Canonical Relational Database Health Helper for CyberShark Infrastructure.
+Reuses `backend.database.session` engine directly (PostgreSQL / SQLite).
 """
 
 import logging
@@ -26,7 +25,7 @@ def postgres_health_check() -> Dict[str, Any]:
             "status": "healthy",
         }
     except Exception as exc:
-        logger.warning("Database health check failed (%s): %s", dialect, exc)
+        logger.error("Database health check failed (%s): %s", dialect, exc)
         return {
             "connected": False,
             "dialect": dialect,

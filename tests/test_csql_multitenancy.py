@@ -144,7 +144,7 @@ def test_detection_engine_self_learning(admin_token):
     # Run Backtest
     res_bt = client.post(f"/api/v1/detection-engine/proposals/{fb['id']}/backtest", headers=headers)
     assert res_bt.status_code == 200
-    assert res_bt.json()["status"] == "BACKTEST_PASSED"
+    assert res_bt.json()["status"] == "BACKTEST_COMPLETED"
 
 def test_system_health_endpoint(admin_token):
     headers = {"Authorization": f"Bearer {admin_token}"}

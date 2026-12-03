@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from cybershark_forwarder.collectors.base import BaseCollector
-from cybershark_forwarder.severity import classify_windows_event_severity
+from cybershark_forwarder.severity import RAW_OS_LEVEL_LABELS, raw_os_level_to_severity
 
 # Windows Event Log API (wevtapi.dll) constants
 EVT_QUERY_CHANNEL_PATH = 0x1
@@ -534,13 +534,8 @@ class WindowsEventLogCollector(BaseCollector):
         else:
             ev_label = f"WinEvent {ev_id} ({provider})"
 
-        severity, sev_label, risk_score, confidence, sev_reason = classify_windows_event_severity(
-            channel=resolved_channel,
-            event_id=ev_id,
-            win_level=win_level,
-            fields=structured,
-            raw_text=summary_data,
-        )
+        raw_sev = raw_os_level_to_severity(win_level=win_level)
+        raw_label = RAW_OS_LEVEL_LABELS.get(raw_sev, "INFORMATIONAL")
 
         # Collision-free per-channel ID hash (prevents Microsoft-Windows-* collisions)
         chan_tag = hashlib.sha1(resolved_channel.encode("utf-8")).hexdigest()[:6].upper()
@@ -552,11 +547,9 @@ class WindowsEventLogCollector(BaseCollector):
             "telemetryKind": "event",
             "eventCategory": self._categorize_event(resolved_channel, ev_id),
             "eventType": ev_label,
-            "severity": severity,
-            "severityLabel": sev_label,
-            "riskScore": risk_score,
-            "confidence": confidence,
-            "severityReason": sev_reason,
+            "severity_raw": raw_sev,
+            "severity": raw_sev,
+            "severityLabel": raw_label,
             "win32Level": win_level,
             "host": computer or self.hostname,
             "channel": resolved_channel,
@@ -568,6 +561,30 @@ class WindowsEventLogCollector(BaseCollector):
         }
         event_payload.update(structured)
         return event_payload
+
+    def _get_latest_record_id(self, channel: str) -> Optional[int]:
+        """Probe latest EventRecordID on channel to detect log clears/rotations cleanly."""
+        wevt = self._wevtapi
+        if not wevt:
+            return None
+        h_q = wevt.EvtQuery(None, channel, "*", EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION)
+        if not h_q:
+            return None
+        try:
+            handle = (wintypes.HANDLE * 1)()
+            returned = wintypes.DWORD(0)
+            if not wevt.EvtNext(h_q, 1, handle, 500, 0, ctypes.byref(returned)) or returned.value < 1:
+                return None
+            try:
+                xml_str = self._render_event_xml(handle[0])
+                if not xml_str:
+                    return None
+                parsed = self._parse_event_xml(xml_str, channel)
+                return int(parsed["recordId"]) if parsed else None
+            finally:
+                wevt.EvtClose(handle[0])
+        finally:
+            wevt.EvtClose(h_q)
 
     def collect(self) -> List[Dict[str, Any]]:
         if os.name != "nt":
@@ -599,6 +616,15 @@ class WindowsEventLogCollector(BaseCollector):
 
             canonical_channel = discovered_low.get(channel.lower(), channel)
             last_rec_id = int(self.bookmarks.get(canonical_channel, self.bookmarks.get(channel, 0)))
+
+            if last_rec_id > 0:
+                latest_id = self._get_latest_record_id(canonical_channel)
+                if latest_id is not None and latest_id < last_rec_id:
+                    # Event log cleared or wrapped: reset stale bookmark so collection resumes immediately
+                    last_rec_id = 0
+                    self.bookmarks[canonical_channel] = 0
+                    self._save_bookmarks()
+
             if last_rec_id > 0:
                 xpath = f"*[System[(EventRecordID>{last_rec_id})]]"
                 flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION

@@ -3,12 +3,13 @@ import json
 import uuid
 import hashlib
 from typing import Dict, List, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Response
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import InvestigationModel, IncidentModel, AlertModel, EvidenceModel, UserModel
 from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access
+from backend.engine import ai_inventory_report_service as inv_report_svc
 
 router = APIRouter(prefix="/investigations", tags=["Investigations"])
 
@@ -182,4 +183,158 @@ def export_investigation_package(
         content=json.dumps(package, indent=2),
         media_type="application/json",
         headers={"Content-Disposition": f"attachment; filename=investigation_{inv_id}_package.json"}
+    )
+
+
+class RequestInventoryReportBody(BaseModel):
+    required_level: Optional[str] = Field(default=None)
+    requiredLevel: Optional[str] = Field(default=None)
+    history_window_days: Optional[int] = Field(default=None)
+    historyWindowDays: Optional[int] = Field(default=None)
+    incident_id: Optional[str] = Field(default=None)
+    incidentId: Optional[str] = Field(default=None)
+    title: Optional[str] = Field(default=None)
+    allowance_note: Optional[str] = Field(default="")
+    allowanceNote: Optional[str] = Field(default=None)
+    allow_now: Optional[bool] = Field(default=None)
+    allowNow: Optional[bool] = Field(default=None)
+
+
+class AllowInventoryReportBody(BaseModel):
+    allowance_note: Optional[str] = Field(default="")
+    allowanceNote: Optional[str] = Field(default=None)
+
+
+class RejectInventoryReportBody(BaseModel):
+    reason: Optional[str] = Field(default="")
+    allowance_note: Optional[str] = Field(default=None)
+    allowanceNote: Optional[str] = Field(default=None)
+
+
+@router.get("/{investigation_id}/inventory-reports")
+def list_investigation_inventory_reports(
+    investigation_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    return inv_report_svc.list_inventory_reports(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+    )
+
+
+@router.post("/{investigation_id}/inventory-reports/request")
+async def request_investigation_inventory_report(
+    investigation_id: str,
+    req: RequestInventoryReportBody = RequestInventoryReportBody(),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    req_level = req.required_level or req.requiredLevel or "L2_ANALYST"
+    win_days = req.history_window_days if req.history_window_days is not None else (req.historyWindowDays or 30)
+    inc_id = req.incident_id or req.incidentId
+    note = req.allowanceNote if req.allowanceNote is not None else (req.allowance_note or "")
+    allow_now = bool(req.allow_now if req.allow_now is not None else (req.allowNow or False))
+
+    return await inv_report_svc.request_inventory_report(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+        current_user=current_user,
+        required_level=req_level,
+        incident_id=inc_id,
+        title=req.title,
+        history_window_days=win_days,
+        allowance_note=note,
+        allow_now=allow_now,
+    )
+
+
+@router.post("/{investigation_id}/inventory-reports/{report_id}/allow")
+async def allow_investigation_inventory_report(
+    investigation_id: str,
+    report_id: str,
+    req: Optional[AllowInventoryReportBody] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    note = ""
+    if req is not None:
+        note = req.allowanceNote if req.allowanceNote is not None else (req.allowance_note or "")
+    return await inv_report_svc.allow_and_generate_report(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+        report_id=report_id,
+        current_user=current_user,
+        allowance_note=note,
+    )
+
+
+@router.post("/{investigation_id}/inventory-reports/{report_id}/reject")
+def reject_investigation_inventory_report(
+    investigation_id: str,
+    report_id: str,
+    req: Optional[RejectInventoryReportBody] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    reason = ""
+    if req is not None:
+        reason = req.reason or req.allowanceNote or req.allowance_note or ""
+    return inv_report_svc.reject_inventory_report(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+        report_id=report_id,
+        current_user=current_user,
+        reason=reason,
+    )
+
+
+@router.get("/{investigation_id}/inventory-reports/{report_id}")
+def get_investigation_inventory_report(
+    investigation_id: str,
+    report_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    return inv_report_svc.get_inventory_report(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+        report_id=report_id,
+    )
+
+
+@router.get("/{investigation_id}/inventory-reports/{report_id}/export")
+def export_investigation_inventory_report(
+    investigation_id: str,
+    report_id: str,
+    format: str = Query("json"),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    content, media_type, filename, sha256_hex = inv_report_svc.render_report_export(
+        db=db,
+        tenant_id=tenant_id,
+        investigation_id=investigation_id,
+        report_id=report_id,
+        file_format=format,
+        current_user=current_user,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-CyberShark-Report-SHA256": sha256_hex,
+        },
     )

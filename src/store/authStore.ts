@@ -1,6 +1,13 @@
 import { create } from 'zustand';
 import { User, UserRole, Permission } from '../types';
 import { authApi } from '../services/api/auth';
+import {
+  clearSessionTokens,
+  getStoredAccessToken,
+  getStoredRefreshToken,
+  storeSessionTokens,
+} from '../services/api/client';
+import { socketService } from '../services/websocket/socketService';
 
 interface AuthState {
   user: User | null;
@@ -21,7 +28,7 @@ interface AuthState {
 }
 
 const initialToken = typeof window !== 'undefined'
-  ? sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token')
+  ? getStoredAccessToken() || getStoredRefreshToken()
   : null;
 
 export const useAuthStore = create<AuthState>((set, get) => ({
@@ -33,7 +40,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   clearError: () => set({ error: null }),
 
   initializeAuth: async () => {
-    const token = sessionStorage.getItem('cybershark_token') || localStorage.getItem('cybershark_token');
+    const token = getStoredAccessToken() || getStoredRefreshToken();
     if (!token) {
       set({ user: null, isAuthenticated: false, isLoading: false });
       return;
@@ -43,8 +50,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const user = await authApi.getCurrentUser();
       set({ user, isAuthenticated: !!user, isLoading: false });
     } catch {
-      sessionStorage.removeItem('cybershark_token');
-      localStorage.removeItem('cybershark_token');
+      clearSessionTokens();
       set({ user: null, isAuthenticated: false, isLoading: false });
     }
   },
@@ -59,8 +65,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         mfaCode,
         rememberDevice,
       });
-      if (session.token) {
-        sessionStorage.setItem('cybershark_token', session.token);
+      const accessTok = session.accessToken || session.token;
+      if (accessTok) {
+        storeSessionTokens(accessTok, session.refreshToken, Boolean(rememberDevice));
       }
       set({ user: session.user, isAuthenticated: true, isLoading: false, error: null });
     } catch (err: any) {
@@ -80,9 +87,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   logout: async () => {
     try {
       await authApi.logout();
+    } catch {
+      // Clear local session even if server logout call encounters network failure
     } finally {
-      sessionStorage.removeItem('cybershark_token');
-      localStorage.removeItem('cybershark_token');
+      clearSessionTokens();
+      socketService.disconnect();
       set({ user: null, isAuthenticated: false, error: null });
     }
   },
@@ -90,7 +99,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   hasPermission: (permission: Permission) => {
     const user = get().user;
     if (!user) return false;
-    if (user.role === 'SUPER_ADMIN') return true;
+    if (user.role === 'SUPER_ADMIN' || user.role === 'ORG_ADMIN') return true;
     return user.permissions?.includes(permission) || false;
   },
 

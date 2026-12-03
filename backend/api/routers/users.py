@@ -19,12 +19,16 @@ from backend.database.models import (
     UserRoleAssignmentModel,
 )
 from backend.api.deps import (
+    canonical_role,
+    get_current_tenant_id,
     get_current_user,
     require_permission,
     require_role,
     ROLE_PERMISSIONS,
     hash_password,
+    verify_tenant_access,
 )
+from backend.engine.audit_logger import log_audit_event
 
 router = APIRouter(tags=["User & RBAC Management"])
 
@@ -55,24 +59,36 @@ class CreateUserRequest(BaseModel):
     department: str = "Security Operations"
 
 @router.get("/users", dependencies=[Depends(require_permission("MANAGE_USERS"))])
-def list_users(db: Session = Depends(get_db)):
-    users = db.query(UserModel).all()
+def list_users(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    if canonical_role(current_user.role) == "SUPER_ADMIN":
+        users = db.query(UserModel).filter(UserModel.org_id == tenant_id).all() if tenant_id != current_user.org_id else db.query(UserModel).all()
+    else:
+        users = db.query(UserModel).filter(UserModel.org_id == tenant_id).all()
     return [u.to_dict() for u in users]
 
-@router.post("/users", dependencies=[Depends(require_role(["SUPER_ADMIN"]))])
+
+@router.post("/users", dependencies=[Depends(require_role(["SUPER_ADMIN", "ORG_ADMIN"]))])
 def create_user(
     req: CreateUserRequest,
     db: Session = Depends(get_db),
     current_admin: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
     uid = req.userId.strip() if req.userId else f"CSDSUSR_{uuid.uuid4().hex[:6].upper()}"
     email_clean = req.email.strip().lower()
+    target_role = canonical_role(req.role)
+    if canonical_role(current_admin.role) != "SUPER_ADMIN" and target_role == "SUPER_ADMIN":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only Super Admin may create Super Admin users")
 
     if db.query(UserModel).filter(UserModel.id == uid).first():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"User ID {uid} already exists")
     if db.query(UserModel).filter(UserModel.email == email_clean).first():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Email {req.email} already exists")
-    if req.role not in ROLE_PERMISSIONS:
+    if target_role not in ROLE_PERMISSIONS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid role: {req.role}")
     if len(req.password.strip()) < 8:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be at least 8 characters")
@@ -80,14 +96,15 @@ def create_user(
     now = datetime.datetime.now(datetime.timezone.utc)
     new_user = UserModel(
         id=uid,
+        org_id=tenant_id,
         user_uuid=str(uuid.uuid4()),
         name=req.name.strip(),
         email=email_clean,
         password_hash=hash_password(req.password.strip()),
-        role=req.role,
+        role=target_role,
         department=req.department.strip(),
         status="ACTIVE",
-        permissions=json.dumps(ROLE_PERMISSIONS[req.role]),
+        permissions=json.dumps(ROLE_PERMISSIONS[target_role]),
         password_changed_at=now,
     )
     db.add(new_user)
@@ -99,27 +116,37 @@ def create_user(
     ))
     db.add(UserRoleAssignmentModel(
         user_id=uid,
-        role_id=req.role,
+        role_id=target_role,
         assigned_by=current_admin.name,
     ))
-    db.add(AuditEntryModel(
+    db.commit()
+    db.refresh(new_user)
+    log_audit_event(
+        db,
         actor=current_admin.name,
         actor_role=current_admin.role,
         action="ADMIN_CREATE_USER",
         entity_type="USER",
         entity_id=uid,
-        metadata_json=json.dumps({"name": req.name, "email": email_clean, "role": req.role}),
+        org_id=tenant_id,
+        metadata={"name": req.name, "email": email_clean, "role": target_role},
         status="SUCCESS",
-    ))
-    db.commit()
-    db.refresh(new_user)
+    )
     return new_user.to_dict()
 
+
 @router.get("/users/{user_id}", dependencies=[Depends(require_permission("MANAGE_USERS"))])
-def get_user_by_id(user_id: str, db: Session = Depends(get_db)):
+def get_user_by_id(
+    user_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
     user = db.query(UserModel).filter(UserModel.id == user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if canonical_role(current_user.role) != "SUPER_ADMIN":
+        verify_tenant_access(user.org_id, tenant_id)
     return user.to_dict()
 
 @router.put("/users/{user_id}", dependencies=[Depends(require_role(["SUPER_ADMIN"]))])
@@ -209,17 +236,19 @@ def admin_modify_user(
     if req.department is not None and req.department.strip():
         user.department = req.department.strip()
 
-    db.add(AuditEntryModel(
+    db.commit()
+    db.refresh(user)
+    log_audit_event(
+        db,
         actor=current_admin.name,
         actor_role=current_admin.role,
         action="ADMIN_UPDATE_USER",
         entity_type="USER",
         entity_id=user.id,
-        metadata_json=json.dumps({"modifiedBy": current_admin.name, "targetUser": user.id}),
+        org_id=user.org_id,
+        metadata={"modifiedBy": current_admin.name, "targetUser": user.id, "role": user.role, "status": user.status},
         status="SUCCESS",
-    ))
-    db.commit()
-    db.refresh(user)
+    )
     return user.to_dict()
 
 @router.get("/users/generate-password", dependencies=[Depends(require_role(["SUPER_ADMIN"]))])
@@ -336,16 +365,18 @@ def delete_user(user_id: str, db: Session = Depends(get_db), current_admin: User
     db.query(UserEmailModel).filter(UserEmailModel.user_id == user_id).delete()
     db.query(UserRoleAssignmentModel).filter(UserRoleAssignmentModel.user_id == user_id).delete()
     db.delete(user)
-    db.add(AuditEntryModel(
+    db.commit()
+    log_audit_event(
+        db,
         actor=current_admin.name,
         actor_role=current_admin.role,
         action="ADMIN_DELETE_USER",
         entity_type="USER",
         entity_id=user_id,
-        metadata_json=json.dumps({"deletedUser": user_id, "deletedBy": current_admin.name}),
+        org_id=user.org_id,
+        metadata={"deletedUser": user_id, "deletedBy": current_admin.name},
         status="SUCCESS",
-    ))
-    db.commit()
+    )
     return {"status": "deleted", "userId": user_id}
 
 @router.get("/roles")

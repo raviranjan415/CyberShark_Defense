@@ -1,5 +1,86 @@
 import { apiClient, USE_MOCK_API } from './client';
 
+export interface AttackGraphNode {
+  id: string;
+  label: string;
+  subLabel?: string;
+  type:
+    | 'host'
+    | 'user'
+    | 'src_ip'
+    | 'dst_ip'
+    | 'process'
+    | 'file'
+    | 'cve'
+    | 'mitre'
+    | 'incident'
+    | 'evidence'
+    | string;
+  entityType?: string;
+  entityKey?: string;
+  riskScore?: number;
+  trustScore?: number;
+  severity?: string;
+  csql_pivot_query?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AttackGraphEdge {
+  source: string;
+  target: string;
+  relationship: string;
+  description?: string;
+  evidenceId?: string;
+  csql_pivot_query?: string;
+  supportingEvidenceIds?: string[];
+  confidence: number;
+}
+
+export interface AttackGraphTimelineEvent {
+  timestamp: string;
+  source: string;
+  target: string;
+  sourceLabel?: string;
+  targetLabel?: string;
+  relationship: string;
+  description?: string;
+  severity?: string;
+  evidenceId?: string;
+  csql_pivot_query?: string;
+}
+
+export interface AttackGraphResponse {
+  caseId?: string;
+  incidentId?: string;
+  nodeCount: number;
+  edgeCount: number;
+  totalNodes?: number;
+  totalLinks?: number;
+  nodes: AttackGraphNode[];
+  edges: AttackGraphEdge[];
+  links: AttackGraphEdge[];
+  timeline: AttackGraphTimelineEvent[];
+  entityTypesRepresented: string[];
+  engine_connected: boolean;
+  engine_error?: string | null;
+  indexer_connected: boolean;
+  indexer_error?: string | null;
+}
+
+export interface AttackGraphExpandResponse {
+  rootNodeId: string;
+  nodeCount: number;
+  edgeCount: number;
+  nodes: AttackGraphNode[];
+  edges: AttackGraphEdge[];
+  links: AttackGraphEdge[];
+  timeline: AttackGraphTimelineEvent[];
+  engine_connected: boolean;
+  engine_error?: string | null;
+  indexer_connected: boolean;
+  indexer_error?: string | null;
+}
+
 export interface ForensicAdapterInfo {
   identifier: string;
   adapterId: string;
@@ -212,6 +293,31 @@ export const dfirApi = {
 
   async exportManifest(evidenceIds: string[]): Promise<Record<string, unknown>> {
     const res = await apiClient.post('/evidence/export-manifest', { evidenceIds });
+    return res.data;
+  },
+
+  async getAttackGraph(params?: {
+    caseId?: string;
+    incidentId?: string;
+    severity?: string;
+    startTime?: string;
+    endTime?: string;
+    minConfidence?: number;
+    includeLive?: boolean;
+  }): Promise<AttackGraphResponse> {
+    const res = await apiClient.get<AttackGraphResponse>('/dfir/graph', { params });
+    return res.data;
+  },
+
+  async expandAttackGraph(payload: {
+    nodeId?: string;
+    entityType?: string;
+    entityValue?: string;
+    severity?: string;
+    startTime?: string;
+    endTime?: string;
+  }): Promise<AttackGraphExpandResponse> {
+    const res = await apiClient.post<AttackGraphExpandResponse>('/dfir/graph/expand', payload);
     return res.data;
   },
 };

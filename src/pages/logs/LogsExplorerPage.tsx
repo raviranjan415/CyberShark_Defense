@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
-import { eventsApi } from '../../services/api/events';
-import { aiApi } from '../../services/api/ai';
-import { SecurityEvent, Severity, AISearchInterpretation } from '../../types';
+import { useSearchParams, Link } from 'react-router-dom';
+import { eventsApi, NormalizedLogEvent } from '../../services/api/events';
+import { aiApi, AISearchResponse } from '../../services/api/ai';
+import { searchApi } from '../../services/api/search';
+import { Severity } from '../../types';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
 import { Button } from '../../components/ui/Button';
@@ -14,7 +15,6 @@ import { formatTimeOnly, formatTimestamp } from '../../utils/formatters';
 import {
   ScrollText,
   Search,
-  SlidersHorizontal,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -28,13 +28,14 @@ import {
   Bot,
   Filter,
   X,
-  Layers,
-  ArrowRight,
   BarChart2,
   Download,
   Terminal,
+  AlertTriangle,
+  RefreshCw,
+  BookmarkPlus,
+  Code2,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
 import { cn } from '../../utils/cn';
 
 interface FilterChip {
@@ -42,20 +43,64 @@ interface FilterChip {
   value: string;
 }
 
+function normalizeDisplayEvent(evt: NormalizedLogEvent) {
+  const host = evt.host || evt.agent_name || '—';
+  const hostIp = evt.host_ip || '';
+  const sourceIp = evt.src_ip || evt.sourceIp || '—';
+  const destinationIp = evt.dst_ip || evt.destinationIp || '—';
+  const ruleId = evt.rule_id || '';
+  const ruleName = evt.rule || '';
+  const mitre = Array.isArray(evt.mitre) ? evt.mitre.join(', ') : (evt.mitre || '');
+  const processName = evt.process || evt.processName || '';
+  const filePath = evt.file || evt.filePath || '';
+  const message = evt.message || evt.eventType || ruleName || 'Telemetry Event';
+  return {
+    host,
+    hostIp,
+    sourceIp,
+    destinationIp,
+    ruleId,
+    ruleName,
+    mitre,
+    processName,
+    filePath,
+    message,
+  };
+}
+
 export const LogsExplorerPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialSeverity = searchParams.get('severity') || 'all';
+  const initialQuery = searchParams.get('q') || searchParams.get('query') || '';
+  const initialBatchId = searchParams.get('batch_id') || '';
 
-  // Search Modes: 'structured' (Splunk/Sentinel SPL/KQL) vs 'nlp' (Natural Language English)
+  // Search Modes: 'structured' (CSQL / Structured) vs 'nlp' (Natural Language English)
   const [searchMode, setSearchMode] = useState<'structured' | 'nlp'>('structured');
 
   // Structured Query States
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
+  const [batchId, setBatchId] = useState(initialBatchId);
   const [severity, setSeverity] = useState<string>(initialSeverity);
   const [source, setSource] = useState<string>('all');
   const [host, setHost] = useState<string>('');
+  const [timePreset, setTimePreset] = useState<'all' | '15m' | '1h' | '24h' | '7d' | 'custom'>('24h');
+  const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
+  const [customStart, setCustomStart] = useState('');
+  const [customEnd, setCustomEnd] = useState('');
+  const [excludeFilters, setExcludeFilters] = useState<FilterChip[]>([]);
   const [page, setPage] = useState(1);
   const limit = 20;
+
+  // Sync URL query params (?q=, ?query=, ?batch_id=, ?severity=)
+  useEffect(() => {
+    const nextQ = searchParams.get('q') || searchParams.get('query') || '';
+    const nextBatch = searchParams.get('batch_id') || '';
+    const nextSev = searchParams.get('severity');
+    if (nextQ) setQuery(nextQ);
+    if (nextBatch !== batchId) setBatchId(nextBatch);
+    if (nextSev) setSeverity(nextSev);
+    if (nextQ || nextBatch || nextSev) setPage(1);
+  }, [searchParams]);
 
   // Drag and Drop Filter System
   const [activeFilters, setActiveFilters] = useState<FilterChip[]>([]);
@@ -63,14 +108,17 @@ export const LogsExplorerPage: React.FC = () => {
 
   // NLP Search States
   const [nlQuery, setNlQuery] = useState('');
-  const [nlResult, setNlResult] = useState<AISearchInterpretation | null>(null);
+  const [nlResult, setNlResult] = useState<AISearchResponse | null>(null);
+  const [nlError, setNlError] = useState<string | null>(null);
   const [isNlLoading, setIsNlLoading] = useState(false);
 
-  // Detail Drawer States
-  const [selectedEvent, setSelectedEvent] = useState<SecurityEvent | null>(null);
+  // Detail Drawer & Feedback States
+  const [selectedEvent, setSelectedEvent] = useState<NormalizedLogEvent | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'normalized' | 'raw' | 'json'>('normalized');
   const [copied, setCopied] = useState(false);
+  const [bookmarkNotice, setBookmarkNotice] = useState<string | null>(null);
+  const [bookmarkError, setBookmarkError] = useState<string | null>(null);
 
   // Derive active filter overrides
   const effectiveSeverity = activeFilters.find((f) => f.field === 'severity')?.value || severity;
@@ -78,19 +126,63 @@ export const LogsExplorerPage: React.FC = () => {
   const effectiveSource = activeFilters.find((f) => f.field === 'source')?.value || source;
   const effectiveSourceIp = activeFilters.find((f) => f.field === 'sourceIp')?.value;
 
-  // Regular structured search query
-  const { data, isLoading, refetch } = useQuery({
-    queryKey: ['logs-explorer', query, effectiveSeverity, effectiveSource, effectiveHost, effectiveSourceIp, page],
-    queryFn: () =>
-      eventsApi.getEvents({
-        query: query.trim() || undefined,
+  // Compute start/end ISO bounds from preset
+  const computedWindow = (() => {
+    if (timePreset === 'custom') {
+      return {
+        startTime: customStart ? new Date(customStart).toISOString() : undefined,
+        endTime: customEnd ? new Date(customEnd).toISOString() : undefined,
+      };
+    }
+    if (timePreset === 'all') return { startTime: undefined, endTime: undefined };
+    const msMap: Record<string, number> = {
+      '15m': 15 * 60 * 1000,
+      '1h': 60 * 60 * 1000,
+      '24h': 24 * 60 * 60 * 1000,
+      '7d': 7 * 24 * 60 * 60 * 1000,
+    };
+    const now = new Date();
+    return {
+      startTime: new Date(now.getTime() - (msMap[timePreset] || msMap['24h'])).toISOString(),
+      endTime: now.toISOString(),
+    };
+  })();
+
+  // Structured search via GET /api/v1/logs or POST /api/v1/logs/search (when excludeFilters active)
+  const { data, isLoading, isError, error, refetch } = useQuery({
+    queryKey: [
+      'logs-explorer',
+      query,
+      batchId,
+      effectiveSeverity,
+      effectiveSource,
+      effectiveHost,
+      effectiveSourceIp,
+      timePreset,
+      sortOrder,
+      customStart,
+      customEnd,
+      JSON.stringify(excludeFilters),
+      page,
+    ],
+    queryFn: () => {
+      const sharedParams = {
+        query: [query.trim(), effectiveSource !== 'all' ? effectiveSource : ''].filter(Boolean).join(' ') || undefined,
+        batchId: batchId.trim() || undefined,
         severity: effectiveSeverity !== 'all' ? effectiveSeverity : undefined,
-        source: effectiveSource !== 'all' ? effectiveSource : undefined,
         host: effectiveHost.trim() || undefined,
         sourceIp: effectiveSourceIp,
+        startTime: computedWindow.startTime,
+        endTime: computedWindow.endTime,
+        sortOrder,
+        excludeFilters,
         page,
         limit,
-      }),
+      };
+      return excludeFilters.length > 0
+        ? eventsApi.searchLogs(sharedParams)
+        : eventsApi.getLogsGet(sharedParams);
+    },
     enabled: searchMode === 'structured',
   });
 
@@ -133,24 +225,69 @@ export const LogsExplorerPage: React.FC = () => {
     setPage(1);
   };
 
+  const addExcludeFilter = (field: string, value: string) => {
+    if (!excludeFilters.some((f) => f.field === field && f.value.toLowerCase() === value.toLowerCase())) {
+      setExcludeFilters((prev) => [...prev, { field, value }]);
+      setPage(1);
+    }
+  };
+
+  const removeExcludeFilter = (index: number) => {
+    setExcludeFilters((prev) => prev.filter((_, i) => i !== index));
+    setPage(1);
+  };
+
   const clearAllFilters = () => {
     setActiveFilters([]);
+    setExcludeFilters([]);
     setSeverity('all');
     setSource('all');
     setHost('');
     setQuery('');
+    setBatchId('');
+    setSearchParams({});
     setPage(1);
+  };
+
+  const buildCsqlPivotQuery = (evt: NormalizedLogEvent): string => {
+    const norm = normalizeDisplayEvent(evt);
+    if (norm.ruleId) return `search rule_id="${norm.ruleId}" | head 50`;
+    if (norm.host && norm.host !== '—') return `search host="${norm.host}" | head 50`;
+    if (norm.sourceIp && norm.sourceIp !== '—') return `search src_ip="${norm.sourceIp}" | head 50`;
+    return `search severity="${evt.severity || 'high'}" | head 50`;
+  };
+
+  const handleBookmarkEvent = async (evt: NormalizedLogEvent, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    const norm = normalizeDisplayEvent(evt);
+    const evId = String(evt.id || evt._id || `log-${Date.now()}`);
+    setBookmarkError(null);
+    setBookmarkNotice(null);
+    try {
+      await searchApi.createBookmark({
+        title: `${norm.ruleName || evt.eventType || 'Log Event'} (${norm.host})`,
+        query: buildCsqlPivotQuery(evt),
+        eventIds: [evId],
+        severity: String(evt.severity || 'medium').toLowerCase(),
+        notes: norm.message,
+      });
+      setBookmarkNotice(`Bookmarked log event ${evId} for incident promotion.`);
+    } catch (err: any) {
+      setBookmarkError(err?.response?.data?.detail || 'Failed to bookmark log row');
+    }
   };
 
   // Handle NLP Search Execution
   const handleExecuteNlSearch = async (queryText: string) => {
     if (!queryText.trim()) return;
     setIsNlLoading(true);
+    setNlError(null);
     try {
       const res = await aiApi.executeAISearch(queryText.trim());
       setNlResult(res);
-    } catch (err) {
-      console.error('NLP Search Error:', err);
+    } catch (err: any) {
+      const detail = err?.response?.data?.detail || err?.message || 'Natural language log query failed';
+      setNlError(String(detail));
     } finally {
       setIsNlLoading(false);
     }
@@ -345,10 +482,26 @@ export const LogsExplorerPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Natural Language Grounded Summary */}
-              {nlResult.groundedSummary && (
+              {/* Natural Language Grounded Summary & Compiled CSQL */}
+              {nlResult.generatedCsql && (
+                <div className="p-2.5 bg-[#060a12] border border-cyan-900/50 rounded flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="text-cyan-300 truncate flex-1">CSQL: {nlResult.generatedCsql}</span>
+                  <Link
+                    to={`/search?q=${encodeURIComponent(nlResult.generatedCsql)}`}
+                    className="text-cyan-400 hover:text-cyan-300 underline whitespace-nowrap"
+                  >
+                    Open in CSQL Workbench →
+                  </Link>
+                </div>
+              )}
+              {(nlResult.explanation || nlResult.groundedSummary) && (
                 <div className="p-2.5 bg-purple-950/30 border border-purple-800/40 rounded text-slate-200 text-xs">
-                  {nlResult.groundedSummary}
+                  {nlResult.explanation || nlResult.groundedSummary}
+                </div>
+              )}
+              {nlResult.indexer_connected === false && (
+                <div className="p-2.5 bg-amber-950/60 border border-amber-700 rounded text-amber-200 text-xs">
+                  <strong>CyberShark Indexer Offline:</strong> {nlResult.indexer_error || 'Live telemetry cluster unreachable.'}
                 </div>
               )}
             </div>
@@ -386,8 +539,41 @@ export const LogsExplorerPage: React.FC = () => {
 
             {/* Active Applied Filter Chips */}
             <div className="flex flex-wrap items-center gap-1.5">
-              {activeFilters.length === 0 ? (
-                <span className="text-[11px] text-slate-600 italic">No drag-and-drop filters applied</span>
+                  {batchId && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-950/80 border border-indigo-700 text-indigo-200 text-[11px] rounded shadow-sm">
+                      <strong className="text-indigo-300">batch_id:</strong>
+                      <span>{batchId}</span>
+                      <button
+                        onClick={() => {
+                          setBatchId('');
+                          const nextParams = new URLSearchParams(searchParams);
+                          nextParams.delete('batch_id');
+                          setSearchParams(nextParams);
+                          setPage(1);
+                        }}
+                        className="text-indigo-300 hover:text-white ml-0.5"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )}
+                  {excludeFilters.map((f, i) => (
+                    <span
+                      key={`ex-${i}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-red-950/80 border border-red-700 text-red-200 text-[11px] rounded shadow-sm"
+                    >
+                      <strong className="text-red-400">-{f.field}:</strong>
+                      <span>{f.value}</span>
+                      <button
+                        onClick={() => removeExcludeFilter(i)}
+                        className="text-red-400 hover:text-white ml-0.5"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {activeFilters.length === 0 && excludeFilters.length === 0 && !batchId ? (
+                <span className="text-[11px] text-slate-600 italic">No drag-and-drop or exclude filters applied</span>
               ) : (
                 <>
                   {activeFilters.map((f, i) => (
@@ -487,6 +673,117 @@ export const LogsExplorerPage: React.FC = () => {
               />
             </div>
           </div>
+
+          {/* Time Range & Query Telemetry Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#080d17] border border-[#182235] px-3 py-2 rounded-lg font-mono text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] uppercase text-slate-500 mr-1">Time Window:</span>
+              {(['15m', '1h', '24h', '7d', 'all', 'custom'] as const).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    setTimePreset(preset);
+                    setPage(1);
+                  }}
+                  className={cn(
+                    'px-2 py-0.5 rounded border text-[11px] transition-colors',
+                    timePreset === preset
+                      ? 'bg-cyan-500/20 border-cyan-500 text-cyan-300 font-bold'
+                      : 'bg-[#0c1220] border-[#1f2d47] text-slate-400 hover:text-slate-200',
+                  )}
+                >
+                  {preset === 'all' ? 'All Time' : preset === 'custom' ? 'Custom' : `Last ${preset}`}
+                </button>
+              ))}
+              {timePreset === 'custom' && (
+                <div className="flex items-center gap-1.5 ml-2">
+                  <input
+                    type="datetime-local"
+                    value={customStart}
+                    onChange={(e) => {
+                      setCustomStart(e.target.value);
+                      setPage(1);
+                    }}
+                    className="bg-[#0c1220] border border-[#1f2d47] rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+                  />
+                  <span className="text-slate-500">to</span>
+                  <input
+                    type="datetime-local"
+                    value={customEnd}
+                    onChange={(e) => {
+                      setCustomEnd(e.target.value);
+                      setPage(1);
+                    }}
+                    className="bg-[#0c1220] border border-[#1f2d47] rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+                  />
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-3 text-[11px] text-slate-400">
+              {data?.took_ms != null && (
+                <span>
+                  Query time: <strong className="text-emerald-400">{data.took_ms} ms</strong> •{' '}
+                </span>
+              )}
+              <span>
+                Backend: <strong className="text-cyan-300">{data?.backend || 'live'}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+                  setPage(1);
+                }}
+                className="px-2 py-0.5 bg-[#0c1220] border border-[#1f2d47] rounded text-slate-300 hover:text-cyan-300"
+              >
+                Sort: {sortOrder === 'desc' ? 'Newest First' : 'Oldest First'}
+              </button>
+              <Link
+                to={`/search?q=${encodeURIComponent(query.trim() ? `search ${query.trim()} | head 50` : 'search severity="critical" | head 50')}`}
+                className="px-2 py-0.5 bg-cyan-950/60 border border-cyan-800 rounded text-cyan-300 hover:bg-cyan-900/60"
+              >
+                Open in CSQL
+              </Link>
+            </div>
+          </div>
+
+          {data?.indexer_connected === false && (
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-950/60 border border-amber-700/80 text-amber-200 rounded-lg px-4 py-2.5 font-mono text-xs">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <div>
+                  <span className="font-bold">CyberShark Indexer Offline: </span>
+                  <span>{data.indexer_error || 'Live log indexer unreachable; zero events displayed.'}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded font-bold"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
+          {bookmarkNotice && (
+            <div className="flex items-center justify-between bg-emerald-950/50 border border-emerald-800 text-emerald-200 rounded-lg px-4 py-2 font-mono text-xs">
+              <div className="flex items-center gap-2">
+                <span>{bookmarkNotice}</span>
+                <Link to="/threat-hunting" className="text-cyan-300 underline">View Bookmarks</Link>
+              </div>
+              <button onClick={() => setBookmarkNotice(null)} className="text-emerald-300 hover:text-white">✕</button>
+            </div>
+          )}
+
+          {bookmarkError && (
+            <div className="flex items-center justify-between bg-red-950/60 border border-red-800 text-red-200 rounded-lg px-4 py-2 font-mono text-xs">
+              <span>{bookmarkError}</span>
+              <button onClick={() => setBookmarkError(null)} className="text-red-300 hover:text-white">✕</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -532,10 +829,69 @@ export const LogsExplorerPage: React.FC = () => {
         </div>
       )}
 
-      {/* Main Results Table */}
-      <div className="flex-1 bg-[#0c121e] border border-[#1f2d47] rounded-lg overflow-y-auto overflow-x-auto shadow-inner">
+      {/* Main Results Table (+ Field Facets Sidebar in Structured Mode) */}
+      <div className={cn('flex-1 grid gap-3', searchMode === 'structured' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1')}>
+        {searchMode === 'structured' && (
+          <div className="lg:col-span-3 bg-[#0c121e] border border-[#1f2d47] rounded-lg p-3 space-y-3 font-mono text-xs overflow-y-auto max-h-[600px]">
+            <div className="flex items-center justify-between border-b border-[#182235] pb-2">
+              <span className="text-[11px] font-bold uppercase text-slate-300">Interesting Fields</span>
+              <span className="text-[10px] text-slate-500">+ / - filter</span>
+            </div>
+            {!data?.facets || Object.keys(data.facets).length === 0 ? (
+              <div className="text-[11px] text-slate-500">Run a search to populate field facets.</div>
+            ) : (
+              Object.entries(data.facets).map(([fieldName, buckets]) => (
+                <div key={fieldName} className="space-y-1">
+                  <div className="text-[10px] uppercase text-cyan-400 font-semibold">{fieldName}</div>
+                  {(buckets || []).slice(0, 6).map((b: any) => {
+                    const valStr = String(b.value ?? b.key ?? '');
+                    if (!valStr) return null;
+                    return (
+                      <div key={valStr} className="flex items-center justify-between gap-1 text-[11px] bg-[#080d17] border border-[#182235] rounded px-2 py-1">
+                        <span className="text-slate-300 truncate flex-1" title={valStr}>
+                          {valStr}
+                        </span>
+                        <span className="text-slate-500 text-[10px]">{b.count}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const mappedField = fieldName === 'source_ip' ? 'sourceIp' : fieldName;
+                            if (mappedField === 'user' || mappedField === 'destination_ip') {
+                              setQuery((prev) => `${prev ? prev + ' ' : ''}${fieldName}:${valStr}`.trim());
+                              setPage(1);
+                            } else {
+                              addFilter(mappedField, valStr);
+                            }
+                          }}
+                          title="Include in query (+)"
+                          className="px-1 text-emerald-400 hover:bg-emerald-950/60 rounded"
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => addExcludeFilter(fieldName === 'source_ip' ? 'sourceIp' : fieldName, valStr)}
+                          title="Exclude from results (-)"
+                          className="px-1 text-red-400 hover:bg-red-950/60 rounded"
+                        >
+                          -
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+        <div className={cn('bg-[#0c121e] border border-[#1f2d47] rounded-lg overflow-y-auto overflow-x-auto shadow-inner', searchMode === 'structured' ? 'lg:col-span-9' : '')}>
         {searchMode === 'nlp' ? (
-          !nlResult ? (
+          nlError ? (
+            <div className="p-6 m-4 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200 space-y-2">
+              <div className="font-bold">Natural Language Query Failed</div>
+              <div>{nlError}</div>
+            </div>
+          ) : !nlResult ? (
             <EmptyState
               title="Natural Language Query Engine Ready"
               description="Type an English investigation query above or click a prompt recommendation to plan and execute search."
@@ -592,7 +948,7 @@ export const LogsExplorerPage: React.FC = () => {
                       {item.severity ? <SeverityBadge severity={item.severity} size="xs" /> : <span className="text-slate-500">-</span>}
                     </td>
                     <td className="py-2 px-3 text-emerald-400 whitespace-nowrap font-semibold">
-                      {item.confidence ? `${item.confidence}%` : '95%'}
+                      {item.confidence != null ? `${item.confidence}%` : '—'}
                     </td>
                     <td className="py-2 px-3 whitespace-nowrap">
                       {item.rawEvent ? (
@@ -623,28 +979,36 @@ export const LogsExplorerPage: React.FC = () => {
           )
         ) : isLoading ? (
           <LoadingSpinner size="lg" text="Executing structured log query..." />
+        ) : isError ? (
+          <div className="p-6 m-4 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200 space-y-2">
+            <div className="font-bold">Failed to Query Log Index</div>
+            <div>{String((error as any)?.response?.data?.detail || (error as any)?.message || 'Log gateway or OpenSearch request failed')}</div>
+            <button onClick={() => refetch()} className="px-3 py-1 bg-red-900 hover:bg-red-800 rounded text-white">Retry Query</button>
+          </div>
         ) : !data || data.events.length === 0 ? (
           <EmptyState
-            title="No Matching Logs Found"
-            description="Adjust your search keywords or widen your severity / source filters."
+            title="0 Events Found — Check Connected Forwarders"
+            description="No matching telemetry found in live index. Verify enrolled forwarders are TELEMETRY_ACTIVE or broaden filters."
           />
         ) : (
           <table className="w-full text-left font-mono text-xs border-collapse">
             <thead className="bg-[#080d17] sticky top-0 z-10 border-b border-[#1f2d47] text-slate-400 uppercase text-[10px] tracking-wider">
               <tr>
                 <th className="py-2.5 px-3">Timestamp</th>
-                <th className="py-2.5 px-3">Event ID</th>
-                <th className="py-2.5 px-3">Source (Drag to Filter)</th>
+                <th className="py-2.5 px-3">Rule / Source</th>
                 <th className="py-2.5 px-3">Severity</th>
-                <th className="py-2.5 px-3">Host Target</th>
-                <th className="py-2.5 px-3">User</th>
-                <th className="py-2.5 px-3">Summary</th>
+                <th className="py-2.5 px-3">Host / IP</th>
+                <th className="py-2.5 px-3">User / Process</th>
+                <th className="py-2.5 px-3">Message / MITRE</th>
                 <th className="py-2.5 px-3">Source IP</th>
                 <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-3 text-right">Pivot</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#182235]/60">
-              {data.events.map((evt) => (
+              {data.events.map((evt) => {
+                const norm = normalizeDisplayEvent(evt);
+                return (
                 <tr
                   key={evt.id}
                   onClick={() => {
@@ -656,29 +1020,29 @@ export const LogsExplorerPage: React.FC = () => {
                   <td className="py-2 px-3 text-slate-400 whitespace-nowrap text-[11px]">
                     {formatTimeOnly(evt.timestamp)}
                   </td>
-                  <td className="py-2 px-3 text-cyan-400 font-semibold whitespace-nowrap">
-                    {evt.id}
+                  <td className="py-2 px-3 whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        draggable={true}
+                        onDragStart={(e) => {
+                          e.stopPropagation();
+                          handleDragStart(e, 'source', evt.source);
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addFilter('source', evt.source);
+                        }}
+                        title="Drag to top zone or click to filter by this source"
+                        className="text-[10px] px-2 py-0.5 bg-[#121b2f] hover:bg-[#1a2947] border border-[#1e2d47] hover:border-cyan-500/60 text-slate-300 rounded font-semibold cursor-grab active:cursor-grabbing inline-flex items-center gap-1 transition-colors"
+                      >
+                        {evt.source}
+                      </span>
+                      {norm.ruleId && (
+                        <span className="text-[10px] text-cyan-400">#{norm.ruleId}</span>
+                      )}
+                    </div>
                   </td>
                   <td className="py-2 px-3 whitespace-nowrap">
-                    {/* Draggable Source Chip */}
-                    <span
-                      draggable={true}
-                      onDragStart={(e) => {
-                        e.stopPropagation();
-                        handleDragStart(e, 'source', evt.source);
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        addFilter('source', evt.source);
-                      }}
-                      title="Drag to top zone or click to filter by this source"
-                      className="text-[10px] px-2 py-0.5 bg-[#121b2f] hover:bg-[#1a2947] border border-[#1e2d47] hover:border-cyan-500/60 text-slate-300 rounded font-semibold cursor-grab active:cursor-grabbing inline-flex items-center gap-1 transition-colors"
-                    >
-                      {evt.source}
-                    </span>
-                  </td>
-                  <td className="py-2 px-3 whitespace-nowrap">
-                    {/* Draggable Severity Chip */}
                     <span
                       draggable={true}
                       onDragStart={(e) => {
@@ -696,53 +1060,87 @@ export const LogsExplorerPage: React.FC = () => {
                     </span>
                   </td>
                   <td className="py-2 px-3 text-slate-200 whitespace-nowrap">
-                    {/* Draggable Host Chip */}
                     <span
                       draggable={true}
                       onDragStart={(e) => {
                         e.stopPropagation();
-                        handleDragStart(e, 'host', evt.host);
+                        handleDragStart(e, 'host', norm.host);
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        addFilter('host', evt.host);
+                        addFilter('host', norm.host);
                       }}
                       title="Drag to top zone or click to filter by this host"
                       className="px-1.5 py-0.5 bg-slate-900/60 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/50 rounded cursor-grab active:cursor-grabbing text-slate-200"
                     >
-                      {evt.host}
+                      {norm.host}
                     </span>
+                    {norm.hostIp && (
+                      <div className="text-[10px] text-slate-500 mt-0.5">{norm.hostIp}</div>
+                    )}
                   </td>
-                  <td className="py-2 px-3 text-slate-300 whitespace-nowrap">{evt.user}</td>
-                  <td className="py-2 px-3 text-slate-300 font-sans max-w-[240px] truncate">
-                    {evt.eventType}
+                  <td className="py-2 px-3 text-slate-300 whitespace-nowrap">
+                    <div>{evt.user || '—'}</div>
+                    {norm.processName && (
+                      <div className="text-[10px] text-amber-300/90 truncate max-w-[140px]" title={norm.processName}>
+                        {norm.processName}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2 px-3 text-slate-300 font-sans max-w-[280px]">
+                    <div className="truncate" title={norm.message}>{norm.message}</div>
+                    {(norm.mitre || norm.filePath) && (
+                      <div className="text-[10px] font-mono text-indigo-300 truncate">
+                        {norm.mitre ? `MITRE: ${norm.mitre}` : ''}{norm.mitre && norm.filePath ? ' • ' : ''}{norm.filePath}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2 px-3 text-slate-400 whitespace-nowrap">
-                    {/* Draggable IP Chip */}
                     <span
                       draggable={true}
                       onDragStart={(e) => {
                         e.stopPropagation();
-                        handleDragStart(e, 'sourceIp', evt.sourceIp);
+                        handleDragStart(e, 'sourceIp', norm.sourceIp);
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        addFilter('sourceIp', evt.sourceIp);
+                        addFilter('sourceIp', norm.sourceIp);
                       }}
                       title="Drag to filter by this source IP"
                       className="px-1.5 py-0.5 hover:bg-slate-800 rounded cursor-grab text-cyan-400/90 font-mono"
                     >
-                      {evt.sourceIp}
+                      {norm.sourceIp}
                     </span>
                   </td>
                   <td className="py-2 px-3 whitespace-nowrap">
                     <StatusBadge status={evt.status} size="xs" />
                   </td>
+                  <td className="py-2 px-3 whitespace-nowrap text-right">
+                    <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      <Link
+                        to={`/search?q=${encodeURIComponent(buildCsqlPivotQuery(evt))}`}
+                        title="Pivot to CSQL Workbench"
+                        className="px-1.5 py-0.5 bg-[#121b2f] hover:bg-cyan-950/70 border border-[#1e2d47] text-cyan-300 rounded text-[10px]"
+                      >
+                        CSQL
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={(e) => handleBookmarkEvent(evt, e)}
+                        title="Bookmark Row"
+                        className="px-1.5 py-0.5 bg-[#121b2f] hover:bg-amber-950/70 border border-[#1e2d47] text-amber-300 rounded text-[10px]"
+                      >
+                        <BookmarkPlus className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
+        </div>
       </div>
 
       {/* Pagination Footer (Structured Mode) */}
@@ -797,15 +1195,32 @@ export const LogsExplorerPage: React.FC = () => {
       >
         {selectedEvent && (
           <div className="space-y-4 font-mono text-xs">
-            <div className="flex items-center justify-between border-b border-[#182235] pb-3">
-              <Button
-                variant="secondary"
-                size="xs"
-                onClick={() => handleCopy(selectedEvent.id)}
-                leftIcon={copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-              >
-                {copied ? 'Event ID Copied' : 'Copy Event ID'}
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-3">
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => handleCopy(selectedEvent.id)}
+                  leftIcon={copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                >
+                  {copied ? 'Event ID Copied' : 'Copy Event ID'}
+                </Button>
+                <Link
+                  to={`/search?q=${encodeURIComponent(buildCsqlPivotQuery(selectedEvent))}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-cyan-950/60 border border-cyan-800 rounded text-cyan-300 hover:bg-cyan-900/60 font-sans"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Pivot to CSQL</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => handleBookmarkEvent(selectedEvent)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-950/60 border border-amber-800 rounded text-amber-300 hover:bg-amber-900/60 font-sans"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>Bookmark Row</span>
+                </button>
+              </div>
 
               {selectedEvent.incidentId && (
                 <Link
@@ -824,25 +1239,31 @@ export const LogsExplorerPage: React.FC = () => {
                 <span className="text-slate-200">{formatTimestamp(selectedEvent.timestamp)}</span>
               </div>
               <div>
-                <span className="text-[10px] text-slate-400 uppercase block">Source Stream</span>
-                <span className="text-cyan-300 font-semibold">{selectedEvent.source}</span>
+                <span className="text-[10px] text-slate-400 uppercase block">Source / Rule ID</span>
+                <span className="text-cyan-300 font-semibold">
+                  {selectedEvent.source} {selectedEvent.rule_id ? `(#${selectedEvent.rule_id})` : ''}
+                </span>
               </div>
               <div>
-                <span className="text-[10px] text-slate-400 uppercase block">Host</span>
-                <span className="text-slate-200">{selectedEvent.host}</span>
+                <span className="text-[10px] text-slate-400 uppercase block">Host / Host IP</span>
+                <span className="text-slate-200">
+                  {selectedEvent.host || selectedEvent.agent_name || '—'}
+                  {selectedEvent.host_ip ? ` (${selectedEvent.host_ip})` : ''}
+                </span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 uppercase block">User</span>
-                <span className="text-slate-200">{selectedEvent.user}</span>
+                <span className="text-slate-200">{selectedEvent.user || '—'}</span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 uppercase block">Source IP</span>
-                <span className="text-slate-200">{selectedEvent.sourceIp}</span>
+                <span className="text-slate-200">{selectedEvent.src_ip || selectedEvent.sourceIp || '—'}</span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 uppercase block">Destination</span>
                 <span className="text-slate-200">
-                  {selectedEvent.destinationIp}:{selectedEvent.destinationPort || 80}
+                  {selectedEvent.dst_ip || selectedEvent.destinationIp || '—'}
+                  {selectedEvent.destinationPort ? `:${selectedEvent.destinationPort}` : ''}
                 </span>
               </div>
             </div>
@@ -854,7 +1275,7 @@ export const LogsExplorerPage: React.FC = () => {
                 onChange={(id) => setActiveTab(id as never)}
                 tabs={[
                   { id: 'normalized', label: 'Normalized View', icon: <Sliders className="w-3 h-3" /> },
-                  { id: 'raw', label: 'Raw Log', icon: <FileText className="w-3 h-3" /> },
+                  { id: 'raw', label: 'Raw Log / Event', icon: <FileText className="w-3 h-3" /> },
                   { id: 'json', label: 'JSON Payload', icon: <Code className="w-3 h-3" /> },
                 ]}
               />
@@ -867,25 +1288,55 @@ export const LogsExplorerPage: React.FC = () => {
                       <span className="text-slate-200">{selectedEvent.id}</span>
                     </div>
                     <div className="flex justify-between border-b border-[#182235]/60 pb-1">
+                      <span className="text-slate-400">rule.name:</span>
+                      <span className="text-slate-200">{selectedEvent.rule || selectedEvent.eventType || '—'}</span>
+                    </div>
+                    <div className="flex justify-between border-b border-[#182235]/60 pb-1">
+                      <span className="text-slate-400">mitre.technique:</span>
+                      <span className="text-indigo-300">
+                        {Array.isArray(selectedEvent.mitre) ? selectedEvent.mitre.join(', ') : (selectedEvent.mitre || '—')}
+                      </span>
+                    </div>
+                    <div className="flex justify-between border-b border-[#182235]/60 pb-1">
+                      <span className="text-slate-400">process / file:</span>
+                      <span className="text-amber-300 truncate max-w-[260px]">
+                        {selectedEvent.process || selectedEvent.processName || selectedEvent.file || selectedEvent.filePath || '—'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between border-b border-[#182235]/60 pb-1">
                       <span className="text-slate-400">source.ip:</span>
-                      <span className="text-slate-200">{selectedEvent.sourceIp}</span>
+                      <span className="text-slate-200">{selectedEvent.src_ip || selectedEvent.sourceIp || '—'}</span>
                     </div>
                     <div className="flex justify-between border-b border-[#182235]/60 pb-1">
                       <span className="text-slate-400">destination.ip:</span>
-                      <span className="text-slate-200">{selectedEvent.destinationIp}</span>
+                      <span className="text-slate-200">{selectedEvent.dst_ip || selectedEvent.destinationIp || '—'}</span>
                     </div>
                     <div className="flex justify-between border-b border-[#182235]/60 pb-1">
                       <span className="text-slate-400">cryptographic.sha256:</span>
                       <span className="text-cyan-400 font-mono text-[10px] truncate max-w-[200px]">
-                        {selectedEvent.hashSha256 || '4a7d...391'}
+                        {selectedEvent.hashSha256 || 'Not computed'}
                       </span>
                     </div>
+                    {selectedEvent.normalizedData &&
+                      Object.entries(selectedEvent.normalizedData).slice(0, 16).map(([k, v]) => (
+                        <div key={k} className="flex justify-between gap-3 border-b border-[#182235]/60 pb-1">
+                          <span className="text-slate-400">ocsf.{k}:</span>
+                          <span className="text-slate-200 truncate max-w-[260px]">
+                            {typeof v === 'object' ? JSON.stringify(v) : String(v)}
+                          </span>
+                        </div>
+                      ))}
                   </div>
                 )}
 
                 {activeTab === 'raw' && (
-                  <div className="bg-[#080d17] border border-[#182235] rounded p-3 text-[11px] text-slate-300 font-mono whitespace-pre-wrap">
-                    {selectedEvent.rawLog || `LOG_ENTRY=${selectedEvent.id} TIME=${selectedEvent.timestamp} RAW=${selectedEvent.eventType}`}
+                  <div className="bg-[#080d17] border border-[#182235] rounded p-3 text-[11px] text-slate-300 font-mono whitespace-pre-wrap overflow-x-auto max-h-80">
+                    {selectedEvent.rawLog ||
+                      (typeof selectedEvent.raw_event === 'string'
+                        ? selectedEvent.raw_event
+                        : selectedEvent.raw_event
+                          ? JSON.stringify(selectedEvent.raw_event, null, 2)
+                          : 'No raw original payload attached to this normalized record.')}
                   </div>
                 )}
 

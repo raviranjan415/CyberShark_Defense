@@ -12,9 +12,22 @@ import {
 import { apiClient } from '../../services/api/client';
 import { cn } from '../../utils/cn';
 
+export interface TimelineBucketPoint {
+  start?: string;
+  timestamp?: string;
+  count: number;
+  critical?: number;
+  high?: number;
+}
+
 export interface EventsOverTimeChartProps {
   onTimeSelect?: (timeWindow: string) => void;
   className?: string;
+  timeline?: TimelineBucketPoint[];
+  title?: string;
+  subtitle?: string;
+  totalEventsOverride?: number;
+  hideTimeSelector?: boolean;
 }
 
 const RANGE_TO_HOURS: Record<'15m' | '1h' | '24h' | '7d', number> = {
@@ -24,12 +37,30 @@ const RANGE_TO_HOURS: Record<'15m' | '1h' | '24h' | '7d', number> = {
   '7d': 168,
 };
 
+function formatBucketLabel(bucket: TimelineBucketPoint, idx: number): string {
+  if (bucket.start) return bucket.start;
+  if (bucket.timestamp) {
+    const parsed = new Date(bucket.timestamp);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(11, 16);
+    }
+    return bucket.timestamp;
+  }
+  return `T+${idx}`;
+}
+
 export const EventsOverTimeChart: React.FC<EventsOverTimeChartProps> = ({
   onTimeSelect,
   className,
+  timeline: externalTimeline,
+  title,
+  subtitle,
+  totalEventsOverride,
+  hideTimeSelector = false,
 }) => {
   const [activeRange, setActiveRange] = useState<'15m' | '1h' | '24h' | '7d'>('24h');
   const hours = RANGE_TO_HOURS[activeRange];
+  const hasExternalTimeline = Array.isArray(externalTimeline);
 
   const { data: agg } = useQuery({
     queryKey: ['events-aggregations-timeline', hours],
@@ -37,13 +68,27 @@ export const EventsOverTimeChart: React.FC<EventsOverTimeChartProps> = ({
       const res = await apiClient.get(`/events/aggregations?timeWindowHours=${hours}`);
       return res.data;
     },
-    refetchInterval: 5000,
+    refetchInterval: hasExternalTimeline ? false : 5000,
+    enabled: !hasExternalTimeline,
   });
 
-  const timeline: Array<{ start: string; count: number; critical: number; high: number }> =
-    Array.isArray(agg?.timeline) ? agg.timeline : [];
+  const rawTimeline: TimelineBucketPoint[] = hasExternalTimeline
+    ? externalTimeline!
+    : Array.isArray(agg?.timeline)
+      ? agg.timeline
+      : [];
 
-  const totalWindowEvents = timeline.reduce((sum, b) => sum + (b.count || 0), 0);
+  const timeline = rawTimeline.map((b, idx) => ({
+    start: formatBucketLabel(b, idx),
+    count: b.count || 0,
+    critical: b.critical || 0,
+    high: b.high || 0,
+  }));
+
+  const totalWindowEvents =
+    typeof totalEventsOverride === 'number'
+      ? totalEventsOverride
+      : timeline.reduce((sum, b) => sum + (b.count || 0), 0);
 
   return (
     <div className={cn('bg-[#0e1526] border border-[#1f2d47] rounded-lg p-4 flex flex-col', className)}>
@@ -51,37 +96,41 @@ export const EventsOverTimeChart: React.FC<EventsOverTimeChartProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-xs font-semibold text-slate-200 tracking-wider uppercase">
-              SECURITY EVENTS &amp; SEVERITY FLOW OVER TIME
+              {title || 'SECURITY EVENTS & SEVERITY FLOW OVER TIME'}
             </h3>
-            <span className="text-[10px] font-mono px-1.5 py-0.2 bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 rounded">
-              EPS: {Number(agg?.eps ?? 0).toFixed(2)}
-            </span>
+            {!hasExternalTimeline && (
+              <span className="text-[10px] font-mono px-1.5 py-0.2 bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 rounded">
+                EPS: {Number(agg?.eps ?? 0).toFixed(2)}
+              </span>
+            )}
           </div>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Stored events in selected window ({totalWindowEvents.toLocaleString()} events).
+            {subtitle || `Stored events in selected window (${totalWindowEvents.toLocaleString()} events).`}
           </p>
         </div>
 
         {/* Time range selector pills */}
-        <div className="flex items-center gap-1 bg-[#090e18] border border-[#182235] p-0.5 rounded">
-          {(['15m', '1h', '24h', '7d'] as const).map((r) => (
-            <button
-              key={r}
-              onClick={() => {
-                setActiveRange(r);
-                onTimeSelect?.(r);
-              }}
-              className={cn(
-                'px-2.5 py-1 text-[11px] font-mono rounded transition-colors',
-                activeRange === r
-                  ? 'bg-cyan-600 text-white font-semibold shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#121b2f]'
-              )}
-            >
-              {r.toUpperCase()}
-            </button>
-          ))}
-        </div>
+        {!hideTimeSelector && (
+          <div className="flex items-center gap-1 bg-[#090e18] border border-[#182235] p-0.5 rounded">
+            {(['15m', '1h', '24h', '7d'] as const).map((r) => (
+              <button
+                key={r}
+                onClick={() => {
+                  setActiveRange(r);
+                  onTimeSelect?.(r);
+                }}
+                className={cn(
+                  'px-2.5 py-1 text-[11px] font-mono rounded transition-colors',
+                  activeRange === r
+                    ? 'bg-cyan-600 text-white font-semibold shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#121b2f]'
+                )}
+              >
+                {r.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Chart or Empty State */}

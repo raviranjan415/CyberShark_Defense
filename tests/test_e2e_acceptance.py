@@ -95,10 +95,25 @@ def test_mandatory_end_to_end_acceptance(tmp_path):
     assert search_result["totalCount"] >= 1
     assert test_event_id in search_result["evidenceGroundingIds"]
     matched_item = next(r for r in search_result["results"] if r["id"] == test_event_id)
-    assert matched_item["severity"] == "high"
+    # Central normalizer keeps a single isolated 4625 failure at 'low'; multi-event burst escalates to 'high'
+    assert matched_item["severity"] == "low"
 
-    # 11 & 12. Run applicable detection rule & verify explanation
-    detection_engine.process_event(test_event)
+    # 11 & 12. Run multi-event brute-force correlation and verify escalated 'high' alert generation
+    for i in range(5):
+        detection_engine.process_event({**test_event, "id": f"{test_event_id}-BF-{i}"})
+
+    from backend.database.models import AlertModel
+    from backend.database.session import SessionLocal
+    db = SessionLocal()
+    try:
+        bf_alerts = (
+            db.query(AlertModel)
+            .filter(AlertModel.asset_hostname == fwd_config.hostname)
+            .all()
+        )
+        assert any(a.severity == "high" and "Brute Force" in a.title for a in bf_alerts)
+    finally:
+        db.close()
 
     # 13 & 14. Test offline buffer interruption and recovery
     offline_event_1 = {"id": f"EVT-OFFLINE-1-{int(time.time())}", "eventType": "Process Creation"}

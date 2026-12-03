@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
 import { useLiveStreamStore } from '../../store/liveStreamStore';
 import { useNotificationStore } from '../../store/notificationStore';
 import { useUIStore, TimeRangeOption } from '../../store/uiStore';
 import { formatEps } from '../../utils/formatters';
 import { USE_MOCK_API } from '../../services/api/client';
+import { systemHealthApi } from '../../services/api/engine';
+import { collaborationApi } from '../../services/api/collaboration';
 import { UserRole } from '../../types';
 import {
   Search,
@@ -17,10 +21,13 @@ import {
   Sparkles,
   AlertCircle,
   Menu,
+  Activity,
+  MessageSquare,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
 export const TopHeader: React.FC = () => {
+  const navigate = useNavigate();
   const { user, logout } = useAuthStore();
   const { wsStatus, currentEps } = useLiveStreamStore();
   const { unreadCount, toggleOpen: toggleNotifications } = useNotificationStore();
@@ -33,6 +40,98 @@ export const TopHeader: React.FC = () => {
   } = useUIStore();
 
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
+
+  const { data: sysHealth, isError: sysHealthError } = useQuery({
+    queryKey: ['topheader-system-health'],
+    queryFn: () => systemHealthApi.getSystemHealth(),
+    enabled: !USE_MOCK_API,
+    refetchInterval: 15000,
+    retry: false,
+  });
+
+  const { data: chatUnreadData } = useQuery({
+    queryKey: ['topheader-soc-chat-unread'],
+    queryFn: () => collaborationApi.getUnreadCount(),
+    enabled: !USE_MOCK_API,
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const chatUnreadCount = chatUnreadData?.totalUnread ?? 0;
+
+  const engineConnected = Boolean(sysHealth?.components?.cybersharkEngine?.engine_connected);
+  const indexerConnected = Boolean(
+    sysHealth?.components?.cybersharkIndexer?.connected ?? sysHealth?.components?.opensearch?.connected
+  );
+
+  const renderEngineIndexerBadge = () => {
+    if (USE_MOCK_API) return null;
+
+    if (sysHealthError) {
+      return (
+        <button
+          onClick={() => navigate('/system-health')}
+          title="System health check failed — click to inspect diagnostics"
+          className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-red-950/60 hover:bg-red-900/60 border border-red-700/80 rounded text-[11px] font-mono font-bold text-red-300 transition-colors"
+        >
+          <Activity className="w-3 h-3 text-red-400" />
+          <span>ENGINE / INDEXER OFFLINE</span>
+        </button>
+      );
+    }
+
+    if (!sysHealth) {
+      return (
+        <button
+          onClick={() => navigate('/system-health')}
+          title="Checking Engine & Indexer health"
+          className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-[#0c1220] hover:bg-[#121b2f] border border-[#1e2d47] rounded text-[11px] font-mono text-slate-400 transition-colors"
+        >
+          <Activity className="w-3 h-3 animate-pulse text-cyan-400" />
+          <span>CHECKING STACK</span>
+        </button>
+      );
+    }
+
+    const bothOnline = engineConnected && indexerConnected && sysHealth?.status !== 'DEGRADED';
+    const bothOffline = !engineConnected && !indexerConnected;
+
+    if (bothOnline) {
+      return (
+        <button
+          onClick={() => navigate('/system-health')}
+          title="CyberShark Engine & Indexer Online — view System Health"
+          className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-600/60 rounded text-[11px] font-mono font-bold text-emerald-300 transition-colors"
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-400" />
+          <span>ENGINE / INDEXER ONLINE</span>
+        </button>
+      );
+    }
+
+    if (bothOffline) {
+      return (
+        <button
+          onClick={() => navigate('/system-health')}
+          title="CyberShark Engine and Indexer offline — click to inspect System Health"
+          className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-red-950/60 hover:bg-red-900/60 border border-red-700/80 rounded text-[11px] font-mono font-bold text-red-300 transition-colors"
+        >
+          <span className="w-2 h-2 rounded-full bg-red-400" />
+          <span>ENGINE / INDEXER OFFLINE</span>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        onClick={() => navigate('/system-health')}
+        title={`Engine: ${engineConnected ? 'Online' : 'Offline'} | Indexer: ${indexerConnected ? 'Online' : 'Offline'}`}
+        className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-amber-950/60 hover:bg-amber-900/60 border border-amber-700/80 rounded text-[11px] font-mono font-bold text-amber-300 transition-colors"
+      >
+        <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+        <span>STACK DEGRADED</span>
+      </button>
+    );
+  };
 
   const getWsStatusBadge = () => {
     switch (wsStatus) {
@@ -130,8 +229,25 @@ export const TopHeader: React.FC = () => {
           </select>
         </div>
 
+        {/* Live Engine / Indexer Health Pill */}
+        {renderEngineIndexerBadge()}
+
         {/* Live WebSocket Status Pill */}
         {getWsStatusBadge()}
+
+        {/* Internal SOC Chat Unread Badge */}
+        <button
+          onClick={() => navigate('/soc-chat')}
+          className="relative text-slate-400 hover:text-cyan-300 p-2 rounded hover:bg-[#121b2f] transition-colors"
+          title="Internal SOC Chat & Secure Sharing"
+        >
+          <MessageSquare className="w-4 h-4" />
+          {chatUnreadCount > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-cyan-600 text-white text-[9px] font-bold flex items-center justify-center ring-2 ring-[#090e18]">
+              {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+            </span>
+          )}
+        </button>
 
         {/* Notification Bell */}
         <button

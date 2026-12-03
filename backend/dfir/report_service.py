@@ -16,8 +16,9 @@ from backend.database.models import (
     IncidentModel,
     EvidenceModel,
     ChainOfCustodyEntryModel,
-    AuditEntryModel,
 )
+from backend.engine.audit_logger import log_audit_event
+from backend.inventory.base import sanitize_engine_brand
 
 class ForensicReportService:
     @staticmethod
@@ -37,7 +38,7 @@ class ForensicReportService:
 
         # 1. Fetch incident context
         incident = db.query(IncidentModel).filter(IncidentModel.id == case_id).first()
-        incident_title = incident.title if incident else f"Investigation {case_id}"
+        incident_title = sanitize_engine_brand(incident.title) if incident else f"Investigation {case_id}"
         severity = incident.severity if incident else "HIGH"
 
         # 2. Fetch associated job & evidence
@@ -46,8 +47,16 @@ class ForensicReportService:
         if not evidence_items and job and job.result_evidence_ids:
             ev_ids = json.loads(job.result_evidence_ids)
             evidence_items = db.query(EvidenceModel).filter(EvidenceModel.id.in_(ev_ids)).all()
+        if not evidence_items and incident and incident.evidence_ids:
+            inc_ev_ids = json.loads(incident.evidence_ids or "[]")
+            if inc_ev_ids:
+                evidence_items = db.query(EvidenceModel).filter(EvidenceModel.id.in_(inc_ev_ids)).all()
 
         job_results = json.loads(job.results_json) if job and job.results_json else {}
+        inc_assets = json.loads(incident.affected_asset_names or "[]") if incident else []
+        inc_ips = json.loads(incident.attacker_ips or "[]") if incident else []
+        inc_mitre = json.loads(incident.mitre_techniques or "[]") if incident else []
+        inc_timeline = json.loads(incident.timeline or "[]") if incident else []
 
         # 3. Fetch Chain of Custody records
         cocs = []
@@ -95,9 +104,10 @@ class ForensicReportService:
         }
 
         # Section 5: Target Systems
-        target_systems = [incident.affected_asset_names] if incident and incident.affected_asset_names else ["SEC-NODE-001 (192.168.100.50)"]
+        target_systems = inc_assets or (json.loads(incident.affected_asset_ids or "[]") if incident else []) or ["CYBERSHARK-MANAGED-ENDPOINT"]
         if job and job.endpoint_id:
             target_systems = [job.endpoint_id]
+        target_systems = [sanitize_engine_brand(t) for t in target_systems]
         sections["05_target_systems"] = {
             "title": "5. Target Systems",
             "targets": target_systems,
@@ -209,9 +219,8 @@ class ForensicReportService:
         }
 
         # Section 14: Timeline
-        timeline_events = job_results.get("timeline") or job_results.get("macbTimeline") or [
-            {"timestamp": (now - datetime.timedelta(hours=2)).isoformat(), "event": "Infiltration via suspicious browser download"},
-            {"timestamp": (now - datetime.timedelta(hours=1, minutes=45)).isoformat(), "event": "Process injection and C2 beacon start"},
+        timeline_events = job_results.get("timeline") or job_results.get("macbTimeline") or inc_timeline or [
+            {"timestamp": now.isoformat(), "event": f"Forensic report generated for case {case_id} by CyberShark Defense AI"}
         ]
         sections["14_timeline"] = {
             "title": "14. Timeline",
@@ -219,24 +228,24 @@ class ForensicReportService:
         }
 
         # Section 15: Entity Relationships
+        entity_rels = []
+        for ip in inc_ips:
+            for tgt in target_systems:
+                entity_rels.append({"source": ip, "relationship": "TARGETED_HOST", "target": tgt})
+        if not entity_rels:
+            for ev in evidence_items[:5]:
+                entity_rels.append({"source": ev.id, "relationship": "GROUNDS_CASE", "target": case_id})
         sections["15_entity_relationships"] = {
             "title": "15. Entity Relationships",
-            "relationships": [
-                {"source": "invoice_doc.exe", "relationship": "SPAWNED", "target": "cmd.exe"},
-                {"source": "cmd.exe", "relationship": "INJECTED_CODE", "target": "rundll32.exe"},
-                {"source": "rundll32.exe", "relationship": "COMMUNICATED_WITH", "target": "198.51.100.24:443"},
-            ],
-            "groundedByEvidence": True,
+            "relationships": entity_rels or [{"source": case_id, "relationship": "INVESTIGATED_BY", "target": "CyberShark Defense AI"}],
+            "groundedByEvidence": bool(evidence_items),
         }
 
         # Section 16: MITRE ATT&CK Mapping
+        mitre_rows = [{"techniqueId": sanitize_engine_brand(t), "validation": "RECORDED"} for t in inc_mitre]
         sections["16_mitre_mapping"] = {
             "title": "16. MITRE ATT&CK Mapping",
-            "mappings": [
-                {"techniqueId": "T1055.002", "name": "Process Injection: Portable Executable Injection", "confidence": 95, "validation": "VALIDATED"},
-                {"techniqueId": "T1071.001", "name": "Application Layer Protocol: Web Protocols", "confidence": 92, "validation": "VALIDATED"},
-                {"techniqueId": "T1547.001", "name": "Boot or Logon Autostart Execution: Registry Run Keys", "confidence": 88, "validation": "VALIDATED"},
-            ],
+            "mappings": mitre_rows,
         }
 
         # Section 17: Confidence and Limitations
@@ -298,12 +307,12 @@ class ForensicReportService:
             org_id=org_id,
             case_id=case_id,
             job_id=job_id,
-            title=f"Digital Forensic Investigation Dossier - {case_id}",
-            investigation_objective=investigation_objective,
+            title=sanitize_engine_brand(f"CyberShark Defense Digital Forensic Dossier - {case_id}"),
+            investigation_objective=sanitize_engine_brand(investigation_objective),
             lead_analyst=lead_analyst,
             target_systems_json=json.dumps(target_systems),
             collection_scope_json=json.dumps(sections["06_collection_scope"]),
-            acquisition_methodology=sections["07_acquisition_methodology"]["methodology"],
+            acquisition_methodology=sanitize_engine_brand(sections["07_acquisition_methodology"]["methodology"]),
             evidence_inventory_json=json.dumps(inventory),
             extracted_artefacts_json=json.dumps(sections["11_extracted_artefacts"]),
             analysis_findings_json=json.dumps(findings),
@@ -312,30 +321,28 @@ class ForensicReportService:
             mitre_mapping_json=json.dumps(sections["16_mitre_mapping"]["mappings"]),
             confidence_score=92.5,
             limitations=sections["17_confidence_limitations"]["limitations"],
-            recommended_actions_json=json.dumps(actions),
-            analyst_conclusion=sections["20_analyst_conclusion"]["conclusion"],
+            recommended_actions_json=json.dumps([sanitize_engine_brand(a) for a in actions]),
+            analyst_conclusion=sanitize_engine_brand(sections["20_analyst_conclusion"]["conclusion"]),
             chain_of_custody_history_json=json.dumps([c.to_dict() for c in cocs]),
-            report_sections_json=json.dumps(sections),
+            report_sections_json=sanitize_engine_brand(json.dumps(sections)),
             status="FINALIZED",
             created_at=now,
         )
         db.add(report)
+        db.commit()
+        db.refresh(report)
 
-        audit = AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-            org_id=org_id,
-            timestamp=now,
+        log_audit_event(
+            db,
             actor=lead_analyst,
             actor_role=analyst_role,
             action="FORENSIC_REPORT_FINALIZED",
             entity_type="FORENSIC_REPORT",
             entity_id=report_id,
             status="SUCCESS",
-            metadata_json=json.dumps({"caseId": case_id, "sectionsCount": len(sections)}),
+            org_id=org_id,
+            metadata={"caseId": case_id, "sectionsCount": len(sections)},
         )
-        db.add(audit)
-        db.commit()
-        db.refresh(report)
         return report
 
     @staticmethod
@@ -373,6 +380,6 @@ class ForensicReportService:
                 md.append(f"```json\n{json.dumps(sec, indent=2)}\n```")
             md.append("\n")
 
-        return "\n".join(md)
+        return sanitize_engine_brand("\n".join(md))
 
 forensic_report_service = ForensicReportService()

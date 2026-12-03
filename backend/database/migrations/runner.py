@@ -13,7 +13,7 @@ from sqlalchemy import inspect, text
 from backend.database.session import engine as default_engine, Base
 import backend.database.models  # noqa: F401  Ensure all ORM models are registered
 
-LATEST_MIGRATION_VERSION = "2026.11.28.001"
+LATEST_MIGRATION_VERSION = "2026.12.01.001"
 
 
 def sqlite_safe_backup(db_path: str, backup_path: str) -> str:

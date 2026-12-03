@@ -118,7 +118,8 @@ class Settings(BaseSettings):
     # Security & JWT
     JWT_SECRET: str = os.getenv("JWT_SECRET", "CyberShark-SOC-SuperSecretKey-2026-ProductionSafe")
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
+    REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
     
     # Database
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./cybershark.db")
@@ -163,6 +164,30 @@ class Settings(BaseSettings):
     REDIS_URL: str = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
     REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")
 
+    # Wazuh Engine API (:55000) & Wazuh Indexer (:9200)
+    WAZUH_API_URL: str = os.getenv("WAZUH_API_URL", "https://127.0.0.1:55000")
+    WAZUH_API_USER: str = os.getenv("WAZUH_API_USER", "wazuh-wui")
+    WAZUH_API_PASSWORD: str = os.getenv("WAZUH_API_PASSWORD", "")
+    WAZUH_INDEXER_URL: str = os.getenv("WAZUH_INDEXER_URL", "")
+    WAZUH_INDEXER_USER: str = os.getenv("WAZUH_INDEXER_USER", "admin")
+    WAZUH_INDEXER_PASSWORD: str = os.getenv("WAZUH_INDEXER_PASSWORD", "")
+    WAZUH_VERIFY_SSL: bool = os.getenv("WAZUH_VERIFY_SSL", "false").lower() == "true"
+
+    # Network Syslog Receiver & Connector Credential Key
+    SYSLOG_ENABLED: bool = os.getenv("CYBERSHARK_SYSLOG_ENABLED", "false").lower() == "true"
+    SYSLOG_HOST: str = os.getenv("CYBERSHARK_SYSLOG_HOST", "0.0.0.0")
+    SYSLOG_UDP_PORT: int = int(os.getenv("CYBERSHARK_SYSLOG_UDP_PORT", "5514"))
+    SYSLOG_TCP_PORT: int = int(os.getenv("CYBERSHARK_SYSLOG_TCP_PORT", "5515"))
+    SYSLOG_DEFAULT_ORG_ID: str = os.getenv("CYBERSHARK_SYSLOG_ORG_ID", "ORG-CYBERSHARK")
+    DEDUP_WINDOW_SECONDS: int = int(os.getenv("CYBERSHARK_DEDUP_WINDOW_SECONDS", "60"))
+
+    # Optional External AI Provider Settings for Grounded Investigation Inventory Reports
+    AI_REPORT_PROVIDER: str = os.getenv("AI_REPORT_PROVIDER", "grounded_local")
+    AI_API_URL: str = os.getenv("AI_API_URL", "")
+    AI_API_KEY: str = os.getenv("AI_API_KEY", "")
+    AI_MODEL_NAME: str = os.getenv("AI_MODEL_NAME", "")
+    AI_TIMEOUT_SECONDS: int = int(os.getenv("AI_TIMEOUT_SECONDS", "20"))
+
     # Environment Mode (Strict Isolation: production | development | demo)
     ENVIRONMENT: str = os.getenv("CYBERSHARK_ENV", "production")
 
@@ -189,6 +214,28 @@ class Settings(BaseSettings):
         if self.INSTALLER_BASE_URL.strip():
             return self.INSTALLER_BASE_URL.strip().rstrip("/")
         return self.resolved_server_url
+
+    @property
+    def resolved_indexer_url(self) -> str:
+        return self.WAZUH_INDEXER_URL.strip() or self.OPENSEARCH_URL
+
+    @property
+    def resolved_indexer_user(self) -> str:
+        if self.WAZUH_INDEXER_URL.strip():
+            return self.WAZUH_INDEXER_USER or self.OPENSEARCH_USER
+        return self.OPENSEARCH_USER or self.WAZUH_INDEXER_USER
+
+    @property
+    def resolved_indexer_password(self) -> str:
+        if self.WAZUH_INDEXER_URL.strip():
+            return self.WAZUH_INDEXER_PASSWORD or self.OPENSEARCH_PASSWORD
+        return self.OPENSEARCH_PASSWORD or self.WAZUH_INDEXER_PASSWORD
+
+    @property
+    def resolved_indexer_verify_ssl(self) -> bool:
+        if self.WAZUH_INDEXER_URL.strip():
+            return self.WAZUH_VERIFY_SSL
+        return self.OPENSEARCH_VERIFY_CERTS
 
     @property
     def is_production(self) -> bool:

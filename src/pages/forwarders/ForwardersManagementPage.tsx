@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { apiClient } from '../../services/api/client';
 import {
+  engineApi,
+  EngineOverviewResponse,
+  OnboardingCommandsResponse,
+} from '../../services/api/engine';
+import {
   Radio,
   Plus,
   RefreshCw,
@@ -9,6 +14,11 @@ import {
   Terminal,
   KeyRound,
   Activity,
+  Server,
+  AlertTriangle,
+  RotateCw,
+  Trash2,
+  Tags,
 } from 'lucide-react';
 
 interface ForwarderSummary {
@@ -43,15 +53,71 @@ export const ForwardersManagementPage: React.FC = () => {
   const [forwarders, setForwarders] = useState<any[]>([]);
   const [summary, setSummary] = useState<ForwarderSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [enrollData, setEnrollData] = useState<any>(null);
   const [copiedBash, setCopiedBash] = useState(false);
   const [copiedPs, setCopiedPs] = useState(false);
   const [copiedFw, setCopiedFw] = useState(false);
+  const [copiedEnginePs, setCopiedEnginePs] = useState(false);
+  const [copiedEngineBash, setCopiedEngineBash] = useState(false);
   const [targetScope, setTargetScope] = useState<'lan' | 'local'>('lan');
   const [selectedServerUrl, setSelectedServerUrl] = useState<string>('');
   const [showTroubleshooting, setShowTroubleshooting] = useState(false);
+
+  // CyberShark Engine Agent Overview & Onboarding state
+  const [engineOverview, setEngineOverview] = useState<EngineOverviewResponse | null>(null);
+  const [engineLoading, setEngineLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [agentSearch, setAgentSearch] = useState<string>('');
+  const [enrollTab, setEnrollTab] = useState<'GATEWAY' | 'AGENT'>('GATEWAY');
+  const [onboardingCmds, setOnboardingCmds] = useState<OnboardingCommandsResponse | null>(null);
+  const [onboardGroup, setOnboardGroup] = useState<string>('default');
+  const [onboardAgentName, setOnboardAgentName] = useState<string>('');
+
+  const fetchEngineOverview = async (
+    stOverride?: string,
+    grpOverride?: string,
+    qOverride?: string
+  ) => {
+    setEngineLoading(true);
+    try {
+      const st = stOverride ?? statusFilter;
+      const grp = grpOverride ?? groupFilter;
+      const q = qOverride ?? agentSearch;
+      const data = await engineApi.getOverview({
+        status_filter: st !== 'all' ? st : undefined,
+        group: grp !== 'all' ? grp : undefined,
+        search: q.trim() || undefined,
+      });
+      setEngineOverview(data);
+    } catch (e: any) {
+      setEngineOverview({
+        orgId: 'default-org',
+        engine_connected: false,
+        engine_error: String(e?.response?.data?.detail || e?.message || 'CyberShark Engine overview unavailable'),
+        summary: { active: 0, disconnected: 0, pending: 0, never_connected: 0, total: 0 },
+        agents: [],
+        groups: [],
+      });
+    } finally {
+      setEngineLoading(false);
+    }
+  };
+
+  const fetchOnboardingCommands = async (grp?: string, agName?: string) => {
+    try {
+      const cmds = await engineApi.getOnboardingCommands({
+        group: (grp ?? onboardGroup) || 'default',
+        agentName: (agName ?? onboardAgentName).trim() || undefined,
+      });
+      setOnboardingCmds(cmds);
+    } catch {
+      // Non-fatal if token modal only is used
+    }
+  };
 
   const fetchForwarders = async () => {
     setLoading(true);
@@ -62,16 +128,78 @@ export const ForwardersManagementPage: React.FC = () => {
       ]);
       setForwarders(Array.isArray(listRes.data) ? listRes.data : []);
       setSummary(summaryRes.data || null);
-    } catch (e) {
-      console.error('Failed to load forwarders:', e);
+      setErrorMsg(null);
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || e?.message || 'Failed to load forwarders from gateway';
+      setErrorMsg(String(detail));
     } finally {
       setLoading(false);
     }
+    fetchEngineOverview();
   };
 
   useEffect(() => {
     fetchForwarders();
   }, []);
+
+  const handleEngineRestart = async (agentId: string) => {
+    try {
+      const res = await engineApi.restartAgent(agentId);
+      setActionMsg(
+        res.restarted
+          ? `Restart signal dispatched to CyberShark Forwarder ${agentId}.`
+          : `Restart failed for ${agentId}: ${res.engine_error || 'CyberShark Engine offline'}`
+      );
+      await fetchEngineOverview();
+    } catch (e: any) {
+      setActionMsg(`Failed to restart forwarder ${agentId}: ${e?.response?.data?.detail || e?.message}`);
+    }
+  };
+
+  const handleEngineDelete = async (agentId: string) => {
+    if (!confirm(`Remove CyberShark Engine agent ${agentId}?`)) return;
+    try {
+      const res = await engineApi.deleteAgent(agentId);
+      setActionMsg(
+        res.deleted
+          ? `Removed CyberShark Engine agent ${agentId}.`
+          : `Delete failed for ${agentId}: ${res.engine_error || 'Error'}`
+      );
+      await fetchForwarders();
+    } catch (e: any) {
+      setActionMsg(`Failed to remove agent ${agentId}: ${e?.response?.data?.detail || e?.message}`);
+    }
+  };
+
+  const handleAssignGroup = async (agentId: string) => {
+    const grp = window.prompt(`Assign group name to agent ${agentId}:`, 'default');
+    if (!grp || !grp.trim()) return;
+    try {
+      const res = await engineApi.assignGroup(agentId, grp.trim());
+      setActionMsg(
+        res.assigned
+          ? `Assigned agent ${agentId} to group '${grp.trim()}'.`
+          : `Group assignment failed: ${res.engine_error || 'CyberShark Engine offline'}`
+      );
+      await fetchEngineOverview();
+    } catch (e: any) {
+      setActionMsg(`Group assign failed: ${e?.response?.data?.detail || e?.message}`);
+    }
+  };
+
+  const handleRemoveGroup = async (agentId: string, grp: string) => {
+    try {
+      const res = await engineApi.removeGroup(agentId, grp);
+      setActionMsg(
+        res.removed
+          ? `Removed agent ${agentId} from group '${grp}'.`
+          : `Group removal failed: ${res.engine_error || 'CyberShark Engine offline'}`
+      );
+      await fetchEngineOverview();
+    } catch (e: any) {
+      setActionMsg(`Group remove failed: ${e?.response?.data?.detail || e?.message}`);
+    }
+  };
 
   const handleGenerateToken = async (scopeOverride?: 'lan' | 'local', serverUrlOverride?: string) => {
     const scopeToUse = scopeOverride ?? targetScope;
@@ -146,11 +274,25 @@ export const ForwardersManagementPage: React.FC = () => {
             onClick={fetchForwarders}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0c1220] hover:bg-[#121b2f] border border-[#1e2d47] rounded text-slate-300 transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || engineLoading ? 'animate-spin text-cyan-400' : ''}`} />
             <span>Refresh Fleet</span>
           </button>
           <button
-            onClick={() => handleGenerateToken()}
+            onClick={() => {
+              setEnrollTab('AGENT');
+              setEnrollModalOpen(true);
+              fetchOnboardingCommands();
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0c1220] hover:bg-[#16223b] border border-cyan-800/80 text-cyan-300 rounded font-bold transition-colors"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span>CyberShark Forwarder CLI</span>
+          </button>
+          <button
+            onClick={() => {
+              setEnrollTab('GATEWAY');
+              handleGenerateToken();
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold shadow-sm transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -158,6 +300,27 @@ export const ForwardersManagementPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {engineOverview && !engineOverview.engine_connected && (
+        <div className="px-3 py-2 bg-amber-950/40 border border-amber-800/70 rounded text-amber-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              <strong>CyberShark Engine Offline:</strong> {engineOverview.engine_error || 'Live agent control plane unreachable'}. Gateway-enrolled forwarders remain accessible below.
+            </span>
+          </div>
+          <button onClick={() => fetchEngineOverview()} className="underline text-amber-300 hover:text-white shrink-0">
+            Retry
+          </button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="px-3 py-2 bg-red-950/60 border border-red-800 rounded text-red-200 flex items-center justify-between">
+          <span>API Error: {errorMsg}</span>
+          <button onClick={fetchForwarders} className="underline text-red-300 hover:text-white ml-4">Retry</button>
+        </div>
+      )}
 
       {actionMsg && (
         <div className="px-3 py-2 bg-[#0c1220] border border-cyan-800/70 rounded text-cyan-200 flex items-center justify-between">
@@ -265,11 +428,14 @@ export const ForwardersManagementPage: React.FC = () => {
                       </td>
                       <td className="py-2.5 px-3">
                         <span className="text-cyan-400 font-bold">{(f.bufferUtilization ?? 0).toFixed(1)}%</span>
+                        <div className="text-[10px] text-slate-500">
+                          Buffered: {(f.pendingEvents ?? f.eventsBuffered ?? 0).toLocaleString()}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-slate-200 font-bold">
                         <div>{(f.eventsDelivered ?? 0).toLocaleString()}</div>
                         <div className="text-[10px] text-slate-500 font-normal">
-                          {f.lastEventIndexedAt ? `Last: ${new Date(f.lastEventIndexedAt).toLocaleString()}` : 'No indexed events'}
+                          Collected: {(f.eventsCollected ?? 0).toLocaleString()} • {f.lastEventIndexedAt ? `Last: ${new Date(f.lastEventIndexedAt).toLocaleString()}` : 'No indexed events'}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-slate-400">
@@ -319,25 +485,336 @@ export const ForwardersManagementPage: React.FC = () => {
         </div>
       </div>
 
+      {/* CyberShark Engine Agent Lifecycle & Group Operations */}
+      <div className="bg-[#0c1220] border border-[#182235] rounded-lg overflow-hidden">
+        <div className="p-3 border-b border-[#182235] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-cyan-400" />
+            <span className="font-bold text-slate-100">CYBERSHARK ENGINE ENDPOINT AGENTS</span>
+            <span
+              className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                engineOverview?.engine_connected
+                  ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                  : 'bg-amber-950 text-amber-300 border-amber-800'
+              }`}
+            >
+              {engineOverview?.engine_connected ? 'ENGINE CONNECTED' : 'ENGINE OFFLINE'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/70 text-emerald-300">
+              Active: {engineOverview?.summary?.active ?? 0}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-800/70 text-amber-300">
+              Disconnected: {engineOverview?.summary?.disconnected ?? 0}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-sky-950/60 border border-sky-800/70 text-sky-300">
+              Pending: {engineOverview?.summary?.pending ?? 0}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+              Never Connected: {engineOverview?.summary?.never_connected ?? 0}
+            </span>
+          </div>
+        </div>
+
+        {/* Agent Filter Bar */}
+        <div className="p-2.5 bg-[#080d17] border-b border-[#182235] flex flex-wrap items-center gap-2">
+          <input
+            value={agentSearch}
+            onChange={(e) => setAgentSearch(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && fetchEngineOverview(statusFilter, groupFilter, e.currentTarget.value)}
+            placeholder="Filter agents by hostname, ID, or IP..."
+            className="bg-[#0c1220] border border-[#1e2d47] rounded px-2.5 py-1 text-slate-200 min-w-[220px]"
+          />
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              const v = e.target.value;
+              setStatusFilter(v);
+              fetchEngineOverview(v, groupFilter, agentSearch);
+            }}
+            className="bg-[#0c1220] border border-[#1e2d47] rounded px-2 py-1 text-slate-200"
+          >
+            <option value="all">All Statuses</option>
+            <option value="active">Active</option>
+            <option value="disconnected">Disconnected</option>
+            <option value="pending">Pending</option>
+            <option value="never_connected">Never Connected</option>
+          </select>
+          <select
+            value={groupFilter}
+            onChange={(e) => {
+              const v = e.target.value;
+              setGroupFilter(v);
+              fetchEngineOverview(statusFilter, v, agentSearch);
+            }}
+            className="bg-[#0c1220] border border-[#1e2d47] rounded px-2 py-1 text-slate-200"
+          >
+            <option value="all">All Groups</option>
+            {(engineOverview?.groups || []).map((g) => (
+              <option key={g.name} value={g.name}>
+                {g.name} ({g.count ?? 0})
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => fetchEngineOverview()}
+            className="px-2.5 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-cyan-300"
+          >
+            Apply Filters
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          {!engineOverview?.agents || engineOverview.agents.length === 0 ? (
+            <div className="p-6 text-center text-slate-500">
+              {engineOverview?.engine_connected
+                ? '0 CyberShark Engine agents match the selected filter.'
+                : 'No live CyberShark Engine agents loaded while the engine control plane is offline.'}
+            </div>
+          ) : (
+            <table className="w-full text-left">
+              <thead className="bg-[#080d17] border-b border-[#182235] text-slate-400 text-[11px]">
+                <tr>
+                  <th className="py-2 px-3">Agent Hostname / ID</th>
+                  <th className="py-2 px-3">OS / Version</th>
+                  <th className="py-2 px-3">IP Address</th>
+                  <th className="py-2 px-3">Status</th>
+                  <th className="py-2 px-3">Groups</th>
+                  <th className="py-2 px-3">Last KeepAlive</th>
+                  <th className="py-2 px-3 text-right">Engine Controls</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#182235]">
+                {engineOverview.agents.map((ag) => {
+                  const stUpper = String(ag.status || 'UNKNOWN').toUpperCase();
+                  const badgeCls = STATUS_BADGE_STYLES[stUpper] || 'bg-slate-900 text-slate-300 border border-slate-700';
+                  return (
+                    <tr key={ag.id} className="hover:bg-[#121b2f] transition-colors">
+                      <td className="py-2 px-3">
+                        <div className="font-bold text-slate-200">{ag.hostname}</div>
+                        <div className="text-[10px] text-cyan-400">Agent {ag.id}</div>
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">
+                        {ag.osType || 'Unknown OS'} {ag.version ? `• ${ag.version}` : ''}
+                      </td>
+                      <td className="py-2 px-3 text-slate-400">{ag.ipAddress || '—'}</td>
+                      <td className="py-2 px-3">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${badgeCls}`}>
+                          {stUpper}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(ag.groups || []).map((grp) => (
+                            <span
+                              key={grp}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[#121b2f] border border-[#1e2d47] rounded text-[10px] text-cyan-300"
+                            >
+                              {grp}
+                              <button
+                                onClick={() => handleRemoveGroup(ag.id, grp)}
+                                title={`Remove from ${grp}`}
+                                className="text-slate-400 hover:text-red-400"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                          <button
+                            onClick={() => handleAssignGroup(ag.id)}
+                            title="Assign group"
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-[#080d17] hover:bg-[#16223b] border border-[#1e2d47] rounded text-[10px] text-slate-300"
+                          >
+                            <Tags className="w-2.5 h-2.5" />+
+                          </button>
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 text-slate-400">
+                        {ag.lastHeartbeat ? new Date(ag.lastHeartbeat).toLocaleString() : 'Never'}
+                      </td>
+                      <td className="py-2 px-3 text-right space-x-1 whitespace-nowrap">
+                        <button
+                          onClick={() => handleEngineRestart(ag.id)}
+                          className="px-2 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-cyan-300 inline-flex items-center gap-1"
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          <span>Restart</span>
+                        </button>
+                        <button
+                          onClick={() => handleEngineDelete(ag.id)}
+                          className="px-2 py-1 bg-red-950/60 hover:bg-red-900 border border-red-800/80 rounded text-red-300 inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
       {/* Enrollment Token Modal */}
-      {enrollModalOpen && enrollData && (
+      {enrollModalOpen && (enrollTab === 'AGENT' || enrollData) && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-[#0c1220] border border-[#1f2d47] rounded-xl max-w-2xl w-full p-4 space-y-3 font-mono text-xs shadow-2xl my-8">
-            <div className="flex items-center justify-between border-b border-[#182235] pb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
               <span className="font-bold text-white flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-cyan-400" />
                 FORWARDER ENROLLMENT &amp; INSTALLER CENTER
               </span>
               <div className="flex items-center gap-2">
-                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  enrollData.installerStatus === 'INSTALLER_AVAILABLE'
-                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                    : 'bg-red-950 text-red-300 border border-red-800'
-                }`}>
-                  {enrollData.installerStatus || 'INSTALLER_UNAVAILABLE'}
-                </span>
+                <div className="flex items-center bg-[#070b14] border border-[#182235] rounded p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEnrollTab('GATEWAY');
+                      if (!enrollData) handleGenerateToken();
+                    }}
+                    className={`px-2 py-1 rounded ${
+                      enrollTab === 'GATEWAY' ? 'bg-cyan-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Gateway Forwarder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEnrollTab('AGENT');
+                      fetchOnboardingCommands();
+                    }}
+                    className={`px-2 py-1 rounded ${
+                      enrollTab === 'AGENT' ? 'bg-cyan-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    CyberShark Endpoint Forwarder
+                  </button>
+                </div>
                 <button onClick={() => setEnrollModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
               </div>
+            </div>
+
+            {enrollTab === 'AGENT' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-2.5 bg-[#070b14] border border-[#16223b] rounded">
+                  <div>
+                    <label className="text-[10px] text-slate-400 block mb-1">Agent Group</label>
+                    <input
+                      value={onboardGroup}
+                      onChange={(e) => setOnboardGroup(e.target.value)}
+                      className="w-full bg-[#060a12] border border-[#1e2d47] rounded p-1.5 text-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block mb-1">Agent Name (optional)</label>
+                    <input
+                      value={onboardAgentName}
+                      onChange={(e) => setOnboardAgentName(e.target.value)}
+                      placeholder="e.g. WIN-WORKSTATION-01"
+                      className="w-full bg-[#060a12] border border-[#1e2d47] rounded p-1.5 text-slate-200"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      onClick={() => fetchOnboardingCommands(onboardGroup, onboardAgentName)}
+                      className="w-full py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold"
+                    >
+                      Refresh Commands
+                    </button>
+                  </div>
+                </div>
+
+                {onboardingCmds ? (
+                  <>
+                    <div className="text-[11px] text-slate-400">
+                      Brand: <strong className="text-cyan-300">{onboardingCmds.brand}</strong> • Manager Host:{' '}
+                      <strong className="text-slate-200">{onboardingCmds.managerHost}</strong> • Group:{' '}
+                      <strong className="text-slate-200">{onboardingCmds.group}</strong>
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                        Windows PowerShell (CyberShark Forwarder):
+                      </span>
+                      <div className="relative">
+                        <pre className="p-2.5 pr-9 bg-[#060a12] border border-[#182235] rounded text-slate-200 text-[10px] overflow-x-auto whitespace-pre-wrap break-all">
+                          {onboardingCmds.windowsPowershell}
+                        </pre>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(onboardingCmds.windowsPowershell || '');
+                            setCopiedEnginePs(true);
+                            setTimeout(() => setCopiedEnginePs(false), 2000);
+                          }}
+                          className="absolute right-2 top-2 p-1 bg-[#121b2f] hover:bg-[#1a2742] rounded text-slate-300 border border-[#1e2d47]"
+                        >
+                          {copiedEnginePs ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                        Linux Bash (CyberShark Forwarder):
+                      </span>
+                      <div className="relative">
+                        <pre className="p-2.5 pr-9 bg-[#060a12] border border-[#182235] rounded text-slate-200 text-[10px] overflow-x-auto whitespace-pre-wrap break-all">
+                          {onboardingCmds.linuxBash}
+                        </pre>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(onboardingCmds.linuxBash || '');
+                            setCopiedEngineBash(true);
+                            setTimeout(() => setCopiedEngineBash(false), 2000);
+                          }}
+                          className="absolute right-2 top-2 p-1 bg-[#121b2f] hover:bg-[#1a2742] rounded text-slate-300 border border-[#1e2d47]"
+                        >
+                          {copiedEngineBash ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="p-4 bg-[#070b14] border border-[#16223b] rounded text-slate-400">
+                    Loading CyberShark Forwarder onboarding commands...
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-[#182235]">
+                  <button
+                    onClick={() => fetchEngineOverview()}
+                    className="px-3 py-1.5 bg-[#121b2f] hover:bg-[#1a2742] text-slate-200 rounded border border-[#1e2d47]"
+                  >
+                    Verify Agent Check-In
+                  </button>
+                  <button
+                    onClick={() => setEnrollModalOpen(false)}
+                    className="px-4 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {enrollTab === 'GATEWAY' && enrollData && (
+              <>
+            <div className="flex items-center justify-end">
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                enrollData.installerStatus === 'INSTALLER_AVAILABLE'
+                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                  : 'bg-red-950 text-red-300 border border-red-800'
+              }`}>
+                {enrollData.installerStatus || 'INSTALLER_UNAVAILABLE'}
+              </span>
             </div>
 
             {/* Target Network Selector (Localhost vs LAN Multi-Laptop) */}
@@ -585,6 +1062,8 @@ export const ForwardersManagementPage: React.FC = () => {
                 Done
               </button>
             </div>
+              </>
+            )}
           </div>
         </div>
       )}

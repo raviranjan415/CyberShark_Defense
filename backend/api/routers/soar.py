@@ -1,6 +1,7 @@
 """
 CyberShark Defense AI — SOAR Automation & Policy Router
-Provides playbook orchestration, approval gates, policy simulation, and the 12-Step Evidence-Before-Action sequence.
+Provides playbook orchestration, dry-run simulation previews, human approval gates,
+CyberShark Engine Active Response execution, and the 12-Step Evidence-Before-Action sequence.
 """
 
 from typing import Optional, Dict, Any, List
@@ -14,11 +15,25 @@ from backend.engine.soar_engine import soar_engine
 
 router = APIRouter(tags=["SOAR Automation & Policies"])
 
+
 class ApprovalRequest(BaseModel):
     approverName: Optional[str] = None
+    dryRun: bool = False
+
 
 class RejectionRequest(BaseModel):
     rejectorName: Optional[str] = None
+
+
+class CreateSoarActionRequest(BaseModel):
+    incidentId: str
+    actionType: str  # BLOCK_IP, BLOCK_IP_FIREWALL, ISOLATE_ENDPOINT, RESTART_AGENT, RUN_FIM_SCAN
+    targetEntity: str
+    targetType: str = "ENDPOINT"
+    agentId: Optional[str] = None
+    ttlSeconds: int = 3600
+    dryRun: bool = False
+
 
 class EvidenceBeforeActionRequest(BaseModel):
     incidentId: str
@@ -26,6 +41,7 @@ class EvidenceBeforeActionRequest(BaseModel):
     targetEntity: str
     targetType: str = "ENDPOINT"
     emergencyOverride: bool = False
+
 
 @router.get("/soar/actions")
 def get_action_requests(
@@ -36,10 +52,71 @@ def get_action_requests(
     actions = db.query(SOARActionModel).filter(SOARActionModel.org_id == tenant_id).all()
     return [a.to_dict() for a in actions]
 
+
+@router.post("/soar/actions")
+def create_or_simulate_soar_action(
+    req: CreateSoarActionRequest,
+    dry_run: Optional[bool] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("SOAR_EXECUTE_ACTION")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Queue a SOAR Active Response action behind approval gate or return non-mutating dry-run simulation."""
+    is_dry = req.dryRun if dry_run is None else bool(dry_run)
+    if is_dry:
+        return soar_engine.simulate_action(
+            db=db,
+            org_id=tenant_id,
+            action_type=req.actionType,
+            target_entity=req.targetEntity,
+            target_type=req.targetType,
+            incident_id=req.incidentId,
+            agent_id=req.agentId,
+            ttl_seconds=req.ttlSeconds,
+        )
+    return soar_engine.create_action_request(
+        db=db,
+        org_id=tenant_id,
+        incident_id=req.incidentId,
+        action_type=req.actionType,
+        target_entity=req.targetEntity,
+        target_type=req.targetType,
+        analyst_name=current_user.name or current_user.email,
+        analyst_role=current_user.role,
+        agent_id=req.agentId,
+        ttl_seconds=req.ttlSeconds,
+    )
+
+
+@router.post("/soar/actions/{action_id}/dry-run")
+async def dry_run_soar_action(
+    action_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    action = db.query(SOARActionModel).filter(SOARActionModel.id == action_id).first()
+    if not action:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
+    verify_tenant_access(action.org_id, tenant_id)
+    res = await soar_engine.approve_and_dispatch_action(
+        db=db,
+        org_id=tenant_id,
+        action_id=action_id,
+        approver_name=current_user.name or current_user.email,
+        approver_role=current_user.role,
+        dry_run=True,
+    )
+    if not res:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
+    return res
+
+
 @router.post("/soar/actions/{action_id}/approve")
-def approve_action(
+async def approve_action(
     action_id: str,
     req: Optional[ApprovalRequest] = None,
+    dry_run: Optional[bool] = None,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("SOAR_APPROVE_ACTION")),
     tenant_id: str = Depends(get_current_tenant_id),
@@ -48,11 +125,24 @@ def approve_action(
     if not action:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
+
     actor_name = (req.approverName if req and req.approverName else None) or current_user.name
-    res = soar_engine.approve_action(action_id, actor_name)
+    is_dry = bool(req.dryRun) if (req and dry_run is None) else bool(dry_run)
+    try:
+        res = await soar_engine.approve_and_dispatch_action(
+            db=db,
+            org_id=tenant_id,
+            action_id=action_id,
+            approver_name=actor_name,
+            approver_role=current_user.role,
+            dry_run=is_dry,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     return res
+
 
 @router.post("/soar/actions/{action_id}/reject")
 def reject_action(
@@ -67,10 +157,11 @@ def reject_action(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
     actor_name = (req.rejectorName if req and req.rejectorName else None) or current_user.name
-    res = soar_engine.reject_action(action_id, actor_name)
+    res = soar_engine.reject_action(action_id, actor_name, rejector_role=current_user.role)
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     return res
+
 
 @router.post("/soar/actions/{action_id}/rollback")
 def rollback_action(
@@ -85,10 +176,11 @@ def rollback_action(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
     actor_name = (req.approverName if req and req.approverName else None) or current_user.name
-    res = soar_engine.rollback_action(action_id, actor_name)
+    res = soar_engine.rollback_action(action_id, actor_name, operator_role=current_user.role)
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     return res
+
 
 @router.post("/soar/evidence-before-action")
 def execute_evidence_before_action(
@@ -112,13 +204,16 @@ def execute_evidence_before_action(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("error", "Failed to execute sequence."))
     return res
 
+
 @router.get("/soar/playbooks")
 def get_playbooks(current_user: UserModel = Depends(get_current_user)):
     return soar_engine.get_playbooks()
 
+
 @router.get("/policies")
 def get_policies(current_user: UserModel = Depends(get_current_user)):
     return soar_engine.get_policies()
+
 
 @router.post("/policies/simulate/{scenario_id}")
 def simulate_policy_scenario(
@@ -149,7 +244,7 @@ def simulate_policy_scenario(
         "evidenceConfidence": round(sum(a.evidence_trust_score or 0 for a in assets) / max(len(assets), 1)) if assets else 0,
         "simulationAssumptions": [
             "Computed from live tenant asset risk scores and active high/critical alert counts",
-            "Assumes CyberShark forwarder heartbeat communication remains allowlisted during isolation"
+            "Assumes CyberShark forwarder heartbeat communication remains allowlisted during isolation",
         ],
     }
 
@@ -215,7 +310,7 @@ def execute_playbook(
     executed_steps = []
     for idx, step in enumerate(steps):
         action_type = step.get("actionType", "LOG_NOTE")
-        if action_type in ("ISOLATE_ENDPOINT", "BLOCK_IP", "REVOKE_USER_SESSION", "KILL_PROCESS"):
+        if action_type in ("ISOLATE_ENDPOINT", "BLOCK_IP", "BLOCK_IP_FIREWALL", "REVOKE_USER_SESSION", "KILL_PROCESS", "RESTART_AGENT", "RUN_FIM_SCAN"):
             res = soar_engine.execute_evidence_before_action(
                 incident_id=req.incidentId,
                 action_type=action_type,
@@ -234,6 +329,7 @@ def execute_playbook(
         action="PLAYBOOK_EXECUTED",
         entity_type="PLAYBOOK",
         entity_id=playbook_id,
+        org_id=tenant_id,
         metadata={"incidentId": req.incidentId, "stepsExecuted": len(executed_steps)},
     )
     return {"playbookId": playbook_id, "stepsExecuted": len(executed_steps), "results": executed_steps}

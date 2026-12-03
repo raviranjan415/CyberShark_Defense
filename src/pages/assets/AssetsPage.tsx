@@ -2,23 +2,24 @@ import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { assetsApi } from '../../services/api/assets';
-import { Asset, AssetType, AssetLocation } from '../../types';
 import { RiskScoreBadge } from '../../components/security/RiskScoreBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
-import { Button } from '../../components/ui/Button';
 import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
-import { formatTimestamp } from '../../utils/formatters';
-import { Server, Search, ExternalLink, ShieldCheck, Filter } from 'lucide-react';
-import { cn } from '../../utils/cn';
+import { Server, Search, ExternalLink, Layers } from 'lucide-react';
 
 export const AssetsPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [locationFilter, setLocationFilter] = useState<string>('all');
 
-  const { data: assets, isLoading } = useQuery({
+  const { data: assets, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['assets-inventory'],
     queryFn: assetsApi.getAssets,
+  });
+
+  const { data: modulesData } = useQuery({
+    queryKey: ['inventory-modules'],
+    queryFn: assetsApi.getInventoryModules,
   });
 
   const filteredAssets = (assets || []).filter((ast) => {
@@ -60,6 +61,28 @@ export const AssetsPage: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {/* Pluggable Inventory Modules */}
+      {modulesData && modulesData.modules.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#080d17] border border-[#182235] px-3 py-2 rounded-lg font-mono text-[11px]">
+          <div className="flex items-center gap-2 text-slate-400">
+            <Layers className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="uppercase font-bold text-slate-300">Active Inventory Modules:</span>
+            {modulesData.modules.map((mod) => (
+              <span
+                key={mod.moduleId}
+                title={mod.description}
+                className="px-2 py-0.5 bg-cyan-950/50 border border-cyan-800/70 rounded text-cyan-300"
+              >
+                {mod.displayName} v{mod.version} ({mod.capabilities.length} collectors)
+              </span>
+            ))}
+          </div>
+          <span className="text-[10px] text-slate-500">
+            Select any host below to inspect OS, Packages, Ports, Processes &amp; FIM
+          </span>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs">
@@ -108,8 +131,14 @@ export const AssetsPage: React.FC = () => {
       <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg overflow-x-auto shadow-inner">
         {isLoading ? (
           <LoadingSpinner size="lg" text="Enumerating network assets..." />
+        ) : isError ? (
+          <div className="p-6 m-4 bg-red-950/60 border border-red-800 rounded-lg text-xs font-mono text-red-200 space-y-2">
+            <div className="font-bold">Failed to Load Asset Inventory</div>
+            <div>{String((error as any)?.response?.data?.detail || (error as any)?.message || 'Backend API request failed')}</div>
+            <button onClick={() => refetch()} className="px-3 py-1 bg-red-900 hover:bg-red-800 rounded text-white">Retry</button>
+          </div>
         ) : filteredAssets.length === 0 ? (
-          <EmptyState title="No Assets Found" description="Try widening your search terms." />
+          <EmptyState title="0 Assets Found — Check Connected Forwarders" description="Enroll an endpoint forwarder or clear search filters to view monitored hosts." />
         ) : (
           <table className="w-full text-left font-mono text-xs border-collapse">
             <thead className="bg-[#080d17] border-b border-[#1f2d47] text-slate-400 uppercase text-[10px] tracking-wider">

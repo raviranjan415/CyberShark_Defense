@@ -2,6 +2,24 @@ import { apiClient, USE_MOCK_API } from './client';
 import { SOARActionRequest, Playbook, PolicyRule, PolicySimulationScenario } from '../../types';
 import { mockStateStore } from '../mock/mockStore';
 
+export interface SoarDryRunPreview {
+  dryRun: true;
+  executed: false;
+  actionId?: string;
+  approvalStatus?: string;
+  requiresApproval?: boolean;
+  actionType: string;
+  targetEntity: string;
+  targetType?: string;
+  incidentId?: string;
+  targetAgentIds: string[];
+  command: string;
+  arguments: string[];
+  dispatchMode: string;
+  expectedRollback: string;
+  policyRule?: string;
+}
+
 export const soarApi = {
   async getActionRequests(): Promise<SOARActionRequest[]> {
     if (USE_MOCK_API) {
@@ -12,13 +30,37 @@ export const soarApi = {
     return response.data;
   },
 
-  async approveAction(actionId: string, approverName: string): Promise<SOARActionRequest | null> {
+  async createAction(payload: {
+    incidentId: string;
+    actionType: string;
+    targetEntity: string;
+    targetType?: string;
+    agentId?: string;
+    ttlSeconds?: number;
+    dryRun?: boolean;
+    title?: string;
+  }): Promise<SOARActionRequest | SoarDryRunPreview> {
+    const response = await apiClient.post<SOARActionRequest | SoarDryRunPreview>('/soar/actions', payload);
+    return response.data;
+  },
+
+  async dryRunAction(actionId: string): Promise<SoarDryRunPreview> {
+    const response = await apiClient.post<SoarDryRunPreview>(`/soar/actions/${actionId}/dry-run`);
+    return response.data;
+  },
+
+  async approveAction(
+    actionId: string,
+    approverName: string,
+    dryRun = false
+  ): Promise<SOARActionRequest | null> {
     if (USE_MOCK_API) {
       await new Promise((r) => setTimeout(r, 450));
       return mockStateStore.approveSoarAction(actionId, approverName);
     }
     const response = await apiClient.post<SOARActionRequest>(`/soar/actions/${actionId}/approve`, {
       approverName,
+      dryRun,
     });
     return response.data;
   },

@@ -1,17 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useUIStore } from '../../store/uiStore';
-import { aiApi } from '../../services/api/ai';
-import { AISearchInterpretation } from '../../types';
-import { Search, Sparkles, ArrowRight, Loader2, FileText, Server, Flame, X } from 'lucide-react';
+import { aiApi, AISearchResponse } from '../../services/api/ai';
+import { USE_MOCK_API } from '../../services/api/client';
+import { Search, Sparkles, ArrowRight, Loader2, FileText, Server, Flame, X, Terminal, AlertTriangle } from 'lucide-react';
 import { SeverityBadge } from '../security/SeverityBadge';
-import { cn } from '../../utils/cn';
 
 export const GlobalSearchModal: React.FC = () => {
   const { globalSearchOpen, setGlobalSearchOpen } = useUIStore();
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<AISearchInterpretation | null>(null);
+  const [result, setResult] = useState<AISearchResponse | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const navigate = useNavigate();
 
   // Keyboard shortcut cmd+k / ctrl+k listener
@@ -33,13 +33,24 @@ export const GlobalSearchModal: React.FC = () => {
   useEffect(() => {
     if (!query.trim()) {
       setResult(null);
+      setErrorMsg(null);
       return;
     }
     const timer = setTimeout(async () => {
       setLoading(true);
+      setErrorMsg(null);
       try {
         const res = await aiApi.executeAISearch(query);
         setResult(res);
+      } catch (err: any) {
+        setResult(null);
+        setErrorMsg(
+          String(
+            err?.response?.data?.detail ||
+              err?.message ||
+              (USE_MOCK_API ? 'Demo search failed' : 'Live AI/Search query unavailable — press Enter to run directly in CSQL Explorer.')
+          )
+        );
       } finally {
         setLoading(false);
       }
@@ -54,11 +65,18 @@ export const GlobalSearchModal: React.FC = () => {
     navigate(url);
   };
 
+  const handleRunInCsql = (rawQuery?: string) => {
+    const q = (rawQuery || query).trim();
+    if (!q) return;
+    setGlobalSearchOpen(false);
+    navigate(`/search?q=${encodeURIComponent(q)}`);
+  };
+
   const sampleQueries = [
-    '198.51.100.24',
-    'CVE-2024-38077',
-    'WEB-SRV-01',
-    'INC-00124',
+    'src_ip = "198.51.100.24"',
+    'severity = "critical"',
+    'vulnerability.cve = "CVE-2024-38077"',
+    'host = "WEB-SRV-01"',
     'Show critical assets involved in active incidents',
   ];
 
@@ -77,10 +95,26 @@ export const GlobalSearchModal: React.FC = () => {
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search IP, hash, CVE, incident, asset, or natural language..."
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && query.trim()) {
+                e.preventDefault();
+                handleRunInCsql();
+              }
+            }}
+            placeholder="Search CSQL, IP, hash, CVE, host, incident, or natural language..."
             className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none font-mono"
           />
           {loading && <Loader2 className="w-4 h-4 text-cyan-400 animate-spin flex-shrink-0" />}
+          {query.trim() && (
+            <button
+              type="button"
+              onClick={() => handleRunInCsql()}
+              className="px-2.5 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded text-[11px] font-mono font-semibold inline-flex items-center gap-1 flex-shrink-0"
+            >
+              <Terminal className="w-3 h-3" />
+              <span>Run CSQL</span>
+            </button>
+          )}
           {query && (
             <button
               onClick={() => setQuery('')}
@@ -90,6 +124,22 @@ export const GlobalSearchModal: React.FC = () => {
             </button>
           )}
         </div>
+
+        {errorMsg && (
+          <div className="mx-4 mt-3 p-2.5 bg-red-950/50 border border-red-800/80 rounded-lg font-mono text-xs text-red-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400 flex-shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleRunInCsql()}
+              className="text-cyan-300 hover:underline whitespace-nowrap"
+            >
+              Open in /search →
+            </button>
+          </div>
+        )}
 
         {/* Quick Sample Queries */}
         {!query && (
@@ -115,13 +165,29 @@ export const GlobalSearchModal: React.FC = () => {
         {result && (
           <div className="max-h-[60vh] overflow-y-auto p-4 space-y-4 font-mono text-xs">
             {/* AI Interpretation Box */}
-            <div className="bg-[#090e18] border border-[#1f2d47] rounded-lg p-3">
-              <div className="flex items-center gap-1.5 text-cyan-400 font-semibold mb-1">
+            <div className="bg-[#090e18] border border-[#1f2d47] rounded-lg p-3 space-y-1.5">
+              <div className="flex items-center gap-1.5 text-cyan-400 font-semibold">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span className="text-[11px] uppercase tracking-wider">AI Intent Interpretation</span>
+                <span className="text-[11px] uppercase tracking-wider">AI / CSQL Query Resolution</span>
                 <span className="text-[10px] text-slate-500 ml-auto">{result.confidence}% match</span>
               </div>
-              <p className="text-xs text-slate-300 font-sans">{result.interpretedIntent}</p>
+              <p className="text-xs text-slate-300 font-sans">
+                {result.interpretedIntent || result.interpreted_intent}
+              </p>
+              {(result.generatedCsql || result.generated_csql) && (
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#141f33]">
+                  <code className="text-[11px] text-cyan-300 truncate">
+                    {result.generatedCsql || result.generated_csql}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => handleRunInCsql(result.generatedCsql || result.generated_csql)}
+                    className="text-[11px] text-cyan-400 hover:underline whitespace-nowrap"
+                  >
+                    Run in CSQL →
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Results items */}

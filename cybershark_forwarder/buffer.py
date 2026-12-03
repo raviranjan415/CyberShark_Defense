@@ -1,140 +1,158 @@
 import json
+import logging
 import os
+import sqlite3
 import threading
-from typing import List, Dict, Any, Optional
+import time
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("cybershark.forwarder.buffer")
+
 
 class DiskBoundedQueue:
     """
-    Persistent Disk-Backed Bounded Buffer with Checkpoint Tracking and Loss Accounting.
-    Guarantees no event loss during network interruptions up to buffer capacity.
+    Persistent SQLite WAL Bounded FIFO Buffer with Atomic Checkpointing and Loss Accounting.
+    Guarantees zero event loss across outages or restarts up to max_events capacity,
+    reclaiming delivered entries cleanly on server ACK.
     """
+
     def __init__(self, buffer_dir: str = "./forwarder_buffer", max_events: int = 10000):
         self.buffer_dir = buffer_dir
-        self.max_events = max_events
+        self.max_events = max(1, int(max_events))
         self.lock = threading.RLock()
-        
-        self.queue_file = os.path.join(self.buffer_dir, "events.queue.jsonl")
-        self.checkpoint_file = os.path.join(self.buffer_dir, "checkpoint.json")
-        
-        self.dropped_count = 0
-        self.delivered_count = 0
-        self.collected_count = 0
-        
+
         os.makedirs(self.buffer_dir, exist_ok=True)
-        self._read_offset = self._load_checkpoint()
+        self.db_path = os.path.join(self.buffer_dir, "forwarder_buffer.db")
 
-    def _load_checkpoint(self) -> int:
-        if os.path.exists(self.checkpoint_file):
-            try:
-                with open(self.checkpoint_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.delivered_count = data.get("delivered_count", 0)
-                    self.collected_count = data.get("collected_count", 0)
-                    self.dropped_count = data.get("dropped_count", 0)
-                    return data.get("offset", 0)
-            except Exception:
-                return 0
-        return 0
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._init_schema()
 
-    def _save_checkpoint(self, offset: int):
-        self._read_offset = offset
-        temp_file = self.checkpoint_file + ".tmp"
-        try:
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump({
-                    "offset": offset,
-                    "delivered_count": self.delivered_count,
-                    "collected_count": self.collected_count,
-                    "dropped_count": self.dropped_count,
-                }, f)
-            os.replace(temp_file, self.checkpoint_file)
-        except Exception as e:
-            print(f"[Buffer] Error saving checkpoint: {e}")
+        self.collected_count = 0
+        self.delivered_count = 0
+        self.dropped_count = 0
+        self._load_counters()
 
-    def enqueue(self, event: Dict[str, Any]):
+    def _init_schema(self):
+        with self.lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS event_queue (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload TEXT NOT NULL,
+                    enqueued_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS buffer_counters (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    collected_count INTEGER NOT NULL DEFAULT 0,
+                    delivered_count INTEGER NOT NULL DEFAULT 0,
+                    dropped_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO buffer_counters (id, collected_count, delivered_count, dropped_count) VALUES (1, 0, 0, 0)"
+            )
+            self._conn.commit()
+
+    def _load_counters(self):
+        with self.lock:
+            row = self._conn.execute(
+                "SELECT collected_count, delivered_count, dropped_count FROM buffer_counters WHERE id = 1"
+            ).fetchone()
+            if row:
+                self.collected_count, self.delivered_count, self.dropped_count = int(row[0]), int(row[1]), int(row[2])
+
+    def _sync_counters(self):
+        self._conn.execute(
+            "UPDATE buffer_counters SET collected_count = ?, delivered_count = ?, dropped_count = ? WHERE id = 1",
+            (self.collected_count, self.delivered_count, self.dropped_count),
+        )
+
+    def enqueue(self, event: Dict[str, Any]) -> bool:
         with self.lock:
             self.collected_count += 1
             pending = self.get_pending_count()
-
-            # Enforce bounded capacity
             if pending >= self.max_events:
                 self.dropped_count += 1
+                self._sync_counters()
+                self._conn.commit()
+                logger.warning(
+                    "[Buffer] SQLite queue full (%d/%d pending). Dropped overflow event (total dropped=%d).",
+                    pending,
+                    self.max_events,
+                    self.dropped_count,
+                )
                 return False
 
-            with open(self.queue_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event) + "\n")
+            payload = json.dumps(event, separators=(",", ":"))
+            self._conn.execute(
+                "INSERT INTO event_queue (payload, enqueued_at) VALUES (?, ?)",
+                (payload, time.time()),
+            )
+            self._sync_counters()
+            self._conn.commit()
             return True
 
     def get_batch(self, batch_size: int = 100) -> List[Dict[str, Any]]:
         with self.lock:
-            if not os.path.exists(self.queue_file):
-                return []
-
-            batch = []
-            with open(self.queue_file, "r", encoding="utf-8") as f:
-                f.seek(self._read_offset)
-                for _ in range(batch_size):
-                    line = f.readline()
-                    if not line:
-                        break
-                    if line.strip():
-                        try:
-                            batch.append(json.loads(line.strip()))
-                        except Exception:
-                            continue
+            rows = self._conn.execute(
+                "SELECT payload FROM event_queue ORDER BY seq ASC LIMIT ?",
+                (max(1, int(batch_size)),),
+            ).fetchall()
+            batch: List[Dict[str, Any]] = []
+            for (raw,) in rows:
+                try:
+                    batch.append(json.loads(raw))
+                except Exception as exc:
+                    logger.error("[Buffer] Corrupted queued event skipped: %s", exc)
             return batch
 
     def acknowledge_batch(self, count: int, byte_length: Optional[int] = None):
-        """Advance persistent checkpoint offset after receiver acknowledges receipt."""
-        with self.lock:
-            if not os.path.exists(self.queue_file) or count <= 0:
-                return
-
-            with open(self.queue_file, "r", encoding="utf-8") as f:
-                f.seek(self._read_offset)
-                for _ in range(count):
-                    line = f.readline()
-                    if not line:
-                        break
-                new_offset = f.tell()
-
-            self.delivered_count += count
-            self._save_checkpoint(new_offset)
-
-            # Compact queue file if read offset surpasses 5MB or file end
-            self._maybe_compact()
-
-    def _maybe_compact(self):
-        if not os.path.exists(self.queue_file):
+        """Atomically delete acknowledged oldest events and advance delivered counter."""
+        if count <= 0:
             return
-        size = os.path.getsize(self.queue_file)
-        if self._read_offset >= size:
-            # All events delivered; reset queue file to 0
-            with open(self.queue_file, "w", encoding="utf-8") as f:
-                f.truncate(0)
-            self._save_checkpoint(0)
-        elif self._read_offset > 5 * 1024 * 1024:
-            # Compact file
-            temp_queue = self.queue_file + ".compact.tmp"
-            with open(self.queue_file, "r", encoding="utf-8") as fin, open(temp_queue, "w", encoding="utf-8") as fout:
-                fin.seek(self._read_offset)
-                for line in fin:
-                    fout.write(line)
-            os.replace(temp_queue, self.queue_file)
-            self._save_checkpoint(0)
+        with self.lock:
+            rows = self._conn.execute(
+                "SELECT seq FROM event_queue ORDER BY seq ASC LIMIT ?",
+                (int(count),),
+            ).fetchall()
+            if not rows:
+                return
+            max_seq = int(rows[-1][0])
+            cur = self._conn.execute("DELETE FROM event_queue WHERE seq <= ?", (max_seq,))
+            deleted = max(0, int(cur.rowcount or 0))
+            self.delivered_count += deleted
+            self._sync_counters()
+            self._conn.commit()
 
     def get_pending_count(self) -> int:
         with self.lock:
-            if not os.path.exists(self.queue_file):
-                return 0
-            count = 0
-            with open(self.queue_file, "r", encoding="utf-8") as f:
-                f.seek(self._read_offset)
-                for line in f:
-                    if line.strip():
-                        count += 1
-            return count
+            row = self._conn.execute("SELECT COUNT(*) FROM event_queue").fetchone()
+            return int(row[0]) if row else 0
 
     def get_buffer_utilization(self) -> float:
-        pending = self.get_pending_count()
-        return round((pending / self.max_events) * 100.0, 2)
+        with self.lock:
+            pending = self.get_pending_count()
+            if self.max_events <= 0:
+                return 0.0
+            return round(min(100.0, (pending / self.max_events) * 100.0), 2)
+
+    def close(self):
+        with self.lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        try:
+            if hasattr(self, "_conn") and self._conn is not None:
+                self._conn.close()
+        except Exception:
+            pass

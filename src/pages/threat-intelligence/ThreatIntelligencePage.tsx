@@ -74,7 +74,35 @@ export const ThreatIntelligencePage: React.FC = () => {
   }, [threats]);
 
   const handleExportStix = () => {
-    setExportSuccess('STIX 2.1 Threat Feed bundle exported with 9-dimensional cryptographic hashes.');
+    const stixBundle = {
+      type: 'bundle',
+      id: `bundle--cybershark-${Date.now()}`,
+      objects: filteredThreats.map((t) => ({
+        type: 'indicator',
+        spec_version: '2.1',
+        id: `indicator--${t.id.toLowerCase()}`,
+        name: t.name,
+        description: t.description,
+        pattern:
+          t.type === 'IP'
+            ? `[ipv4-addr:value = '${t.value}']`
+            : t.type === 'DOMAIN'
+            ? `[domain-name:value = '${t.value}']`
+            : t.type === 'HASH_SHA256'
+            ? `[file:hashes.'SHA-256' = '${t.value}']`
+            : `[x-cybershark:value = '${t.value}']`,
+        confidence: t.confidence,
+        labels: t.tags || [t.type],
+      })),
+    };
+    const blob = new Blob([JSON.stringify(stixBundle, null, 2)], { type: 'application/stix+json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cybershark-stix21-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportSuccess(`Exported STIX 2.1 bundle containing ${filteredThreats.length} threat indicators.`);
     setExportModalOpen(false);
     setTimeout(() => setExportSuccess(null), 3500);
   };
@@ -161,7 +189,7 @@ export const ThreatIntelligencePage: React.FC = () => {
         <div className="bg-[#0e1526] border border-[#1f2d47] rounded-lg p-3">
           <span className="text-slate-400 text-[10px] uppercase tracking-wider block">Tracked Threat Syndicates</span>
           <div className="text-lg font-bold text-cyan-300 mt-0.5">{stats.actors} Adversary Clusters</div>
-          <span className="text-[10px] text-slate-400">APEX-SHARK / APT-38</span>
+          <span className="text-[10px] text-slate-400">Attributed threat feeds</span>
         </div>
       </div>
 

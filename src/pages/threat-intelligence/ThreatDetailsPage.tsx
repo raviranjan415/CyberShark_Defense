@@ -183,12 +183,12 @@ export const ThreatDetailsPage: React.FC = () => {
                   <div>
                     <span className="text-slate-500 text-[10px] block uppercase">Threat Actor / Syndicate</span>
                     <span className="text-red-400 font-bold text-sm">{threat.threatActor || 'Unattributed Entity'}</span>
-                    <span className="text-[10px] text-slate-400 block mt-0.5">Nation-State / Financial Nexus</span>
+                    <span className="text-[10px] text-slate-400 block mt-0.5">{threat.iocCount || 1} observed indicator(s)</span>
                   </div>
                   <div>
                     <span className="text-slate-500 text-[10px] block uppercase">Active Campaign Track</span>
-                    <span className="text-slate-100 font-bold text-sm">{threat.campaign || 'Operation DeepWater 2026'}</span>
-                    <span className="text-[10px] text-emerald-400 block mt-0.5">High Activity Sector</span>
+                    <span className="text-slate-100 font-bold text-sm">{threat.campaign || 'Unattributed Campaign'}</span>
+                    <span className="text-[10px] text-emerald-400 block mt-0.5">Live Threat Registry Record</span>
                   </div>
                 </div>
               </div>
@@ -199,7 +199,7 @@ export const ThreatDetailsPage: React.FC = () => {
                   <div className="flex items-center gap-2 text-cyan-400">
                     <Sparkles className="w-4 h-4" />
                     <h3 className="text-xs font-semibold uppercase tracking-wider">
-                      CyberShark AI Behavioral Threat Assessment
+                      CSQL Pivot &amp; Containment Readiness
                     </h3>
                   </div>
                   <span className="text-xs font-mono text-cyan-300">
@@ -208,13 +208,16 @@ export const ThreatDetailsPage: React.FC = () => {
                 </div>
 
                 <p className="text-xs text-slate-300 leading-relaxed font-sans">
-                  Indicator exhibits high cross-correlation with known C2 infrastructure and living-off-the-land PowerShell stagers. Automated firewall block rules and endpoint isolation playbooks are staged under Policy IR-004.
+                  {threat.description || `Tracked indicator ${threat.value} (${threat.type}) synchronized from active threat intelligence registry.`}
                 </p>
 
-                <div className="flex flex-wrap items-center justify-between pt-2 border-t border-[#182235] text-[11px] text-slate-400">
-                  <span>
-                    Weaponization Level: <strong className="text-red-400">ACTIVE EXPLOITATION IN WILD</strong>
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#182235] text-[11px] text-slate-400">
+                  <Link
+                    to={`/search?q=${encodeURIComponent(threat.type === 'IP' ? `src_ip = "${threat.value}" OR dst_ip = "${threat.value}"` : `"${threat.value}"`)}`}
+                    className="text-cyan-300 hover:underline font-bold"
+                  >
+                    Hunt Indicator in CSQL →
+                  </Link>
                   <Link to="/ai-soar" className="text-cyan-400 hover:underline inline-flex items-center gap-1 font-bold">
                     <span>Review SOAR Response</span>
                     <Zap className="w-3 h-3" />

@@ -1,29 +1,55 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useSoarStore } from '../../store/soarStore';
-import { SOARActionRequest } from '../../types';
+import { useAuthStore } from '../../store/authStore';
+import { soarApi, SoarDryRunPreview } from '../../services/api/soar';
+import { dfirApi } from '../../services/api/dfir';
+import { incidentsApi } from '../../services/api/incidents';
 import { WorkflowStepper } from '../../components/soar/WorkflowStepper';
 import { StatusBadge } from '../../components/security/StatusBadge';
 import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { Button } from '../../components/ui/Button';
-import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
-import { formatTimestamp } from '../../utils/formatters';
 import {
   Zap,
   ShieldAlert,
   CheckCircle2,
   Sparkles,
   Award,
-  Layers,
-  Lock,
-  ArrowRight,
   RefreshCw,
   FileKey2,
+  Terminal,
+  PlayCircle,
+  RotateCcw,
+  WifiOff,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { cn } from '../../utils/cn';
+
+const ACTIVE_RESPONSE_TYPES = [
+  { id: 'BLOCK_IP', label: 'BLOCK_IP (firewall-drop + TTL)', defaultTarget: '198.51.100.24', targetType: 'NETWORK' },
+  { id: 'ISOLATE_ENDPOINT', label: 'ISOLATE_ENDPOINT', defaultTarget: 'AST-001', targetType: 'ENDPOINT' },
+  { id: 'RESTART_AGENT', label: 'RESTART_AGENT', defaultTarget: '001', targetType: 'ENDPOINT' },
+  { id: 'RUN_FIM_SCAN', label: 'RUN_FIM_SCAN', defaultTarget: '001', targetType: 'ENDPOINT' },
+] as const;
 
 export const AISoarPage: React.FC = () => {
+  const { user, hasPermission } = useAuthStore();
   const { actions, fetchActions, openApprovalModal, isLoading } = useSoarStore();
+
+  const [newActionType, setNewActionType] = useState<string>('BLOCK_IP');
+  const [newTarget, setNewTarget] = useState<string>('198.51.100.24');
+  const [newAgentId, setNewAgentId] = useState<string>('001');
+  const [newIncidentId, setNewIncidentId] = useState<string>('');
+  const [ttlSeconds, setTtlSeconds] = useState<number>(600);
+  const [dryPreview, setDryPreview] = useState<SoarDryRunPreview | null>(null);
+  const [queueMessage, setQueueMessage] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [busyMode, setBusyMode] = useState<'dry' | 'queue' | string | null>(null);
+
+  const { data: incidentsList } = useQuery({
+    queryKey: ['incidents-for-soar'],
+    queryFn: incidentsApi.getIncidents,
+    retry: false,
+  });
 
   useEffect(() => {
     fetchActions();
@@ -31,8 +57,60 @@ export const AISoarPage: React.FC = () => {
 
   const pendingActions = actions.filter((a) => a.approvalStatus === 'PENDING_APPROVAL');
   const executedActions = actions.filter(
-    (a) => a.approvalStatus === 'APPROVED' || a.approvalStatus === 'VERIFIED'
+    (a) =>
+      a.approvalStatus === 'APPROVED' ||
+      a.approvalStatus === 'VERIFIED' ||
+      a.approvalStatus === 'EXECUTED' ||
+      a.approvalStatus === 'ROLLED_BACK'
   );
+
+  const handleStageAction = async (dryRun: boolean) => {
+    setBusyMode(dryRun ? 'dry' : 'queue');
+    setQueueError(null);
+    setQueueMessage(null);
+    try {
+      const meta = ACTIVE_RESPONSE_TYPES.find((t) => t.id === newActionType);
+      const res = await soarApi.createAction({
+        incidentId: newIncidentId || incidentsList?.[0]?.id || 'INC-LIVE-SOAR',
+        actionType: newActionType,
+        targetEntity: newTarget.trim() || meta?.defaultTarget || '198.51.100.24',
+        targetType: meta?.targetType || 'ENDPOINT',
+        agentId: newAgentId.trim() || undefined,
+        ttlSeconds: newActionType === 'BLOCK_IP' ? ttlSeconds : undefined,
+        dryRun,
+      });
+      if ('dryRun' in res && res.dryRun) {
+        setDryPreview(res);
+      } else {
+        setDryPreview(null);
+        setQueueMessage(
+          `Queued ${(res as any).actionType || newActionType} (${(res as any).id || 'action'}) awaiting L3 approval.`
+        );
+        await fetchActions();
+      }
+    } catch (err: any) {
+      setQueueError(String(err?.response?.data?.detail || err?.message || 'SOAR staging request failed'));
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleRollback = async (actionId: string) => {
+    setBusyMode(actionId);
+    setQueueError(null);
+    try {
+      await dfirApi.rollbackAction(
+        actionId,
+        user ? `${user.name} (${user.role})` : 'SOC Supervisor'
+      );
+      setQueueMessage(`Rolled back containment action ${actionId}.`);
+      await fetchActions();
+    } catch (err: any) {
+      setQueueError(String(err?.response?.data?.detail || err?.message || 'Rollback failed'));
+    } finally {
+      setBusyMode(null);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -61,6 +139,7 @@ export const AISoarPage: React.FC = () => {
           <Button
             variant="secondary"
             size="xs"
+            isLoading={isLoading}
             onClick={() => fetchActions()}
             leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
           >
@@ -73,6 +152,122 @@ export const AISoarPage: React.FC = () => {
             View Playbooks →
           </Link>
         </div>
+      </div>
+
+      {/* Stage Active Response Action + Dry-Run Simulator */}
+      <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg p-4 space-y-3 font-mono text-xs">
+        <div className="flex items-center justify-between border-b border-[#182235] pb-2">
+          <span className="text-cyan-300 font-bold uppercase tracking-wider">
+            STAGE CYBERSHARK ENGINE ACTIVE RESPONSE (DRY-RUN OR QUEUE)
+          </span>
+          <span className="text-[11px] text-slate-500">Strict Human Approval Required Before Execution</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Action Type</label>
+            <select
+              value={newActionType}
+              onChange={(e) => {
+                setNewActionType(e.target.value);
+                const found = ACTIVE_RESPONSE_TYPES.find((t) => t.id === e.target.value);
+                if (found) setNewTarget(found.defaultTarget);
+              }}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            >
+              {ACTIVE_RESPONSE_TYPES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Target Entity</label>
+            <input
+              value={newTarget}
+              onChange={(e) => setNewTarget(e.target.value)}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Agent ID</label>
+            <input
+              value={newAgentId}
+              onChange={(e) => setNewAgentId(e.target.value)}
+              placeholder="e.g. 001"
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">Incident ID</label>
+            <select
+              value={newIncidentId}
+              onChange={(e) => setNewIncidentId(e.target.value)}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200"
+            >
+              <option value="">Auto-link Latest Incident</option>
+              {(incidentsList || []).map((inc) => (
+                <option key={inc.id} value={inc.id}>
+                  {inc.id} — {inc.title.slice(0, 24)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-400 block mb-1 uppercase">TTL (BLOCK_IP sec)</label>
+            <input
+              type="number"
+              disabled={newActionType !== 'BLOCK_IP'}
+              value={ttlSeconds}
+              onChange={(e) => setTtlSeconds(Number(e.target.value) || 600)}
+              className="w-full bg-[#080d17] border border-[#1f2d47] rounded px-2 py-1.5 text-slate-200 disabled:opacity-40"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="xs"
+            isLoading={busyMode === 'dry'}
+            onClick={() => handleStageAction(true)}
+            leftIcon={<Terminal className="w-3.5 h-3.5" />}
+          >
+            Preview Dry-Run
+          </Button>
+          <Button
+            variant="primary"
+            size="xs"
+            isLoading={busyMode === 'queue'}
+            onClick={() => handleStageAction(false)}
+            leftIcon={<PlayCircle className="w-3.5 h-3.5" />}
+          >
+            Queue Action for Approval
+          </Button>
+        </div>
+
+        {queueError && (
+          <div className="p-2 bg-red-950/60 border border-red-800 rounded text-red-200 text-[11px]">
+            {queueError}
+          </div>
+        )}
+        {queueMessage && (
+          <div className="p-2 bg-emerald-950/40 border border-emerald-800/70 rounded text-emerald-200 text-[11px]">
+            {queueMessage}
+          </div>
+        )}
+        {dryPreview && (
+          <div className="p-2.5 bg-[#080d17] border border-cyan-800/70 rounded text-[11px] space-y-1">
+            <div className="text-cyan-300 font-bold">
+              DRY-RUN PREVIEW (executed=false): {dryPreview.command} {dryPreview.arguments.join(' ')}
+            </div>
+            <div className="text-slate-300">
+              Agents: <strong>{dryPreview.targetAgentIds.join(', ') || 'Pending match'}</strong> · Rollback:{' '}
+              <span className="text-indigo-300">{dryPreview.expectedRollback}</span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 16-Step SOAR Stepper */}
@@ -192,8 +387,17 @@ export const AISoarPage: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-slate-300 font-sans text-xs">{action.title}</p>
-                <div className="text-[11px] text-slate-400 flex items-center gap-3">
+                {action.engine_connected === false && (
+                  <div className="inline-flex items-center gap-1.5 text-[11px] text-amber-300">
+                    <WifiOff className="w-3 h-3 text-amber-400" />
+                    <span>Engine offline during execution — staged cleanly</span>
+                  </div>
+                )}
+                <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-3">
                   <span>Approved by: <strong className="text-slate-300">{action.approvedBy}</strong></span>
+                  {action.command && (
+                    <span>Command: <strong className="text-cyan-300">{action.command}</strong></span>
+                  )}
                   {action.auditHash && (
                     <span className="flex items-center gap-1 text-slate-500">
                       <FileKey2 className="w-3 h-3 text-cyan-400" />
@@ -203,13 +407,26 @@ export const AISoarPage: React.FC = () => {
                 </div>
               </div>
 
-              <Button
-                variant="secondary"
-                size="xs"
-                onClick={() => openApprovalModal(action)}
-              >
-                View Audit Trail
-              </Button>
+              <div className="flex items-center gap-2">
+                {action.approvalStatus === 'EXECUTED' && hasPermission('SOAR_APPROVE_ACTION') && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    isLoading={busyMode === action.id}
+                    onClick={() => handleRollback(action.id)}
+                    leftIcon={<RotateCcw className="w-3 h-3" />}
+                  >
+                    Rollback
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => openApprovalModal(action)}
+                >
+                  View Audit Trail
+                </Button>
+              </div>
             </div>
           ))}
         </div>

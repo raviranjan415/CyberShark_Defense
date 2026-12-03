@@ -39,12 +39,15 @@ from backend.api.routers.logs import router as logs_router
 from backend.api.routers.agents import router as agents_router
 from backend.api.routers.analyst_playbooks import router as analyst_playbooks_router
 from backend.api.routers.notifications import router as notifications_router
+from backend.api.routers.watchlists import router as watchlists_router
+from backend.api.routers.collaboration import router as collaboration_router
 
 
 class ConnectionManager:
     """Manages active authenticated WebSocket connections for tenant-isolated real-time SOC telemetry streaming."""
     def __init__(self):
         self.active_connections: dict[WebSocket, str] = {}
+        self.connection_filters: dict[WebSocket, str] = {}
         self.device_connections: dict[str, set[WebSocket]] = {}
 
     async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK", device_id: str | None = None):
@@ -53,8 +56,16 @@ class ConnectionManager:
         if device_id:
             self.device_connections.setdefault(device_id, set()).add(websocket)
 
+    def set_filter(self, websocket: WebSocket, filter_str: str):
+        clean = (filter_str or "").strip().lower()
+        if clean:
+            self.connection_filters[websocket] = clean
+        else:
+            self.connection_filters.pop(websocket, None)
+
     def disconnect(self, websocket: WebSocket):
         self.active_connections.pop(websocket, None)
+        self.connection_filters.pop(websocket, None)
         for dev_id, sockets in list(self.device_connections.items()):
             sockets.discard(websocket)
             if not sockets:
@@ -64,6 +75,7 @@ class ConnectionManager:
         sockets = list(self.device_connections.pop(device_id, set()))
         for ws in sockets:
             self.active_connections.pop(ws, None)
+            self.connection_filters.pop(ws, None)
             try:
                 await ws.close(code=4003, reason=reason)
             except Exception:
@@ -71,15 +83,22 @@ class ConnectionManager:
 
     async def broadcast(self, message: dict, target_org_id: str | None = None):
         dead_connections = []
+        serialized = json.dumps(message)
+        ser_lower = serialized.lower()
+        is_event = message.get("type") == "new_event"
         for connection, conn_org in list(self.active_connections.items()):
             if target_org_id and conn_org != target_org_id:
                 continue
+            if is_event and connection in self.connection_filters:
+                if self.connection_filters[connection] not in ser_lower:
+                    continue
             try:
-                await connection.send_text(json.dumps(message))
+                await connection.send_text(serialized)
             except Exception:
                 dead_connections.append(connection)
         for dc in dead_connections:
             self.active_connections.pop(dc, None)
+            self.connection_filters.pop(dc, None)
 
 ws_manager = ConnectionManager()
 
@@ -142,12 +161,13 @@ async def lifespan(app: FastAPI):
 
     event_store.add_listener(on_event_ingested)
 
-    # Audit Logger -> Real-time WebSocket broadcaster
+    # Audit Logger -> Tenant-Isolated Real-time WebSocket broadcaster
     from backend.engine.audit_logger import set_audit_ws_broadcaster
     def on_audit_broadcast(message: dict):
         if ws_manager.active_connections:
+            target_org = message.get("payload", {}).get("orgId")
             asyncio.run_coroutine_threadsafe(
-                ws_manager.broadcast(message),
+                ws_manager.broadcast(message, target_org_id=target_org),
                 loop,
             )
     set_audit_ws_broadcaster(on_audit_broadcast)
@@ -155,11 +175,18 @@ async def lifespan(app: FastAPI):
     # Start background EPS broadcaster
     pulse_task = asyncio.create_task(eps_pulse_task())
 
+    # Start async Network Syslog receiver if enabled
+    from backend.engine.syslog_receiver import syslog_receiver
+    if settings.SYSLOG_ENABLED:
+        await syslog_receiver.start()
+
     print("[CyberShark Core] System initialized and ready for telemetry ingestion.")
     yield
 
     # Shutdown
     pulse_task.cancel()
+    if syslog_receiver.running:
+        await syslog_receiver.stop()
     event_store.remove_listener(on_event_ingested)
     print("[CyberShark Core] Clean shutdown completed.")
 
@@ -231,6 +258,8 @@ app.include_router(logs_router, prefix=settings.API_V1_STR)
 app.include_router(agents_router, prefix=settings.API_V1_STR)
 app.include_router(analyst_playbooks_router, prefix=settings.API_V1_STR)
 app.include_router(notifications_router, prefix=settings.API_V1_STR)
+app.include_router(watchlists_router, prefix=settings.API_V1_STR)
+app.include_router(collaboration_router, prefix=settings.API_V1_STR)
 
 
 # Real-time Telemetry WebSocket Endpoint (Authenticated & Tenant-Scoped)
@@ -262,8 +291,30 @@ async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket, org_id=org_id)
     try:
         while True:
-            # Keep connection alive; accept any ping/heartbeat from client
-            await websocket.receive_text()
+            # Keep connection alive; answer client ping/pong heartbeats cleanly
+            raw_msg = await websocket.receive_text()
+            if raw_msg.strip().lower() == "ping":
+                await websocket.send_text(json.dumps({
+                    "type": "pong",
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                }))
+            else:
+                try:
+                    parsed = json.loads(raw_msg)
+                    if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                        await websocket.send_text(json.dumps({
+                            "type": "pong",
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                        }))
+                    elif isinstance(parsed, dict) and parsed.get("type") == "subscribe_filter":
+                        ws_manager.set_filter(websocket, str(parsed.get("filter") or ""))
+                        await websocket.send_text(json.dumps({
+                            "type": "filter_updated",
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                            "payload": {"filter": str(parsed.get("filter") or "")},
+                        }))
+                except Exception:
+                    pass
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
     except Exception:
@@ -283,15 +334,15 @@ def health_check():
 @app.get("/ready")
 @app.get(f"{settings.API_V1_STR}/ready")
 def readiness_check():
-    from backend.core.postgres import postgres_health_check
-    from backend.core.opensearch import opensearch_service
-    from backend.core.redis_bus import redis_bus
+    from backend.infrastructure.postgres import postgres_health_check
+    from backend.infrastructure.opensearch import opensearch_service
+    from backend.infrastructure.redis import redis_service
     from backend.database.migrations.runner import verify_schema_compatibility
 
     pg_health = postgres_health_check()
     schema_health = verify_schema_compatibility(engine)
     os_health = opensearch_service.health_check()
-    rd_health = redis_bus.health_check()
+    rd_health = redis_service.health_check()
     degraded = (
         (not pg_health["connected"])
         or (not schema_health["compatible"])

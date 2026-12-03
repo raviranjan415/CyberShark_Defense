@@ -19,6 +19,8 @@ from backend.database.models import AssetModel, ForwarderModel, UserModel, Audit
 from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, verify_tenant_access
 from backend.engine.event_store import event_store
 from backend.engine.detection_engine import detection_engine
+from backend.infrastructure.wazuh_client import WazuhAPIError, wazuh_client
+from backend.inventory.base import sanitize_engine_brand
 
 router = APIRouter(prefix="/forwarders", tags=["Forwarders & Telemetry Ingestion"])
 
@@ -42,18 +44,26 @@ class EnrollmentRequest(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     forwarderId: str
-    eventsCollected: int = 0
-    eventsDelivered: int = 0
+    eventsCollected: Optional[int] = None
+    eventsDelivered: Optional[int] = None
     eventsFailed: int = 0
-    pendingEvents: int = 0
+    pendingEvents: Optional[int] = None
     bufferUtilization: float = 0.0
     cpuPercent: Optional[float] = None
     memoryPercent: Optional[float] = None
     uptimeSeconds: Optional[float] = None
     osUser: Optional[str] = None
     hostname: Optional[str] = None
+    lastError: Optional[str] = None
     channelStatus: Optional[Dict[str, Any]] = None
+    collectorStatus: Optional[Dict[str, Any]] = None
     collectionErrors: Optional[Dict[str, str]] = None
+    # Explicit snake_case aliases for agent diagnostics
+    events_collected: Optional[int] = None
+    events_sent: Optional[int] = None
+    events_buffered: Optional[int] = None
+    last_error: Optional[str] = None
+    collector_status: Optional[Dict[str, Any]] = None
 
 
 class GenerateTokenRequest(BaseModel):
@@ -225,15 +235,24 @@ def heartbeat(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
 
     now = datetime.datetime.now(datetime.timezone.utc)
+    collected_val = req.eventsCollected if req.eventsCollected is not None else (req.events_collected or 0)
+    buffered_val = req.pendingEvents if req.pendingEvents is not None else (req.events_buffered or 0)
+    diag_status = req.collectorStatus or req.collector_status or req.channelStatus
+    explicit_err = req.lastError or req.last_error
+
     # Never overwrite server-confirmed events_delivered from heartbeat payload
-    fwd.events_collected = max(fwd.events_collected or 0, req.eventsCollected)
+    fwd.events_collected = max(fwd.events_collected or 0, collected_val)
     fwd.events_failed = max(fwd.events_failed or 0, req.eventsFailed)
-    fwd.pending_events = req.pendingEvents
+    fwd.pending_events = buffered_val
     fwd.buffer_utilization = req.bufferUtilization
     fwd.last_heartbeat = now
     fwd.last_authenticated_at = now
-    if req.channelStatus and isinstance(req.channelStatus, dict):
-        available_sources = req.channelStatus.get("activeChannels")
+    if diag_status and isinstance(diag_status, dict):
+        try:
+            fwd.collector_status_json = json.dumps(diag_status)
+        except Exception:
+            pass
+        available_sources = diag_status.get("activeChannels")
         if isinstance(available_sources, list) and available_sources:
             try:
                 fwd.monitored_sources = json.dumps(available_sources[:64])
@@ -241,7 +260,7 @@ def heartbeat(
                 pass
     if (req.eventsFailed > 0 and (fwd.events_delivered or 0) == 0) or req.bufferUtilization >= 90.0:
         fwd.status = "UNHEALTHY"
-        fwd.last_error = "High buffer utilization or event delivery failures"
+        fwd.last_error = explicit_err or "High buffer utilization or event delivery failures"
     else:
         # Preserve TELEMETRY_ACTIVE if recent indexed event exists, otherwise CONNECTED
         last_ev = fwd.last_event_indexed_at or fwd.last_event_time
@@ -253,7 +272,9 @@ def heartbeat(
                 fwd.status = "CONNECTED"
         else:
             fwd.status = "CONNECTED"
-        if req.collectionErrors:
+        if explicit_err:
+            fwd.last_error = str(explicit_err)[:240]
+        elif req.collectionErrors:
             first_err = next(iter(req.collectionErrors.items()))
             fwd.last_error = f"{first_err[0]}: {str(first_err[1])[:200]}"
         else:
@@ -300,34 +321,23 @@ def ingest_events(
             detail=f"Batch size {len(payload.events)} exceeds limit of {settings.MAX_BATCH_SIZE}",
         )
 
-    # Process and index each event into the EventStore and Detection Engine
-    processed_count = 0
-    quarantined_count = 0
-    accepted_ids = []
+    # Process and index each event through the canonical unified SIEM pipeline
+    from backend.api.routers.ingest import ingest_canonical_events
 
-    for raw_ev in payload.events:
-        ok, err_reason = event_store.validate_event_schema(raw_ev)
-        if not ok:
-            event_store.quarantine_event(raw_ev, err_reason or "Schema validation failed", org_id=fwd.org_id)
-            quarantined_count += 1
-            continue
-
-        # Standardize source attribution & strict provenance
-        if "host" not in raw_ev or not raw_ev["host"]:
-            raw_ev["host"] = fwd.hostname
-        if "source" not in raw_ev or not raw_ev["source"]:
-            raw_ev["source"] = "Windows" if "win" in fwd.os_type.lower() else "Linux/Syslog"
-        raw_ev["orgId"] = fwd.org_id
-        raw_ev["sourceType"] = "ENDPOINT_FORWARDER"
-        raw_ev["forwarderId"] = fwd.id
-        raw_ev["deviceId"] = fwd.assigned_asset_id or fwd.id
-        raw_ev["ingestChannel"] = "FORWARDER_HTTP"
-
-        normalized = event_store.add_event(raw_ev)
-        detection_engine.process_event(normalized)
-
-        accepted_ids.append(normalized["id"])
-        processed_count += 1
+    res = ingest_canonical_events(
+        payload.events,
+        org_id=fwd.org_id,
+        default_source="Windows" if "win" in fwd.os_type.lower() else "Linux/Syslog",
+        default_source_type="ENDPOINT_FORWARDER",
+        default_hostname=fwd.hostname,
+        default_os_type=fwd.os_type,
+        default_agent_id=fwd.id,
+        device_id=fwd.assigned_asset_id or fwd.id,
+        ingest_channel="FORWARDER_HTTP",
+    )
+    processed_count = res["accepted"]
+    quarantined_count = res["rejected"] + res["failed"]
+    accepted_ids = res["acceptedIds"]
 
     # Update forwarder telemetry statistics only after confirmed persistence
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -654,12 +664,135 @@ def evaluate_forwarder_state(fwd: ForwarderModel, heartbeat_timeout_seconds: Opt
     return fwd.status
 
 
+def _map_engine_agent(ag: Dict[str, Any]) -> Dict[str, Any]:
+    os_obj = ag.get("os") if isinstance(ag.get("os"), dict) else {}
+    os_label = " ".join(
+        str(x) for x in (os_obj.get("name"), os_obj.get("version")) if x
+    ).strip() or str(os_obj.get("platform") or "Unknown")
+    raw_status = str(ag.get("status") or "never_connected").lower()
+    mapped_status = {
+        "active": "TELEMETRY_ACTIVE",
+        "disconnected": "DISCONNECTED",
+        "pending": "ENROLLED",
+        "never_connected": "NEVER_CONNECTED",
+    }.get(raw_status, raw_status.upper())
+    ver = sanitize_engine_brand(ag.get("version") or "").replace("CyberShark Engine", "CyberShark Forwarder").strip()
+    groups = ag.get("group") if isinstance(ag.get("group"), list) else ([ag["group"]] if ag.get("group") else ["default"])
+    return {
+        "id": str(ag.get("id") or ""),
+        "forwarderId": str(ag.get("id") or ""),
+        "hostname": ag.get("name") or ag.get("id"),
+        "ipAddress": ag.get("ip") or ag.get("registerIP") or "0.0.0.0",
+        "osType": os_label,
+        "version": ver or "CyberShark Forwarder",
+        "status": mapped_status,
+        "engineStatus": raw_status,
+        "groups": groups,
+        "lastHeartbeat": ag.get("lastKeepAlive"),
+        "enrolledAt": ag.get("dateAdd"),
+        "engineConnected": True,
+        "source": "CyberShark Engine",
+    }
+
+
+@router.get("/engine/overview")
+async def get_engine_forwarders_overview(
+    status_filter: Optional[str] = None,
+    group: Optional[str] = None,
+    search: Optional[str] = None,
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Live CyberShark Engine agent summary (active/disconnected/pending/never_connected) and groups."""
+    counts = {"active": 0, "disconnected": 0, "pending": 0, "never_connected": 0, "total": 0}
+    try:
+        ag_res = await wazuh_client.list_agents(status=status_filter, group=group, search=search)
+        raw_agents = (ag_res.get("data") or {}).get("affected_items", [])
+        mapped = [_map_engine_agent(a) for a in raw_agents]
+        for a in mapped:
+            st = a["engineStatus"]
+            if st in counts:
+                counts[st] += 1
+        counts["total"] = len(mapped)
+        grp_res = await wazuh_client.list_groups()
+        groups = [
+            {"name": g.get("name"), "count": g.get("count", 0), "mergedSum": g.get("mergedSum")}
+            for g in (grp_res.get("data") or {}).get("affected_items", [])
+        ]
+        return {
+            "orgId": tenant_id,
+            "engine_connected": True,
+            "engine_error": None,
+            "summary": counts,
+            "agents": mapped,
+            "groups": groups,
+        }
+    except Exception as exc:
+        return {
+            "orgId": tenant_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "summary": counts,
+            "agents": [],
+            "groups": [],
+        }
+
+
+@router.get("/groups")
+async def list_forwarder_groups(current_user: UserModel = Depends(get_current_user)):
+    try:
+        res = await wazuh_client.list_groups()
+        groups = (res.get("data") or {}).get("affected_items", [])
+        return {"engine_connected": True, "engine_error": None, "groups": groups}
+    except Exception as exc:
+        return {"engine_connected": False, "engine_error": sanitize_engine_brand(exc), "groups": []}
+
+
+@router.get("/onboarding/commands")
+def get_onboarding_commands(
+    request: Request,
+    group: str = "default",
+    agentName: Optional[str] = None,
+    serverHost: Optional[str] = None,
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Ready-to-run Windows PowerShell & Linux Bash CyberShark Forwarder onboarding commands."""
+    inst = verify_installer_configuration(request)
+    parsed_api = urllib.parse.urlparse(settings.WAZUH_API_URL or "")
+    mgr_host = (serverHost or parsed_api.hostname or "").strip()
+    if not mgr_host or mgr_host in ("0.0.0.0", "127.0.0.1", "wazuh-manager"):
+        mgr_host = urllib.parse.urlparse(inst["serverUrl"]).hostname or "127.0.0.1"
+    name_flag = f"CYBERSHARK_AGENT_NAME='{agentName}' " if agentName else ""
+    ps_name_flag = f"-AgentName '{agentName}' " if agentName else ""
+
+    powershell_cmd = (
+        f"$s = Join-Path $env:TEMP 'cybershark-forwarder-setup.ps1'; "
+        f"Invoke-WebRequest -Uri '{inst['windowsInstallerUrl']}' -OutFile $s -UseBasicParsing; "
+        f"& $s -ManagerHost '{mgr_host}' -Server '{inst['serverUrl']}' -Group '{group}' {ps_name_flag}-Brand 'CyberShark Forwarder'"
+    )
+    bash_cmd = (
+        f"curl -fsSL '{inst['linuxInstallerUrl']}' -o /tmp/cybershark-forwarder-setup.sh && "
+        f"chmod +x /tmp/cybershark-forwarder-setup.sh && "
+        f"sudo {name_flag}CYBERSHARK_MANAGER='{mgr_host}' CYBERSHARK_AGENT_GROUP='{group}' "
+        f"/tmp/cybershark-forwarder-setup.sh --server '{inst['serverUrl']}'"
+    )
+    return {
+        "orgId": tenant_id,
+        "brand": "CyberShark Forwarder",
+        "managerHost": mgr_host,
+        "group": group,
+        "windowsPowershell": powershell_cmd,
+        "linuxBash": bash_cmd,
+    }
+
+
 @router.get("/summary")
-def get_forwarders_summary(
+async def get_forwarders_summary(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Authoritative single-source-of-truth fleet metrics."""
+    """Authoritative single-source-of-truth fleet metrics (DB Forwarders + CyberShark Engine)."""
     forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
     changed = False
     for f in forwarders:
@@ -678,17 +811,37 @@ def get_forwarders_summary(
         sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked), 1
     ) if non_revoked else 0.0
 
+    engine_counts = {"active": 0, "disconnected": 0, "pending": 0, "never_connected": 0}
+    engine_connected = False
+    engine_error = None
+    if tenant_id == "ORG-CYBERSHARK":
+        try:
+            ag_res = await wazuh_client.list_agents(limit=500)
+            engine_connected = True
+            for a in (ag_res.get("data") or {}).get("affected_items", []):
+                st = str(a.get("status") or "never_connected").lower()
+                if st in engine_counts:
+                    engine_counts[st] += 1
+        except Exception as exc:
+            engine_error = sanitize_engine_brand(exc)
+
     return {
-        "totalForwarders": len(forwarders),
+        "totalForwarders": max(len(forwarders), sum(engine_counts.values())),
         "enrolledForwarders": len(non_revoked),
         "authenticatedDevices": len(authenticated),
-        "connectedDevices": len(connected),
-        "telemetryActiveDevices": len(telemetry_active),
-        "disconnectedDevices": sum(1 for f in forwarders if f.status == "DISCONNECTED"),
+        "connectedDevices": max(len(connected), engine_counts["active"]),
+        "telemetryActiveDevices": max(len(telemetry_active), engine_counts["active"]),
+        "disconnectedDevices": sum(1 for f in forwarders if f.status == "DISCONNECTED") + engine_counts["disconnected"],
         "suspendedDevices": sum(1 for f in forwarders if f.status == "SUSPENDED"),
         "unhealthyDevices": sum(1 for f in forwarders if f.status == "UNHEALTHY"),
         "authFailedDevices": sum(1 for f in forwarders if f.status == "AUTHENTICATION_FAILED"),
         "revokedDevices": sum(1 for f in forwarders if f.status == "REVOKED"),
+        "active": engine_counts["active"],
+        "disconnected": engine_counts["disconnected"],
+        "pending": engine_counts["pending"],
+        "never_connected": engine_counts["never_connected"],
+        "engine_connected": engine_connected,
+        "engine_error": engine_error,
         "averageBufferUtilization": avg_buf,
         "historicalEventsDelivered": sum((f.events_delivered or 0) for f in forwarders),
         "liveEps": event_store.get_real_eps(),
@@ -696,7 +849,7 @@ def get_forwarders_summary(
 
 
 @router.get("")
-def list_forwarders(
+async def list_forwarders(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
@@ -708,7 +861,77 @@ def list_forwarders(
             changed = True
     if changed:
         db.commit()
-    return [f.to_dict() for f in forwarders]
+    rows = [f.to_dict() for f in forwarders]
+    if tenant_id == "ORG-CYBERSHARK" and settings.WAZUH_API_PASSWORD:
+        try:
+            ag_res = await wazuh_client.list_agents(limit=500)
+            known_hosts = {str(r.get("hostname", "")).lower() for r in rows}
+            known_ids = {str(r.get("id", "")) for r in rows}
+            for ag in (ag_res.get("data") or {}).get("affected_items", []):
+                mapped = _map_engine_agent(ag)
+                if mapped["id"] not in known_ids and str(mapped["hostname"]).lower() not in known_hosts:
+                    rows.append(mapped)
+        except Exception:
+            pass
+    return rows
+
+
+@router.post("/{forwarder_id}/restart")
+async def restart_forwarder_agent(
+    forwarder_id: str,
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+):
+    try:
+        res = await wazuh_client.restart_agent(forwarder_id)
+        return {"restarted": True, "forwarderId": forwarder_id, "engine_connected": True, "data": res.get("data")}
+    except Exception as exc:
+        return {"restarted": False, "forwarderId": forwarder_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+
+
+@router.delete("/{forwarder_id}")
+async def delete_forwarder_agent(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
+    if fwd:
+        verify_tenant_access(fwd.org_id, tenant_id)
+        db.delete(fwd)
+        db.commit()
+        return {"deleted": True, "forwarderId": forwarder_id, "source": "database"}
+    try:
+        res = await wazuh_client.remove_agents([forwarder_id])
+        return {"deleted": True, "forwarderId": forwarder_id, "engine_connected": True, "data": res.get("data")}
+    except Exception as exc:
+        return {"deleted": False, "forwarderId": forwarder_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+
+
+@router.put("/{forwarder_id}/group/{group_id}")
+async def assign_forwarder_group(
+    forwarder_id: str,
+    group_id: str,
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+):
+    try:
+        res = await wazuh_client.assign_agent_to_group(forwarder_id, group_id)
+        return {"assigned": True, "forwarderId": forwarder_id, "group": group_id, "engine_connected": True, "data": res.get("data")}
+    except Exception as exc:
+        return {"assigned": False, "forwarderId": forwarder_id, "group": group_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+
+
+@router.delete("/{forwarder_id}/group/{group_id}")
+async def remove_forwarder_group(
+    forwarder_id: str,
+    group_id: str,
+    current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+):
+    try:
+        res = await wazuh_client.remove_agent_from_group(forwarder_id, group_id)
+        return {"removed": True, "forwarderId": forwarder_id, "group": group_id, "engine_connected": True, "data": res.get("data")}
+    except Exception as exc:
+        return {"removed": False, "forwarderId": forwarder_id, "group": group_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
 
 
 @router.get("/{forwarder_id}/self-status")
