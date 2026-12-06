@@ -5,6 +5,7 @@ import * as z from 'zod';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
 import { Button } from '../../components/ui/Button';
+<<<<<<< HEAD
 import { Input } from '../../components/ui/Input';
 import { Shield, Eye, EyeOff, ShieldAlert, Lock, KeyRound, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
@@ -16,6 +17,32 @@ const loginSchema = z.object({
 });
 
 type LoginFormValues = z.infer<typeof loginSchema>;
+=======
+import { InteractiveCyberBackground } from '../../components/auth/InteractiveCyberBackground';
+import {
+  validateUserId,
+  validatePassword,
+  getAccountLockoutStatus,
+} from '../../utils/security';
+import {
+  Shield,
+  Eye,
+  EyeOff,
+  ShieldAlert,
+  ShieldCheck,
+  Lock,
+  User,
+  AlertTriangle,
+  Clock,
+  Activity,
+  Cpu,
+  Layers,
+  Network,
+  Sparkles,
+  Server,
+  HelpCircle,
+} from 'lucide-react';
+>>>>>>> d3517d2c2f65826ac35c3242cfc3b5c4d14d2692
 
 export const LoginPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
@@ -57,9 +84,15 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
+<<<<<<< HEAD
     <div className="min-h-screen w-screen bg-[#070b14] flex flex-col justify-center items-center p-4 bg-grid-pattern relative">
       {/* Background radial glow */}
       <div className="absolute w-96 h-96 bg-cyan-600/10 rounded-full blur-3xl pointer-events-none" />
+=======
+    <div className="min-h-screen w-full text-slate-200 flex flex-col justify-between p-4 md:p-8 relative overflow-x-hidden selection:bg-cyan-500/30 selection:text-cyan-200">
+      {/* Interactive Cursor-Reactive Cyber Background & Moving Glow Effect */}
+      <InteractiveCyberBackground />
+>>>>>>> d3517d2c2f65826ac35c3242cfc3b5c4d14d2692
 
       <div className="w-full max-w-md bg-[#0c121e] border border-[#1f2d47] rounded-xl shadow-2xl overflow-hidden z-10">
         {/* Header Branding */}
