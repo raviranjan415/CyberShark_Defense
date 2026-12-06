@@ -4,6 +4,9 @@ import { ProtectedRoute } from './ProtectedRoute';
 import { RBACRoute } from './RBACRoute';
 import { AppShell } from '../components/layout/AppShell';
 
+// Landing Page
+import { LandingPage } from '../pages/landing/LandingPage';
+
 // Auth Pages
 import { LoginPage } from '../pages/auth/LoginPage';
 import { RegisterPage } from '../pages/auth/RegisterPage';
@@ -62,12 +65,16 @@ import { NotFoundPage, UnauthorizedPage } from '../pages/errors/NotFoundPage';
 export const AppRoutes: React.FC = () => {
   return (
     <Routes>
+      {/* Public Landing Page */}
+      <Route path="/home" element={<LandingPage />} />
+
       {/* Public Auth Routes */}
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      {/* Root redirect: unauthenticated → landing, authenticated → dashboard */}
+      <Route path="/" element={<Navigate to="/home" replace />} />
 
-      {/* Protected SOC Application Shell */}
       <Route
         path="/"
         element={
