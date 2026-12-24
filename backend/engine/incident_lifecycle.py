@@ -29,11 +29,16 @@ LIFECYCLE_STAGES = [
 
 SOC_WORKFLOW_STATUSES = [
     "NEW",
+    "ASSIGNED",
+    "TRIAGED",
     "TRIAGING",
+    "INVESTIGATING",
     "IN_PROGRESS",
+    "PENDING_APPROVAL",
     "CONTAINED",
     "RESOLVED",
     "CLOSED",
+    "REOPENED",
 ]
 
 CLOSURE_CLASSIFICATIONS = (
@@ -211,9 +216,8 @@ class IncidentLifecycleEngine:
     ) -> IncidentModel:
         norm = (new_status or "").strip().upper().replace(" ", "_")
         alias = {
-            "ACTIVE": "IN_PROGRESS",
-            "INVESTIGATING": "IN_PROGRESS",
-            "TRIAGE": "TRIAGING",
+            "ACTIVE": "INVESTIGATING",
+            "TRIAGE": "TRIAGED",
             "CONTAINMENT": "CONTAINED",
         }
         canonical_status = alias.get(norm, norm)
@@ -235,14 +239,23 @@ class IncidentLifecycleEngine:
             incident.closure_classification = closure_classification
             incident.lifecycle_phase = "CLOSURE"
             incident.closure_criteria_verified = True
+        elif canonical_status == "REOPENED":
+            incident.reopened_count = int(getattr(incident, "reopened_count", 0) or 0) + 1
+            incident.reopened_reason = notes or "Reopened for further investigation"
+            incident.closure_criteria_verified = False
+            incident.lifecycle_phase = "INVESTIGATION"
         elif canonical_status == "CONTAINED":
             incident.containment_status = "CONTAINED"
             incident.lifecycle_phase = "CONTAINMENT"
+        elif canonical_status == "PENDING_APPROVAL":
+            incident.lifecycle_phase = "CONTAINMENT"
         elif canonical_status == "RESOLVED":
             incident.lifecycle_phase = "RECOVERY"
-        elif canonical_status == "IN_PROGRESS":
+        elif canonical_status in ("IN_PROGRESS", "INVESTIGATING"):
             incident.lifecycle_phase = "INVESTIGATION"
-        elif canonical_status == "TRIAGING":
+        elif canonical_status in ("TRIAGING", "TRIAGED"):
+            incident.lifecycle_phase = "TRIAGE"
+        elif canonical_status == "ASSIGNED":
             incident.lifecycle_phase = "TRIAGE"
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -644,6 +657,85 @@ class IncidentLifecycleEngine:
             metadata={"length": len(lessons_learned_text)},
         )
         return {"incidentId": incident.id, "lessonsLearned": lessons_learned_text}
+
+    @staticmethod
+    def merge_incidents(
+        db: Session,
+        org_id: str,
+        target_incident_id: str,
+        source_incident_ids: List[str],
+        actor: str,
+        actor_role: str,
+        reason: str = "Correlated duplicate cases merged",
+    ) -> IncidentModel:
+        target = db.query(IncidentModel).filter(
+            IncidentModel.id == target_incident_id,
+            IncidentModel.org_id == org_id,
+        ).first()
+        if not target:
+            raise ValueError(f"Target incident {target_incident_id} not found")
+        clean_sources = [sid for sid in dict.fromkeys(source_incident_ids) if sid and sid != target_incident_id]
+        if not clean_sources:
+            raise ValueError("Provide at least one distinct source incident ID to merge")
+
+        sources = db.query(IncidentModel).filter(
+            IncidentModel.org_id == org_id,
+            IncidentModel.id.in_(clean_sources),
+        ).all()
+        if len(sources) != len(clean_sources):
+            raise ValueError("One or more source incidents were not found in this organization")
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ev_ids = set(json.loads(target.evidence_ids or "[]"))
+        al_ids = set(json.loads(target.alert_ids or "[]"))
+        a_ids = set(json.loads(target.affected_asset_ids or "[]"))
+        a_names = set(json.loads(target.affected_asset_names or "[]"))
+        ips = set(json.loads(target.attacker_ips or "[]"))
+        mitre = set(json.loads(target.mitre_techniques or "[]"))
+        merged_from = list(json.loads(getattr(target, "merged_from_ids_json", "[]") or "[]"))
+        timeline = json.loads(target.timeline or "[]")
+
+        for src in sources:
+            ev_ids.update(json.loads(src.evidence_ids or "[]"))
+            al_ids.update(json.loads(src.alert_ids or "[]"))
+            a_ids.update(json.loads(src.affected_asset_ids or "[]"))
+            a_names.update(json.loads(src.affected_asset_names or "[]"))
+            ips.update(json.loads(src.attacker_ips or "[]"))
+            mitre.update(json.loads(src.mitre_techniques or "[]"))
+            if src.id not in merged_from:
+                merged_from.append(src.id)
+            src.merged_into_id = target.id
+            src.status = "CLOSED"
+            src.closure_classification = src.closure_classification or "Benign Positive"
+            src_tl = json.loads(src.timeline or "[]")
+            src_tl.append({"timestamp": now.isoformat(), "event": f"Merged into {target.id}", "actor": actor, "notes": reason})
+            src.timeline = json.dumps(src_tl)
+            src.updated_at = now
+
+        target.evidence_ids = json.dumps(sorted(ev_ids))
+        target.alert_ids = json.dumps(sorted(al_ids))
+        target.affected_asset_ids = json.dumps(sorted(a_ids))
+        target.affected_asset_names = json.dumps(sorted(a_names))
+        target.attacker_ips = json.dumps(sorted(ips))
+        target.mitre_techniques = json.dumps(sorted(mitre))
+        target.merged_from_ids_json = json.dumps(merged_from)
+        timeline.append({"timestamp": now.isoformat(), "event": f"Merged source incidents {clean_sources}", "actor": actor, "notes": reason})
+        target.timeline = json.dumps(timeline)
+        target.updated_at = now
+        db.commit()
+        db.refresh(target)
+
+        log_audit_event(
+            db,
+            actor=actor,
+            actor_role=actor_role,
+            action="INCIDENTS_MERGED",
+            entity_type="INCIDENT",
+            entity_id=target.id,
+            org_id=org_id,
+            metadata={"mergedSources": clean_sources, "reason": reason},
+        )
+        return target
 
 
 incident_lifecycle_engine = IncidentLifecycleEngine()

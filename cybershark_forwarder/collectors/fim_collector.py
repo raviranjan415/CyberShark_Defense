@@ -58,7 +58,7 @@ class FileIntegrityCollector(BaseCollector):
             return []
 
         current = self._scan_paths()
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         events: List[Dict[str, Any]] = []
 
         # Detect created & modified files

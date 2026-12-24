@@ -12,6 +12,7 @@ import { IncidentStatus } from '../../types';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
 import { RiskScoreBadge } from '../../components/security/RiskScoreBadge';
+import { IncidentLifecyclePanel } from '../../components/phase2/IncidentLifecyclePanel';
 import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { MITREBadge } from '../../components/security/MITREBadge';
 import { Tabs } from '../../components/ui/Tabs';
@@ -908,6 +909,12 @@ export const IncidentDetailsPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Phase 2 9-State Lifecycle, Merge, Reopen, Checklist & Ownership History */}
+      <IncidentLifecyclePanel
+        incident={incident}
+        onUpdated={() => queryClient.invalidateQueries({ queryKey: ['incident-detail', id] })}
+      />
 
       <ShareArtifactModal
         isOpen={shareModalOpen}

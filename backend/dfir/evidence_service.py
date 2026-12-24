@@ -7,6 +7,8 @@ legal hold protection, controlled working copies, and tamper-evident Chain of Cu
 import datetime
 import hashlib
 import json
+import os
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -14,6 +16,7 @@ from sqlalchemy.orm import Session
 from backend.database.models import (
     AssetModel,
     ChainOfCustodyEntryModel,
+    EvidenceAccessLinkModel,
     EvidenceModel,
     ForwarderModel,
     IncidentModel,
@@ -634,6 +637,239 @@ class EvidenceService:
             "evidence": EvidenceService.serialize_evidence(db, ev),
             "chainOfCustody": _get_custody_list(db, ev.id),
         }
+
+    @staticmethod
+    def register_uploaded_file_streaming(
+        db: Session,
+        org_id: str,
+        file_obj: Any,
+        filename: str,
+        media_type: str,
+        source_type: str,
+        source_identity: Optional[str],
+        case_id: Optional[str],
+        custodian: Optional[str],
+        retention_policy: str,
+        classification: str,
+        summary: Optional[str],
+        analyst_name: str,
+        analyst_role: str,
+    ) -> EvidenceModel:
+        """
+        Stream uploaded evidence file in 64 KB chunks, computing SHA-256 without loading
+        arbitrarily large artifacts into RAM, and write an immutable original copy.
+        """
+        import pathlib
+        now = datetime.datetime.now(datetime.timezone.utc)
+        evidence_id = f"EVD-{uuid.uuid4().hex[:8].upper()}"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename or "evidence.bin"))[:120] or "evidence.bin"
+        vault_dir = pathlib.Path("./data/evidence_vault") / re.sub(r"[^A-Za-z0-9_-]", "_", org_id) / evidence_id
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = vault_dir / f"original_{safe_name}"
+
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        sample_chunks: List[bytes] = []
+        sample_cap = 4096
+        while True:
+            chunk = file_obj.read(65536)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            hasher.update(chunk)
+            total_bytes += len(chunk)
+            if sum(len(c) for c in sample_chunks) < sample_cap:
+                sample_chunks.append(chunk[: sample_cap - sum(len(c) for c in sample_chunks)])
+            with open(dest_path, "ab") as fh:
+                fh.write(chunk)
+
+        sha256_hash = hasher.hexdigest()
+        sample_text = b"".join(sample_chunks).decode("utf-8", errors="replace")
+
+        days_map = {"LEGAL_HOLD_UNLIMITED": 3650, "LONG_TERM_7Y": 2555, "STANDARD_365D": 365, "SHORT_90D": 90}
+        ret_days = days_map.get((retention_policy or "STANDARD_365D").upper(), 365)
+        ret_until = now + datetime.timedelta(days=ret_days)
+
+        coc = ChainOfCustodyEntryModel(
+            id=f"COC-{uuid.uuid4().hex[:8].upper()}",
+            org_id=org_id,
+            evidence_id=evidence_id,
+            action="STREAMING_ACQUISITION",
+            actor=analyst_name,
+            actor_role=analyst_role,
+            previous_custodian=custodian or sanitize_engine_brand(source_identity or safe_name),
+            new_custodian=f"CyberShark Immutable Vault ({analyst_name})",
+            hash_sha256=sha256_hash,
+            verification_passed=True,
+            notes=f"Streaming SHA-256 ingestion ({total_bytes} bytes) from {safe_name}",
+            timestamp=now,
+        )
+        item = EvidenceModel(
+            id=evidence_id,
+            org_id=org_id,
+            source_identity=sanitize_engine_brand(source_identity or safe_name),
+            source_type=source_type,
+            timestamp=now,
+            spatial_scope="Customer Authorized Scope",
+            temporal_scope="Point-in-Time Acquisition",
+            content_hash_sha256=sha256_hash,
+            trust_score=98.0,
+            integrity_verified=True,
+            associated_incidents=json.dumps([case_id] if case_id else []),
+            associated_assets="[]",
+            summary=sanitize_engine_brand(summary or f"Forensic upload {safe_name} ({total_bytes} bytes)"),
+            raw_payload_sample=sample_text,
+            file_size_bytes=total_bytes,
+            media_type=media_type or "application/octet-stream",
+            classification=classification or "RESTRICTED",
+            is_original=True,
+            storage_location=str(dest_path.as_posix()),
+            integrity_status="VERIFIED",
+            original_filename=safe_name,
+            custodian=custodian or analyst_name,
+            retention_policy=retention_policy or "STANDARD_365D",
+            retention_until=ret_until,
+            retention_days=ret_days,
+            chain_of_custody_json=json.dumps([coc.to_dict()]),
+        )
+        db.add(item)
+        db.add(coc)
+        db.commit()
+        db.refresh(item)
+        _link_evidence_to_incident(db, org_id, evidence_id, case_id, f"Captured streaming evidence {evidence_id} ({safe_name})")
+        log_audit_event(
+            db,
+            actor=analyst_name,
+            actor_role=analyst_role,
+            action="EVIDENCE_UPLOADED_STREAMING",
+            entity_type="EVIDENCE",
+            entity_id=evidence_id,
+            evidence_id=evidence_id,
+            status="SUCCESS",
+            org_id=org_id,
+            metadata={"filename": safe_name, "sizeBytes": total_bytes, "sha256": sha256_hash},
+        )
+        return item
+
+    @staticmethod
+    def create_expiring_access_link(
+        db: Session,
+        org_id: str,
+        evidence_id: str,
+        actor_name: str,
+        expires_in_minutes: int = 15,
+        max_downloads: int = 3,
+    ) -> Dict[str, Any]:
+        import secrets
+        ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id, EvidenceModel.org_id == org_id).first()
+        if not ev:
+            raise ValueError("Evidence not found")
+        if not ev.integrity_verified or ev.integrity_status == "COMPROMISED":
+            raise ValueError("Integrity compromised: cannot issue verified download link for unverified evidence")
+        raw_token = f"EVL-{secrets.token_urlsafe(24)}"
+        th = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        exp = now + datetime.timedelta(minutes=max(1, min(1440, int(expires_in_minutes))))
+        row = EvidenceAccessLinkModel(
+            token_hash=th,
+            org_id=org_id,
+            evidence_id=evidence_id,
+            created_by=actor_name,
+            expires_at=exp,
+            max_downloads=max(1, min(20, int(max_downloads))),
+        )
+        db.add(row)
+        db.commit()
+        return {
+            "evidenceId": evidence_id,
+            "token": raw_token,
+            "accessToken": raw_token,
+            "expiresAt": exp.isoformat(),
+            "maxDownloads": row.max_downloads,
+            "downloadUrl": f"/api/v1/evidence/download/{evidence_id}?token={raw_token}",
+        }
+
+    @staticmethod
+    def verify_file_on_disk_or_payload(item: EvidenceModel) -> Tuple[bool, str, bytes]:
+        loc = getattr(item, "storage_location", "") or ""
+        if loc and os.path.isfile(loc):
+            h = hashlib.sha256()
+            buf = bytearray()
+            with open(loc, "rb") as fh:
+                while True:
+                    c = fh.read(65536)
+                    if not c:
+                        break
+                    h.update(c)
+                    buf.extend(c)
+            computed = h.hexdigest()
+            return (computed == item.content_hash_sha256), computed, bytes(buf)
+        raw_txt = item.raw_payload_sample or ""
+        data_bytes = raw_txt.encode("utf-8")
+        computed = hashlib.sha256(data_bytes).hexdigest()
+        return (computed == item.content_hash_sha256), computed, data_bytes
+
+    @staticmethod
+    def consume_expiring_access_link(
+        db: Session,
+        org_id: str,
+        evidence_id: str,
+        raw_token: str,
+        actor_name: str,
+        actor_role: str,
+    ) -> Tuple[EvidenceModel, bytes]:
+        ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id, EvidenceModel.org_id == org_id).first()
+        if not ev:
+            raise ValueError("Evidence not found")
+        th = hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+        link = db.query(EvidenceAccessLinkModel).filter(
+            EvidenceAccessLinkModel.token_hash == th,
+            EvidenceAccessLinkModel.evidence_id == evidence_id,
+            EvidenceAccessLinkModel.org_id == org_id,
+        ).first()
+        if not link or link.revoked_at is not None:
+            raise PermissionError("Invalid or revoked evidence access link")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        exp = link.expires_at if link.expires_at.tzinfo else link.expires_at.replace(tzinfo=datetime.timezone.utc)
+        if exp <= now or link.downloads_count >= link.max_downloads:
+            raise PermissionError("Evidence access link has expired or exceeded download quota")
+
+        ok, computed, data_bytes = EvidenceService.verify_file_on_disk_or_payload(ev)
+        if not ok or not ev.integrity_verified:
+            ev.integrity_verified = False
+            ev.integrity_status = "COMPROMISED"
+            db.commit()
+            log_audit_event(
+                db, actor=actor_name, actor_role=actor_role, action="EVIDENCE_INTEGRITY_WARNING",
+                entity_type="EVIDENCE", entity_id=evidence_id, evidence_id=evidence_id, status="COMPROMISED", org_id=org_id,
+                metadata={"expected": ev.content_hash_sha256, "computed": computed},
+            )
+            raise ValueError(f"SECURITY INTEGRITY WARNING: SHA-256 mismatch detected on {evidence_id} (expected {ev.content_hash_sha256}, computed {computed}). Verified download blocked.")
+
+        link.downloads_count += 1
+        coc = ChainOfCustodyEntryModel(
+            id=f"COC-{uuid.uuid4().hex[:8].upper()}",
+            org_id=org_id,
+            evidence_id=evidence_id,
+            action="AUTHORIZED_DOWNLOAD",
+            actor=actor_name,
+            actor_role=actor_role,
+            previous_custodian="CyberShark Immutable Vault",
+            new_custodian=f"Authorized Download ({actor_name})",
+            hash_sha256=ev.content_hash_sha256,
+            verification_passed=True,
+            notes="Verified download via expiring access link",
+            timestamp=now,
+        )
+        db.add(coc)
+        db.commit()
+        log_audit_event(
+            db, actor=actor_name, actor_role=actor_role, action="EVIDENCE_DOWNLOADED",
+            entity_type="EVIDENCE", entity_id=evidence_id, evidence_id=evidence_id, status="SUCCESS", org_id=org_id,
+            metadata={"downloadsCount": link.downloads_count},
+        )
+        return ev, data_bytes
 
 
 evidence_service = EvidenceService()

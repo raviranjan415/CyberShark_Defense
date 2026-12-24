@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from backend.main import app
-from backend.api.deps import hash_password, verify_password, create_access_token, rate_limit_lock, LOGIN_ATTEMPTS, LOCKED_IPS
+from backend.api.deps import hash_password, verify_password, rate_limit_lock, LOGIN_ATTEMPTS, LOCKED_IPS
 
 client = TestClient(app)
 
@@ -90,7 +90,7 @@ def test_security_headers_present():
 
 def test_rbac_user_management_protection():
     # Create an employee token (no MANAGE_USERS permission)
-    employee_token = create_access_token({"sub": "CSDSEMPLOYEE_1016", "email": "alex.rivera@cybershark.defense", "role": "EMPLOYEE"})
+    employee_token = client.post("/api/v1/auth/login", json={"identifier": "CSDSEMPLOYEE_1016", "password": "@Lpucap1970"}).json()["accessToken"]
     headers = {"Authorization": f"Bearer {employee_token}"}
 
     resp = client.get("/api/v1/users", headers=headers)

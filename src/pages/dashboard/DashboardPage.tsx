@@ -10,6 +10,7 @@ import { formatEps, formatNumber } from '../../utils/formatters';
 import { EventsOverTimeChart } from '../../components/charts/EventsOverTimeChart';
 import { SeverityDonutChart } from '../../components/charts/SeverityDonutChart';
 import { WorkflowStepper } from '../../components/soar/WorkflowStepper';
+import { SocPerformanceSection } from '../../components/phase2/SocPerformanceSection';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
 import { Button } from '../../components/ui/Button';
@@ -662,6 +663,9 @@ export const DashboardPage: React.FC = () => {
           </div>
         </Card>
       </div>
+
+      {/* Phase 2 Enterprise SOC Performance, SLA & Host Telemetry */}
+      <SocPerformanceSection />
     </div>
   );
 };

@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -20,11 +21,19 @@ class FileTailerCollector(BaseCollector):
     Never silently swallows permission/read failures.
     """
 
-    def __init__(self, file_path: str, source_name: str = "Host Log", checkpoint_path: Optional[str] = None):
+    def __init__(self, file_path: str, source_name: str = "Host Log", checkpoint_path: Optional[str] = None, queue=None):
         self.file_path = file_path
         self.source_name = source_name
         self.checkpoint_path = checkpoint_path or (file_path + ".fwd_offset")
+        self.queue = queue
+        self.source_key = "file:" + os.path.abspath(file_path)
+        self.generation = 0
         self.current_offset, self.last_inode = self._load_checkpoint()
+        if queue is not None:
+            saved = queue.checkpoint(self.source_key)
+            if saved is not None:
+                self.current_offset, self.last_inode = saved["offset"], saved["inode"]
+                self.generation = saved.get("generation",0)
         self.collection_errors: Dict[str, str] = {}
 
     def _load_checkpoint(self) -> tuple[int, Optional[int]]:
@@ -59,7 +68,8 @@ class FileTailerCollector(BaseCollector):
         pass
 
     def stop(self):
-        self._save_checkpoint(self.current_offset, self.last_inode)
+        if self.queue is None:
+            self._save_checkpoint(self.current_offset, self.last_inode)
 
     def _parse_log_line(self, line_clean: str) -> Dict[str, Any]:
         """Collect raw log line with OS-level severity only (central backend normalizes & scores threats)."""
@@ -68,6 +78,7 @@ class FileTailerCollector(BaseCollector):
                 data = json.loads(line_clean)
                 raw_lvl = raw_os_level_to_severity(data.get("severity_raw") or data.get("severity") or data.get("level"))
                 return {
+                    **data,
                     "id": data.get("id") or f"EVT-{uuid.uuid4().hex[:8].upper()}",
                     "timestamp": data.get("timestamp") or datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                     "source": data.get("source") or self.source_name,
@@ -138,43 +149,52 @@ class FileTailerCollector(BaseCollector):
 
     def collect(self) -> List[Dict[str, Any]]:
         if not os.path.exists(self.file_path):
+            self.collection_errors[self.file_path] = "File missing"
             return []
-
+        capacity = min(250, self.queue.available()) if self.queue else 250
+        if capacity <= 0:
+            return []
         try:
-            st = os.stat(self.file_path)
-            current_size = st.st_size
-            current_inode = getattr(st, "st_ino", None)
-            if (current_inode and self.last_inode and current_inode != self.last_inode) or current_size < self.current_offset:
-                logger.info(
-                    "[FileTailer] Detected log rotation/truncation on %s (old_inode=%s new_inode=%s size=%d < offset=%d); resetting offset to 0.",
-                    self.file_path,
-                    self.last_inode,
-                    current_inode,
-                    current_size,
-                    self.current_offset,
-                )
-                self.current_offset = 0
-
-            events: List[Dict[str, Any]] = []
-            with open(self.file_path, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(self.current_offset)
-                while True:
-                    line = f.readline()
-                    if not line:
-                        break
-                    line_clean = line.strip()
-                    if line_clean:
-                        events.append(self._parse_log_line(line_clean))
-                self._save_checkpoint(f.tell(), current_inode)
+            events = []
             self.collection_errors.pop(self.file_path, None)
+            with open(self.file_path, "rb") as f:
+                st = os.fstat(f.fileno())
+                inode = st.st_ino
+                offset = self.current_offset
+                generation = self.generation
+                if (self.last_inode and inode != self.last_inode) or st.st_size < offset:
+                    offset = 0
+                    generation += 1
+                    logger.warning("[FileTailer] File rotated/truncated: %s", self.file_path)
+                f.seek(offset)
+                # Read complete lines only. Large records remain at the checkpoint and expose an error.
+                for _ in range(capacity):
+                    start = f.tell()
+                    raw = f.readline(1024 * 1024 + 1)
+                    if not raw or not raw.endswith(b"\n"):
+                        f.seek(start)
+                        if len(raw) > 1024 * 1024:
+                            self.collection_errors[self.file_path] = "Line exceeds 1 MiB; collection paused at this record"
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line:
+                        event = self._parse_log_line(line)
+                        event["id"] = "FILE-" + hashlib.sha256(
+                            f"{self.source_key}|{inode}|{generation}|{start}|".encode() + raw
+                        ).hexdigest()
+                        event["logPath"] = self.file_path
+                        events.append(event)
+                offset = f.tell()
+            if self.queue is not None:
+                if not self.queue.enqueue_checkpoint(events, self.source_key, {"offset": offset, "inode": inode, "generation": generation}):
+                    return []
+                self.current_offset, self.last_inode = offset, inode
+                self.generation = generation
+            else:
+                self._save_checkpoint(offset, inode)
+            if not self.collection_errors.get(self.file_path, "").startswith("Line exceeds"):
+                self.collection_errors.pop(self.file_path, None)
             return events
-        except PermissionError as exc:
-            err_msg = f"Permission denied reading '{self.file_path}': {exc}"
-            self.collection_errors[self.file_path] = err_msg
-            logger.error("[FileTailer] %s", err_msg)
+        except OSError as exc:
+            self.collection_errors[self.file_path] = str(exc)
             raise
-        except Exception as exc:
-            err_msg = f"Failed reading '{self.file_path}': {exc}"
-            self.collection_errors[self.file_path] = err_msg
-            logger.error("[FileTailer] %s", err_msg)
-            return []

@@ -4,11 +4,11 @@ Provides asynchronous forensic job submission, adapter capability discovery, and
 """
 
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import UserModel, ForensicReportModel
+from backend.database.models import UserModel, ForensicReportModel, ForensicJobModel
 from backend.api.deps import get_current_user, get_current_tenant_id, require_role, require_permission
 from backend.dfir.orchestrator import forensic_orchestrator
 from backend.dfir.framework import AdapterRegistry
@@ -78,7 +78,12 @@ def list_forensic_jobs(
     """Lists recent forensic jobs for the authenticated organization."""
     return forensic_orchestrator.list_jobs(org_id=current_user.org_id, case_id=caseId)
 
-@router.get("/jobs/{job_id}")
+def own_job(job_id: str, db: Session = Depends(get_db), actor: UserModel = Depends(get_current_user)):
+    if not db.query(ForensicJobModel.id).filter_by(id=job_id, org_id=actor.org_id).first():
+        raise HTTPException(404, "Forensic job not found")
+
+
+@router.get("/jobs/{job_id}", dependencies=[Depends(own_job)])
 def get_forensic_job(
     job_id: str,
     current_user: UserModel = Depends(get_current_user),
@@ -89,20 +94,20 @@ def get_forensic_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forensic job not found.")
     return job
 
-@router.post("/jobs/{job_id}/approve", dependencies=[Depends(require_role(["L3_ANALYST", "SUPER_ADMIN"]))])
+@router.post("/jobs/{job_id}/approve", dependencies=[Depends(own_job), Depends(require_permission("SOAR_APPROVE_ACTION"))])
 def approve_forensic_job(
     job_id: str,
     req: ApproveJobRequest,
     current_user: UserModel = Depends(get_current_user),
 ):
     """Authorizes and queues a high-impact or scoped forensic job."""
-    approver = req.approverName or current_user.name
+    approver = current_user.name
     res = forensic_orchestrator.approve_job(job_id, approver, current_user.role)
     if not res:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Job not found or not in AWAITING_APPROVAL state.")
     return res
 
-@router.post("/jobs/{job_id}/cancel")
+@router.post("/jobs/{job_id}/cancel", dependencies=[Depends(own_job)])
 def cancel_forensic_job(
     job_id: str,
     current_user: UserModel = Depends(get_current_user),
@@ -113,7 +118,7 @@ def cancel_forensic_job(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Job could not be cancelled or already finished.")
     return {"jobId": job_id, "status": "CANCELLED"}
 
-@router.post("/jobs/{job_id}/retry")
+@router.post("/jobs/{job_id}/retry", dependencies=[Depends(own_job)])
 def retry_forensic_job(
     job_id: str,
     current_user: UserModel = Depends(get_current_user),
@@ -131,6 +136,8 @@ def generate_forensic_report(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Generates a comprehensive 22-section digital forensic report."""
+    if req.jobId:
+        own_job(req.jobId, db, current_user)
     report = forensic_report_service.generate_report(
         db=db,
         org_id=current_user.org_id,
@@ -256,11 +263,14 @@ async def get_dfir_attack_graph(
     endTime: Optional[str] = None,
     minConfidence: float = 0.0,
     includeLive: bool = True,
+    maxNodes: int = Query(150, ge=10, le=500),
+    maxEdges: int = Query(300, ge=10, le=1000),
+    maxDepth: int = Query(3, ge=1, le=5),
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    """Build correlated investigation Attack Graph from incidents, evidence, live alerts, CVEs, FIM & Syscollector."""
+    """Build correlated investigation Attack Graph with bounded limits, epistemic categories, and CSQL pivots."""
     from backend.dfir.graph_service import evidence_graph_service
     target_case = caseId or incidentId
     return await evidence_graph_service.build_attack_graph(
@@ -272,6 +282,9 @@ async def get_dfir_attack_graph(
         end_time=endTime,
         min_confidence=minConfidence,
         include_live=includeLive,
+        max_nodes=maxNodes,
+        max_edges=maxEdges,
+        max_depth=maxDepth,
     )
 
 

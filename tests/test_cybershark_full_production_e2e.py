@@ -505,13 +505,13 @@ def test_stage7_live_engine_and_indexer_connectivity():
             f"— see docs/LIVE_DEPLOYMENT_AND_VERIFICATION_RUNBOOK.md"
         )
 
-    from backend.api.deps import create_access_token
+    
 
     db = SessionLocal()
     try:
         admin = db.query(UserModel).filter(UserModel.id == "CSDSADMIN_1011").first()
         assert admin is not None
-        token = create_access_token({"sub": admin.id, "role": admin.role, "org_id": admin.org_id})
+        token = client.post("/api/v1/auth/login", json={"identifier": admin.id, "password": "@Lpucap1970"}).json()["accessToken"]
     finally:
         db.close()
 

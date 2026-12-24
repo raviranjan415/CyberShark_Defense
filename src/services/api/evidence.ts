@@ -142,4 +142,49 @@ export const evidenceApi = {
     const response = await apiClient.post<EvidenceCaptureResponse>('/evidence/capture/inventory', payload);
     return response.data;
   },
+
+  async uploadEvidenceFile(formData: FormData): Promise<EvidenceItem> {
+    const response = await apiClient.post<EvidenceItem>('/evidence/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+    return response.data;
+  },
+
+  async createAccessLink(
+    evidenceId: string,
+    payload?: { expiresInMinutes?: number; maxDownloads?: number }
+  ): Promise<{ evidenceId: string; token: string; expiresAt: string; maxDownloads: number; downloadPath: string }> {
+    const response = await apiClient.post(`/evidence/${encodeURIComponent(evidenceId)}/access-link`, payload || {
+      expiresInMinutes: 15,
+      maxDownloads: 3,
+    });
+    return response.data;
+  },
+
+  async downloadEvidenceByToken(evidenceId: string, token: string): Promise<{ blob: Blob; sha256?: string }> {
+    const response = await apiClient.get(`/evidence/download/${encodeURIComponent(evidenceId)}`, {
+      params: { token },
+      responseType: 'blob',
+    });
+    return {
+      blob: response.data as Blob,
+      sha256: (response.headers?.['x-evidence-sha256'] as string | undefined) || undefined,
+    };
+  },
+
+  async getGraphAnnotations(caseId?: string): Promise<Array<{ id: string; nodeId: string; epistemicType: string; content: string; evidenceIds: string[]; author: string; createdAt: string }>> {
+    const response = await apiClient.get('/evidence/graph/annotations', { params: caseId ? { caseId } : undefined });
+    return response.data;
+  },
+
+  async addGraphAnnotation(payload: {
+    nodeId: string;
+    epistemicType: 'CONFIRMED_OBSERVATION' | 'ANALYST_HYPOTHESIS' | 'AI_INFERENCE' | 'MISSING_INFORMATION';
+    content: string;
+    caseId?: string;
+    evidenceIds?: string[];
+  }): Promise<any> {
+    const response = await apiClient.post('/evidence/graph/annotations', payload);
+    return response.data;
+  },
 };

@@ -40,6 +40,15 @@ SUPPORTED_COMMANDS = {
     "lookup",
 }
 
+GRAMMAR_VERSION = "2.1.0"
+MAX_QUERY_LENGTH = 4096
+MAX_NESTING_DEPTH = 12
+MAX_AGGREGATIONS = 8
+MAX_RESULT_LIMIT = 5000
+QUERY_TIMEOUT_SECONDS = 10.0
+
+ACTIVE_CANCELLED_QUERIES: set = set()
+
 SEVERITY_LEVEL_RANGES: Dict[str, Tuple[int, int]] = {
     "low": (0, 3),
     "medium": (4, 7),
@@ -57,33 +66,45 @@ SEVERITY_LEVEL_MIDPOINTS: Dict[str, int] = {
 }
 
 FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "host": ("host", "agent.name", "hostname", "Computer"),
-    "hostname": ("hostname", "host", "agent.name", "Computer"),
-    "host_ip": ("host_ip", "agent.ip", "hostIp"),
+    "host": ("host", "agent.name", "hostname", "Computer", "host.name"),
+    "host.name": ("host", "agent.name", "hostname", "Computer", "host.name"),
+    "hostname": ("hostname", "host", "agent.name", "Computer", "host.name"),
+    "host_ip": ("host_ip", "agent.ip", "hostIp", "host.ip"),
     "agent_id": ("agent_id", "agent.id", "forwarderId", "agentId"),
-    "severity": ("severity", "severity_raw", "rule.level"),
+    "severity": ("severity", "severity_raw", "rule.level", "event.severity"),
     "rule_id": ("rule_id", "rule.id"),
     "rule_level": ("rule_level", "rule.level"),
     "rule": ("rule.description", "rule_name", "ruleName", "rule"),
     "mitre": ("mitre", "rule.mitre.id", "mitre_technique", "technique_id", "techniqueId"),
     "tactic": ("tactic", "rule.mitre.tactic", "mitre_tactic", "mitreTactics"),
-    "src_ip": ("src_ip", "data.srcip", "source_ip", "sourceIp", "IpAddress"),
+    "category": ("category", "event.category", "eventCategory"),
+    "event.category": ("category", "event.category", "eventCategory"),
+    "outcome": ("outcome", "event.outcome"),
+    "event.outcome": ("outcome", "event.outcome"),
+    "action": ("action", "event.action"),
+    "event.action": ("action", "event.action"),
+    "src_ip": ("src_ip", "data.srcip", "source_ip", "sourceIp", "IpAddress", "source.ip"),
+    "source.ip": ("src_ip", "data.srcip", "source_ip", "sourceIp", "source.ip"),
     "source_ip": ("src_ip", "data.srcip", "source_ip", "sourceIp"),
     "sourceip": ("src_ip", "data.srcip", "sourceIp", "source_ip"),
-    "dst_ip": ("dst_ip", "data.dstip", "destination_ip", "destinationIp", "dest_ip"),
+    "dst_ip": ("dst_ip", "data.dstip", "destination_ip", "destinationIp", "dest_ip", "destination.ip"),
+    "destination.ip": ("dst_ip", "data.dstip", "destination_ip", "destinationIp", "destination.ip"),
     "dest_ip": ("dst_ip", "data.dstip", "destination_ip", "destinationIp"),
     "destination_ip": ("dst_ip", "data.dstip", "destination_ip", "destinationIp"),
     "destinationip": ("dst_ip", "data.dstip", "destinationIp", "destination_ip"),
-    "user": ("user", "data.dstuser", "data.srcuser", "data.win.eventdata.targetUserName", "TargetUserName"),
+    "user": ("user", "user.name", "data.dstuser", "data.srcuser", "data.win.eventdata.targetUserName", "TargetUserName"),
+    "user.name": ("user", "user.name", "data.dstuser", "data.srcuser", "data.win.eventdata.targetUserName", "TargetUserName"),
     "src_port": ("src_port", "sourcePort", "data.srcport"),
     "dst_port": ("dst_port", "destinationPort", "data.dstport"),
     "event_type": ("event_type", "eventType", "rule.description"),
     "eventtype": ("eventType", "event_type", "rule.description"),
-    "process": ("process", "process_name", "processName", "data.win.eventdata.image", "image"),
-    "process_name": ("process_name", "processName", "process", "data.win.eventdata.image", "image"),
+    "process": ("process", "process_name", "processName", "process.name", "data.win.eventdata.image", "image"),
+    "process.name": ("process_name", "processName", "process", "process.name", "data.win.eventdata.image", "image"),
+    "process_name": ("process_name", "processName", "process", "process.name", "data.win.eventdata.image", "image"),
     "process_cmd": ("process_cmd", "commandLine", "command_line", "CommandLine"),
     "command_line": ("process_cmd", "commandLine", "CommandLine"),
-    "file": ("file", "file_path", "syscheck.path", "path"),
+    "file": ("file", "file_path", "file.path", "syscheck.path", "path"),
+    "file.path": ("file_path", "file", "file.path", "syscheck.path", "path"),
     "file_path": ("file_path", "file", "syscheck.path", "path"),
     "message": ("message", "full_log", "rule.description", "raw_event", "rawLog", "raw_message"),
     "batch_id": ("batch_id", "upload_batch_id", "uploadBatchId"),
@@ -97,6 +118,7 @@ FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
 
 _CSQL_TO_ES_FIELDS: Dict[str, List[str]] = {
     "host": ["host", "agent.name", "hostname"],
+    "host.name": ["host", "agent.name", "hostname"],
     "hostname": ["hostname", "host", "agent.name"],
     "host_ip": ["host_ip", "agent.ip"],
     "agent_id": ["agent_id", "agent.id", "forwarderId"],
@@ -105,19 +127,28 @@ _CSQL_TO_ES_FIELDS: Dict[str, List[str]] = {
     "rule": ["rule.description", "rule_name", "ruleName"],
     "mitre": ["mitre", "rule.mitre.id", "mitre_technique", "technique_id"],
     "tactic": ["tactic", "rule.mitre.tactic", "mitre_tactic"],
+    "category": ["category", "event.category"],
+    "event.category": ["category", "event.category"],
+    "outcome": ["outcome", "event.outcome"],
+    "event.outcome": ["outcome", "event.outcome"],
     "src_ip": ["src_ip", "data.srcip", "source_ip"],
+    "source.ip": ["src_ip", "data.srcip", "source_ip"],
     "source_ip": ["src_ip", "data.srcip", "source_ip"],
     "sourceip": ["src_ip", "data.srcip", "source_ip"],
     "dst_ip": ["dst_ip", "data.dstip", "destination_ip"],
+    "destination.ip": ["dst_ip", "data.dstip", "destination_ip"],
     "dest_ip": ["dst_ip", "data.dstip", "destination_ip"],
     "destination_ip": ["dst_ip", "data.dstip", "destination_ip"],
     "destinationip": ["dst_ip", "data.dstip", "destination_ip"],
     "user": ["user", "data.dstuser", "data.srcuser", "data.win.eventdata.targetUserName"],
+    "user.name": ["user", "data.dstuser", "data.srcuser", "data.win.eventdata.targetUserName"],
     "process": ["process_name", "process", "data.win.eventdata.image"],
+    "process.name": ["process_name", "process", "data.win.eventdata.image"],
     "process_name": ["process_name", "process", "data.win.eventdata.image"],
     "process_cmd": ["process_cmd", "commandLine"],
     "command_line": ["process_cmd", "commandLine"],
     "file": ["file_path", "syscheck.path", "file"],
+    "file.path": ["file_path", "syscheck.path", "file"],
     "file_path": ["file_path", "syscheck.path", "file"],
     "message": ["message", "full_log", "rule.description", "raw_event"],
     "batch_id": ["upload_batch_id", "batch_id"],
@@ -257,48 +288,56 @@ class BoolExprParser:
     def parse(self) -> Dict[str, Any]:
         if not self.tokens:
             return {"node": "MATCH_ALL"}
-        expr = self.parse_or()
+        expr = self.parse_or(depth=0)
         if self.peek() is not None:
             tok = self.peek()
             raise ValueError(f"Unexpected token '{tok.value}' at position {tok.pos}")
         return expr
 
-    def parse_or(self) -> Dict[str, Any]:
-        left = self.parse_and()
+    def parse_or(self, depth: int = 0) -> Dict[str, Any]:
+        if depth > MAX_NESTING_DEPTH:
+            raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
+        left = self.parse_and(depth + 1)
         while self.peek() and self.peek().kind == "BOOL" and self.peek().value == "OR":
             self.consume()
-            right = self.parse_and()
+            right = self.parse_and(depth + 1)
             left = {"node": "OR", "left": left, "right": right}
         return left
 
-    def parse_and(self) -> Dict[str, Any]:
-        left = self.parse_not()
+    def parse_and(self, depth: int = 0) -> Dict[str, Any]:
+        if depth > MAX_NESTING_DEPTH:
+            raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
+        left = self.parse_not(depth + 1)
         while self.peek():
             tok = self.peek()
             if tok.kind == "BOOL" and tok.value == "AND":
                 self.consume()
-                right = self.parse_not()
+                right = self.parse_not(depth + 1)
                 left = {"node": "AND", "left": left, "right": right}
             elif tok.kind in ("IDENT", "STRING", "NUMBER", "LPAREN") or (tok.kind == "BOOL" and tok.value == "NOT"):
-                right = self.parse_not()
+                right = self.parse_not(depth + 1)
                 left = {"node": "AND", "left": left, "right": right}
             else:
                 break
         return left
 
-    def parse_not(self) -> Dict[str, Any]:
+    def parse_not(self, depth: int = 0) -> Dict[str, Any]:
+        if depth > MAX_NESTING_DEPTH:
+            raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
         if self.peek() and self.peek().kind == "BOOL" and self.peek().value == "NOT":
             self.consume()
-            return {"node": "NOT", "child": self.parse_not()}
-        return self.parse_primary()
+            return {"node": "NOT", "child": self.parse_not(depth + 1)}
+        return self.parse_primary(depth + 1)
 
-    def parse_primary(self) -> Dict[str, Any]:
+    def parse_primary(self, depth: int = 0) -> Dict[str, Any]:
+        if depth > MAX_NESTING_DEPTH:
+            raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
         tok = self.peek()
         if not tok:
             raise ValueError("Unexpected end of expression")
         if tok.kind == "LPAREN":
             self.consume()
-            inner = self.parse_or()
+            inner = self.parse_or(depth + 1)
             close = self.peek()
             if not close or close.kind != "RPAREN":
                 raise ValueError(f"Unmatched '(' at position {tok.pos}")
@@ -904,8 +943,64 @@ def _normalize_csql_event(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _translate_sql_from_syntax(raw_query: str) -> str:
+    """
+    Adapt CyberShark v2 SQL-style queries (`FROM events WHERE ... GROUP BY ... COUNT()`)
+    into canonical pipeline syntax (`search ... | stats ...`) so all search modes produce
+    one unified AST and identical execution plan.
+    """
+    q = (raw_query or "").strip()
+    m = re.match(r"^FROM\s+(?:events|logs|alerts|telemetry)\b(.*)$", q, flags=re.IGNORECASE | re.DOTALL)
+    if not m:
+        return q
+    rest = m.group(1).strip()
+    # Extract trailing LIMIT N / ORDER BY ... / GROUP BY ... clauses cleanly
+    limit_val = None
+    m_lim = re.search(r"\s+LIMIT\s+(\d+)\s*$", rest, flags=re.IGNORECASE)
+    if m_lim:
+        limit_val = int(m_lim.group(1))
+        rest = rest[: m_lim.start()].strip()
+
+    order_clause = ""
+    m_ord = re.search(r"\s+ORDER\s+BY\s+([A-Za-z0-9_.]+)(?:\s+(ASC|DESC))?\s*$", rest, flags=re.IGNORECASE)
+    if m_ord:
+        ofld = m_ord.group(1)
+        odir = "-" if (m_ord.group(2) or "").upper() == "DESC" else "+"
+        order_clause = f" | sort {odir}{ofld}"
+        rest = rest[: m_ord.start()].strip()
+
+    stats_clause = ""
+    m_grp = re.search(r"\s+GROUP\s+BY\s+(.+)$", rest, flags=re.IGNORECASE | re.DOTALL)
+    if m_grp:
+        grp_body = m_grp.group(1).strip()
+        rest = rest[: m_grp.start()].strip()
+        # Separate group-by field list and trailing aggregate expressions like COUNT(), SUM(bytes)
+        aggs = re.findall(r"(?:count|sum|avg|min|max|dc|values)\([A-Za-z0-9_.*]*\)(?:\s+as\s+\w+)?", grp_body, flags=re.IGNORECASE)
+        fields_only = re.sub(r"(?:count|sum|avg|min|max|dc|values)\([A-Za-z0-9_.*]*\)(?:\s+as\s+\w+)?", "", grp_body, flags=re.IGNORECASE)
+        by_fields = [f.strip().rstrip(",") for f in fields_only.replace(",", " ").split() if f.strip()]
+        agg_str = ", ".join(a.replace("(*)", "()") for a in aggs) if aggs else "count()"
+        by_str = (", ".join(by_fields)) if by_fields else ""
+        stats_clause = f" | stats {agg_str}" + (f" by {by_str}" if by_str else "")
+
+    where_expr = "*"
+    if rest:
+        m_where = re.match(r"^WHERE\s+(.+)$", rest, flags=re.IGNORECASE | re.DOTALL)
+        if m_where:
+            where_expr = m_where.group(1).strip()
+        else:
+            # Handle standalone COUNT() without GROUP BY if present
+            m_agg_only = re.match(r"^((?:count|sum|avg|min|max|dc|values)\([^)]*\))$", rest, flags=re.IGNORECASE)
+            if m_agg_only and not stats_clause:
+                stats_clause = f" | stats {m_agg_only.group(1)}"
+            else:
+                where_expr = rest
+
+    head_clause = f" | head {min(MAX_RESULT_LIMIT, max(1, limit_val))}" if limit_val else ""
+    return f"search {where_expr}{stats_clause}{order_clause}{head_clause}".strip()
+
+
 class CSQLEngine:
-    """Formal CSQL Compiler -> OpenSearch DSL + Multi-Stage Analytics Engine."""
+    """Formal CSQL v2.1 Compiler -> OpenSearch DSL + Multi-Stage Analytics Engine."""
 
     def __init__(self):
         self._lookup_tables: Dict[str, Dict[str, Dict[str, Any]]] = {
@@ -917,29 +1012,68 @@ class CSQLEngine:
             }
         }
 
+    def compile_visual_filters(
+        self,
+        filters: Optional[Dict[str, Any]] = None,
+        *,
+        group_by: Optional[str] = None,
+        agg_function: str = "count",
+        agg_field: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        limit: Optional[int] = None,
+        extra_query: Optional[str] = None,
+    ) -> str:
+        """Compile structured Visual Query Builder inputs into canonical validated CSQL."""
+        parts: List[str] = []
+        for k, v in (filters or {}).items():
+            if v is not None and str(v).strip() != "":
+                safe_v = str(v).replace('"', '\\"').strip()
+                parts.append(f'{k}="{safe_v}"')
+        if extra_query and extra_query.strip() and extra_query.strip() != "*":
+            base = f"search {' AND '.join(parts)} AND ({extra_query.strip()})" if parts else f"search {extra_query.strip()}"
+        else:
+            base = f"search {' AND '.join(parts)}" if parts else "search *"
+        if group_by and group_by.strip():
+            fn = (agg_function or "count").strip().lower()
+            if agg_field and agg_field.strip():
+                base += f" | stats {fn}({agg_field.strip()}) by {group_by.strip()}"
+            else:
+                base += f" | stats {fn}() by {group_by.strip()}"
+        if sort_by and sort_by.strip():
+            base += f" | sort {sort_by.strip()}"
+        if limit and int(limit) > 0:
+            base += f" | head {min(MAX_RESULT_LIMIT, int(limit))}"
+        return base
+
     def parse(self, query_string: str) -> Dict[str, Any]:
         raw_query = (query_string or "").strip()
         if not raw_query:
-            return {"valid": False, "error": "Query cannot be empty", "stages": []}
+            return {"valid": False, "error": "Query cannot be empty", "grammarVersion": GRAMMAR_VERSION, "stages": []}
+        if len(raw_query) > MAX_QUERY_LENGTH:
+            return {"valid": False, "error": f"Query exceeds maximum complexity length ({MAX_QUERY_LENGTH} chars)", "grammarVersion": GRAMMAR_VERSION, "stages": []}
 
+        canonical_query = _translate_sql_from_syntax(raw_query)
         try:
-            tokens = tokenize_csql(raw_query)
+            tokens = tokenize_csql(canonical_query)
         except ValueError as ve:
-            return {"valid": False, "error": str(ve), "stages": []}
+            return {"valid": False, "error": str(ve), "grammarVersion": GRAMMAR_VERSION, "stages": []}
 
         stage_token_lists: List[List[Token]] = []
         current: List[Token] = []
         for tok in tokens:
             if tok.kind == "PIPE":
                 if not current:
-                    return {"valid": False, "error": f"Empty pipeline stage before '|' at position {tok.pos}", "stages": []}
+                    return {"valid": False, "error": f"Empty pipeline stage before '|' at position {tok.pos}", "grammarVersion": GRAMMAR_VERSION, "stages": []}
                 stage_token_lists.append(current)
                 current = []
             else:
                 current.append(tok)
         if not current:
-            return {"valid": False, "error": "Trailing '|' with no command", "stages": []}
+            return {"valid": False, "error": "Trailing '|' with no command", "grammarVersion": GRAMMAR_VERSION, "stages": []}
         stage_token_lists.append(current)
+
+        if len(stage_token_lists) > 16:
+            return {"valid": False, "error": "Maximum pipeline depth (16 stages) exceeded", "grammarVersion": GRAMMAR_VERSION, "stages": []}
 
         stages = []
         for idx, stok in enumerate(stage_token_lists):
@@ -953,6 +1087,7 @@ class CSQLEngine:
                     return {
                         "valid": False,
                         "error": f"Unknown CSQL command '{first.value}'. Supported: {', '.join(sorted(SUPPORTED_COMMANDS))}",
+                        "grammarVersion": GRAMMAR_VERSION,
                         "stages": [],
                     }
                 arg_tokens = stok[1:]
@@ -960,10 +1095,16 @@ class CSQLEngine:
             try:
                 stage_ast = self._parse_stage(cmd, arg_tokens)
             except ValueError as ve:
-                return {"valid": False, "error": str(ve), "stages": []}
+                return {"valid": False, "error": str(ve), "grammarVersion": GRAMMAR_VERSION, "stages": []}
             stages.append(stage_ast)
 
-        return {"valid": True, "originalQuery": raw_query, "stages": stages}
+        return {
+            "valid": True,
+            "grammarVersion": GRAMMAR_VERSION,
+            "originalQuery": raw_query,
+            "canonicalCsql": canonical_query,
+            "stages": stages,
+        }
 
     def _tokens_to_str(self, tokens: List[Token]) -> str:
         s = " ".join(f'"{t.value}"' if t.kind == "STRING" else t.value for t in tokens)
@@ -1027,6 +1168,8 @@ class CSQLEngine:
                 field = m.group(2) or None
                 alias = m.group(3) or (f"{func}_{field}" if field else func)
                 aggregations.append({"function": func, "field": field, "alias": alias})
+            if len(aggregations) > MAX_AGGREGATIONS:
+                raise ValueError(f"Maximum stats aggregations ({MAX_AGGREGATIONS}) exceeded")
             return {
                 "command": "stats",
                 "aggregations": aggregations or [{"function": "count", "field": None, "alias": "count"}],
@@ -1141,13 +1284,20 @@ class CSQLEngine:
         end_time_epoch: Optional[float] = None,
         max_scan: int = 10000,
         index: Optional[str] = None,
+        query_id: Optional[str] = None,
+        cursor: Optional[str] = None,
+        page_size: Optional[int] = None,
+        timeout_seconds: float = QUERY_TIMEOUT_SECONDS,
     ) -> Dict[str, Any]:
+        import base64
         t0 = time.perf_counter()
+        capped_scan = min(MAX_RESULT_LIMIT, max(1, int(max_scan)))
         ast = self.parse(query)
         if not ast["valid"]:
             return {
                 "success": False,
                 "error": ast["error"],
+                "grammarVersion": GRAMMAR_VERSION,
                 "results": [],
                 "total": 0,
                 "total_hits": 0,
@@ -1161,6 +1311,12 @@ class CSQLEngine:
                 "indexer_error": None,
                 "explain": None,
             }
+
+        def _check_limits():
+            if query_id and query_id in ACTIVE_CANCELLED_QUERIES:
+                raise InterruptedError(f"Query '{query_id}' cancelled by operator")
+            if (time.perf_counter() - t0) > float(timeout_seconds or QUERY_TIMEOUT_SECONDS):
+                raise TimeoutError(f"CSQL execution exceeded timeout of {timeout_seconds}s")
 
         now_epoch = datetime.datetime.now(datetime.timezone.utc).timestamp()
         if end_time_epoch is None:
@@ -1227,13 +1383,42 @@ class CSQLEngine:
             )
         records_examined = len(rows)
 
-        # Compute base filter hits (for accurate total count, facets & histogram before aggregations)
-        if first_stage["command"] == "search":
-            filtered_base = [r for r in rows if eval_bool_ast(first_stage["expr"], r)]
-            remaining_stages = ast["stages"][1:]
-        else:
-            filtered_base = rows
-            remaining_stages = ast["stages"]
+        try:
+            _check_limits()
+            # Compute base filter hits (for accurate total count, facets & histogram before aggregations)
+            if first_stage["command"] == "search":
+                filtered_base = []
+                for idx_r, r in enumerate(rows):
+                    if idx_r % 250 == 0:
+                        _check_limits()
+                    if eval_bool_ast(first_stage["expr"], r):
+                        filtered_base.append(r)
+                remaining_stages = ast["stages"][1:]
+            else:
+                filtered_base = rows
+                remaining_stages = ast["stages"]
+        except (InterruptedError, TimeoutError) as limit_exc:
+            if query_id:
+                ACTIVE_CANCELLED_QUERIES.discard(query_id)
+            return {
+                "success": False,
+                "cancelled": isinstance(limit_exc, InterruptedError),
+                "timedOut": isinstance(limit_exc, TimeoutError),
+                "error": str(limit_exc),
+                "grammarVersion": GRAMMAR_VERSION,
+                "results": [],
+                "total": 0,
+                "total_hits": 0,
+                "took_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "histogram": [],
+                "timeline": [],
+                "facets": {},
+                "field_facets": {},
+                "compiled_dsl": compiled_dsl,
+                "indexer_connected": indexer_connected,
+                "indexer_error": indexer_error,
+                "explain": None,
+            }
 
         base_total = len(filtered_base)
         facets = _compute_facets(filtered_base)
@@ -1312,13 +1497,44 @@ class CSQLEngine:
         if not transformed_shape:
             working = [_normalize_csql_event(r) for r in working]
 
+        total_working = len(working)
+        offset = 0
+        if cursor:
+            try:
+                decoded = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
+                offset = max(0, int(decoded.get("offset", 0)))
+            except Exception:
+                offset = 0
+
+        next_cursor = None
+        has_more = False
+        if page_size is not None and int(page_size) > 0:
+            ps = min(MAX_RESULT_LIMIT, int(page_size))
+            paged = working[offset : offset + ps]
+            has_more = (offset + ps) < total_working
+            if has_more:
+                next_cursor = base64.urlsafe_b64encode(
+                    json.dumps({"offset": offset + ps}).encode("utf-8")
+                ).decode("ascii")
+            working = paged
+
+        if query_id:
+            ACTIVE_CANCELLED_QUERIES.discard(query_id)
+
         exec_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
             "success": True,
+            "grammarVersion": GRAMMAR_VERSION,
             "query": query,
+            "canonicalCsql": ast.get("canonicalCsql", query),
             "count": len(working),
             "total": base_total,
             "total_hits": base_total,
+            "totalRows": total_working,
+            "cursor": cursor,
+            "nextCursor": next_cursor,
+            "hasMore": has_more,
+            "pageSize": page_size,
             "took_ms": exec_ms,
             "results": working,
             "histogram": histogram,
@@ -1331,7 +1547,9 @@ class CSQLEngine:
             "index_pattern": target_index,
             "ast": ast,
             "explain": {
+                "grammarVersion": GRAMMAR_VERSION,
                 "originalQuery": query,
+                "canonicalCsql": ast.get("canonicalCsql", query),
                 "generatedQueryPlan": ast,
                 "compiledDsl": compiled_dsl,
                 "indexPattern": target_index,
@@ -1343,6 +1561,12 @@ class CSQLEngine:
                 "totalMatchedEvents": base_total,
                 "resultsReturned": len(working),
                 "executionTimeMs": exec_ms,
+                "limitsEnforced": {
+                    "maxResultLimit": capped_scan,
+                    "maxNestingDepth": MAX_NESTING_DEPTH,
+                    "maxAggregations": MAX_AGGREGATIONS,
+                    "timeoutSeconds": timeout_seconds,
+                },
                 "permissionRestrictions": f"Tenant isolation enforced for orgId={org_id}",
             },
         }

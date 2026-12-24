@@ -207,6 +207,11 @@ export const engineApi = {
     );
     return response.data;
   },
+
+  async reconcileForwarder(forwarderId: string): Promise<any> {
+    const response = await apiClient.get(`/forwarders/${encodeURIComponent(forwarderId)}/reconcile`);
+    return response.data;
+  },
 };
 
 export const postureApi = {
@@ -349,6 +354,26 @@ export const systemHealthApi = {
 
   async getPipeline(): Promise<any> {
     const response = await apiClient.get('/system-health/pipeline');
+    return response.data;
+  },
+
+  async listBackups(): Promise<{ backups: any[]; total: number }> {
+    const response = await apiClient.get('/system-health/backups');
+    return response.data;
+  },
+
+  async createBackup(): Promise<any> {
+    const response = await apiClient.post('/system-health/backup');
+    return response.data;
+  },
+
+  async verifyRestoreStaging(backupId: string): Promise<any> {
+    const response = await apiClient.post('/system-health/restore/verify', { backupId });
+    return response.data;
+  },
+
+  async getDiagnosticBundle(): Promise<any> {
+    const response = await apiClient.get('/system-health/diagnostic-bundle');
     return response.data;
   },
 };

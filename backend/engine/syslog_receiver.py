@@ -5,6 +5,7 @@ into the canonical ingest pipeline with tenant/source tagging.
 """
 
 import asyncio
+import ipaddress
 import logging
 import ssl
 from typing import Any, Dict, Optional
@@ -20,9 +21,18 @@ class _SyslogUDPProtocol(asyncio.DatagramProtocol):
         self._handler = handler
 
     def datagram_received(self, data: bytes, addr):
-        text = data.decode("utf-8", errors="replace")
         source_ip = addr[0] if addr else None
-        asyncio.create_task(self._handler.process_payload(text, source_ip=source_ip, proto="UDP"))
+        if not self._handler.source_allowed(source_ip):
+            self._handler.rejected_count += 1
+            return
+        # Bounded concurrency: a UDP flood must never create unbounded tasks (memory DoS). Excess is dropped + counted.
+        if len(self._handler._tasks) >= settings.SYSLOG_MAX_INFLIGHT:
+            self._handler.dropped_count += 1
+            return
+        text = data[:65535].decode("utf-8", errors="replace")
+        task = asyncio.create_task(self._handler.process_payload(text, source_ip=source_ip, proto="UDP"))
+        self._handler._tasks.add(task)  # strong reference: un-referenced asyncio tasks can be garbage-collected mid-flight
+        task.add_done_callback(self._handler._tasks.discard)
 
 
 class AsyncSyslogReceiver:
@@ -34,6 +44,26 @@ class AsyncSyslogReceiver:
         self.tcp_port: Optional[int] = None
         self.received_count = 0
         self.error_count = 0
+        self.dropped_count = 0
+        self.rejected_count = 0
+        self._tasks: set = set()
+        self._tcp_clients = 0
+
+    def source_allowed(self, source_ip: Optional[str]) -> bool:
+        raw = (settings.SYSLOG_ALLOWED_SOURCES or "").strip()
+        if not raw:
+            return True
+        try:
+            addr = ipaddress.ip_address(str(source_ip))
+        except ValueError:
+            return False
+        for item in (x.strip() for x in raw.split(",") if x.strip()):
+            try:
+                if addr in ipaddress.ip_network(item, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
 
     async def process_payload(
         self,
@@ -70,9 +100,15 @@ class AsyncSyslogReceiver:
     async def _handle_tcp_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
         src_ip = peer[0] if peer else None
+        if not self.source_allowed(src_ip) or self._tcp_clients >= settings.SYSLOG_TCP_MAX_CLIENTS:
+            self.rejected_count += 1
+            writer.close()
+            return
+        self._tcp_clients += 1
         try:
             while True:
-                line = await reader.readline()
+                # Idle timeout stops slow-loris style connection hoarding; over-long lines raise and close the client.
+                line = await asyncio.wait_for(reader.readline(), timeout=settings.SYSLOG_TCP_IDLE_SECONDS)
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()
@@ -82,6 +118,7 @@ class AsyncSyslogReceiver:
             self.error_count += 1
             logger.debug("[SyslogReceiver] TCP client closed (%s): %s", src_ip, exc)
         finally:
+            self._tcp_clients -= 1
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -138,6 +175,11 @@ class AsyncSyslogReceiver:
             await self._tcp_server.wait_closed()
             self._tcp_server = None
         self.running = False
+        if self._tasks:
+            _, pending = await asyncio.wait(list(self._tasks), timeout=2)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def status(self) -> Dict[str, Any]:
         return {
@@ -146,6 +188,8 @@ class AsyncSyslogReceiver:
             "tcpPort": self.tcp_port,
             "receivedCount": self.received_count,
             "errorCount": self.error_count,
+            "droppedCount": self.dropped_count,
+            "rejectedCount": self.rejected_count,
         }
 
 

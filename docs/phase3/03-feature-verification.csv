@@ -1,0 +1,23 @@
+feature,phase,verificationStatus,moduleLocation,evidenceOrBlocker
+Organization & Multi-Tenant Isolation,Phase 1-3,VERIFIED,"backend/api/deps.py, organizations.py",tests/test_phase3_verification_and_optimization.py + test_csql_multitenancy.py
+"Authentication, Argon2id, JWT & Lockout",Phase 1-3,VERIFIED,backend/api/routers/auth.py,tests/test_auth_security.py + test_rbac_and_lockout.py
+12 Canonical RBAC Roles & Expiring Temp Grants,Phase 2-3,VERIFIED,"backend/api/deps.py, users.py",tests/test_phase2_chat_soar_mcp_connectors.py + test_access_and_triage.py
+"Forwarder Protocol v2, Buffering, Gzip & 7 Timestamps",Phase 1 REPAIRED -> 3,VERIFIED,"cybershark_forwarder/*, forwarders.py",tests/test_phase3_verification_and_optimization.py + smoke_forwarder_recovery.py
+Fresh PowerShell Installer End-to-End,Phase 1-3,BLOCKED,deploy/installers/install.ps1,Checksum/venv pass; blocked at pip install (pypi.org DNS offline); install.sh UNTESTED on Linux host
+"Event Normalization, DLQ Quarantine & Batch EventStore",Phase 1 REPAIRED -> 3,VERIFIED,"backend/engine/normalizer.py, event_store.py, ingest.py",EventStore leak fixed; query latency improved 31.5ms->0.05ms (tests/test_part1_pipeline_stability.py)
+"CSQL v2 Grammar, 3-Mode Equivalence, Cursor & Cancel",Phase 2-3,VERIFIED,"backend/engine/csql_engine.py, search.py",tests/test_phase2_ai_and_csql.py + test_stage3a_csql_engine.py
+Deterministic Detection Rules & Correlation,Phase 1-3,VERIFIED,"backend/engine/detection_engine.py, detection_delivery.py",tests/test_stage7_fp_fn_and_pipeline_validation.py + test_engine_performance_scaling.py
+"Multi-Model AI Providers, Redaction & 6-Cat Evaluation",Phase 2-3,VERIFIED (Local) / BLOCKED (Cloud LLM),"backend/engine/ai_providers.py, ai_evaluation.py",Holdout Precision/Recall/F1 + redaction verified locally; live cloud APIs blocked offline
+"9-State Incident Lifecycle, Merge, Checklist & SLA",Phase 2-3,VERIFIED,"backend/engine/incident_lifecycle.py, incidents.py",tests/test_phase2_ir_dfir_graph_reports.py + test_phase3_verification_and_optimization.py
+Streaming 64KB DFIR Vault (0o444) & Expiring Custody Links,Phase 2-3,VERIFIED,"backend/dfir/evidence_service.py, evidence.py",tests/test_phase2_ir_dfir_graph_reports.py + test_dfir_soar_acceptance.py
+Bounded O(V+E) Evidence Graph & Epistemic Annotations,Phase 2-3,VERIFIED,"backend/dfir/graph_service.py, dfir.py",tests/test_phase2_ir_dfir_graph_reports.py
+"Enterprise Reporting (18 Templates x 5 Formats, Review Gate)",Phase 2-3,VERIFIED,backend/api/routers/reports.py,tests/test_phase2_ir_dfir_graph_reports.py (DOCX/PDF/CSV/JSON/HTML)
+"Enhanced Internal SOC Chat, Search & Attachment Quarantine",Phase 2-3,VERIFIED,backend/api/routers/collaboration.py,tests/test_phase2_chat_soar_mcp_connectors.py
+"DAG SOAR Playbooks, Kill Switch (423), Dual Approval & Verify",Phase 2-3,VERIFIED (Local) / BLOCKED (Live Engine),"backend/engine/soar_engine.py, soar.py",All safety gates verified; remote Active Response verification honestly reports ENGINE_UNREACHABLE_UNVERIFIED
+"Read-Only MCP Server (18 Tools, OutputSchema, 120 RPM)",Phase 2-3,VERIFIED,cybershark_mcp/server.py,tests/test_phase2_chat_soar_mcp_connectors.py + test_mcp_server.py
+Connector Catalog (16 Adapters) & Circuit Breakers,Phase 2-3,VERIFIED (Catalog) / BLOCKED (Cloud SaaS),backend/api/routers/connectors.py,AWS/Azure/GCP/M365 honestly report BLOCKED without credentials/SDKs
+"Enterprise Observability (Trace IDs, Prometheus, Redacted Diagnostics)",Phase 3,VERIFIED,"backend/main.py, system_health.py",tests/test_phase3_verification_and_optimization.py (/metrics + /diagnostic-bundle)
+Disaster Recovery Backup & Staging Restore Rehearsal,Phase 3,VERIFIED,backend/api/routers/system_health.py,tests/test_phase3_verification_and_optimization.py (/backup + /restore/verify SQLite check)
+Live External Engine (:55000) & OpenSearch (:9200),Phase 1-3,BLOCKED,"backend/infrastructure/wazuh_client.py, opensearch.py",Offline in sandbox; @pytest.mark.live_engine cleanly skipped
+Multi-Replica Horizontal Cluster (Postgres + Redis Streams),Phase 3,PARTIAL,"backend/engine/detection_delivery.py, docker-compose.yml",FOR UPDATE SKIP LOCKED + Redis advisory lock added; tested locally against single-node SQLite
+High-Concurrency Load (1-250 Users vs 500-2000 Users),Phase 3,PARTIAL,scripts/benchmark_phase3.py,1-250 concurrent users + 10-1000 EPS measured empirically; 500-2000 requires distributed Nginx/Postgres

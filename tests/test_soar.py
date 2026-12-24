@@ -30,7 +30,10 @@ def test_soar_approval_and_verification():
     assert asset.status == "ISOLATED"
 
     # Check audit entry created
-    audit = db.query(AuditEntryModel).filter(AuditEntryModel.action == f"SOAR_{result['actionType']}").first()
+    audit = db.query(AuditEntryModel).filter(
+        AuditEntryModel.action == f"SOAR_{result['actionType']}",
+        AuditEntryModel.hash_sha256 == result["auditHash"],
+    ).one()
     assert audit is not None
     assert audit.status == "VERIFIED"
     db.close()

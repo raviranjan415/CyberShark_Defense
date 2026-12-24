@@ -53,7 +53,7 @@ class UserModel(Base):
     role = Column(String(32), nullable=False, default="L1_ANALYST")
     department = Column(String(128), nullable=False)
     status = Column(String(32), nullable=False, default="ACTIVE")
-    permissions = Column(Text, nullable=False, default="[]")  # JSON encoded list
+    permissions = Column(Text, nullable=False, default="[]")  # Legacy list or versioned grant/deny policy
     avatar_url = Column(String(256), nullable=True)
     password_changed_at = Column(DateTime, default=utc_now)
     mfa_enabled = Column(Boolean, default=False)
@@ -65,18 +65,15 @@ class UserModel(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     def to_dict(self):
-        perms = []
-        try:
-            perms = json.loads(self.permissions)
-        except Exception:
-            pass
+        from backend.api.deps import effective_permissions, canonical_role
+        perms = sorted(effective_permissions(self))
         return {
             "id": self.id,
             "uuid": self.user_uuid or self.id,
             "orgId": self.org_id,
             "name": self.name,
             "email": self.email,
-            "role": self.role,
+            "role": canonical_role(self.role),
             "department": self.department,
             "status": self.status,
             "permissions": perms,
@@ -322,6 +319,7 @@ class ForwarderModel(Base):
     id = Column(String(64), primary_key=True, index=True)
     org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
     hostname = Column(String(128), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=True, index=True)
     ip_address = Column(String(64), nullable=False)
     os_type = Column(String(64), nullable=False)
     version = Column(String(32), nullable=False, default="1.0.0")
@@ -331,7 +329,12 @@ class ForwarderModel(Base):
     revoked_at = Column(DateTime, nullable=True)
     enrolled_at = Column(DateTime, nullable=True)
     last_authenticated_at = Column(DateTime, nullable=True)
+    last_collected_at = Column(DateTime, nullable=True)
+    last_accepted_at = Column(DateTime, nullable=True)
     last_event_indexed_at = Column(DateTime, nullable=True)
+    last_evaluated_at = Column(DateTime, nullable=True)
+    last_batch_at = Column(DateTime, nullable=True)
+    last_config_sync_at = Column(DateTime, nullable=True)
     credential_rotated_at = Column(DateTime, nullable=True)
     last_error = Column(String(256), nullable=True)
     events_collected = Column(Integer, default=0)
@@ -343,7 +346,7 @@ class ForwarderModel(Base):
     last_event_time = Column(DateTime, nullable=True)
     assigned_asset_id = Column(String(64), nullable=True)
     collection_policies = Column(Text, default="[\"syslog\", \"auth\", \"process\", \"network\"]")
-    monitored_sources = Column(Text, default="[\"/var/log/auth.log\", \"/var/log/syslog\", \"Windows Security 4624/4625\"]")
+    monitored_sources = Column(Text, default="[]")
     collector_status_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now)
 
@@ -367,8 +370,13 @@ class ForwarderModel(Base):
             "revokedAt": _utc_iso(self.revoked_at),
             "enrolledAt": _utc_iso(self.enrolled_at or self.created_at),
             "lastAuthenticatedAt": _utc_iso(self.last_authenticated_at),
+            "lastCollectedAt": _utc_iso(self.last_collected_at),
+            "lastAcceptedAt": _utc_iso(self.last_accepted_at),
             "lastEventReceivedAt": _utc_iso(self.last_event_time),
             "lastEventIndexedAt": _utc_iso(self.last_event_indexed_at or self.last_event_time),
+            "lastEvaluatedAt": _utc_iso(self.last_evaluated_at),
+            "lastBatchAt": _utc_iso(self.last_batch_at),
+            "lastConfigSyncAt": _utc_iso(self.last_config_sync_at),
             "credentialRotatedAt": _utc_iso(self.credential_rotated_at),
             "lastError": self.last_error,
             "eventsCollected": self.events_collected,
@@ -509,6 +517,14 @@ class IncidentModel(Base):
     grouping_key = Column(String(256), nullable=True, index=True)
     closure_criteria_verified = Column(Boolean, default=False)
     lessons_learned = Column(Text, nullable=True)
+    assigned_team = Column(String(64), nullable=True)
+    comments_json = Column(Text, default="[]")
+    checklist_json = Column(Text, default="[]")
+    ownership_history_json = Column(Text, default="[]")
+    merged_into_id = Column(String(64), nullable=True)
+    merged_from_ids_json = Column(Text, default="[]")
+    reopened_count = Column(Integer, default=0)
+    reopened_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
@@ -555,6 +571,14 @@ class IncidentModel(Base):
             "groupingKey": getattr(self, "grouping_key", None),
             "closureCriteriaVerified": bool(getattr(self, "closure_criteria_verified", False)),
             "lessonsLearned": getattr(self, "lessons_learned", "") or "",
+            "assignedTeam": getattr(self, "assigned_team", None) or "SOC Tier 1",
+            "comments": json.loads(self.comments_json) if getattr(self, "comments_json", None) else [],
+            "checklist": json.loads(self.checklist_json) if getattr(self, "checklist_json", None) else [],
+            "ownershipHistory": json.loads(self.ownership_history_json) if getattr(self, "ownership_history_json", None) else [],
+            "mergedIntoId": getattr(self, "merged_into_id", None),
+            "mergedFromIds": json.loads(self.merged_from_ids_json) if getattr(self, "merged_from_ids_json", None) else [],
+            "reopenedCount": getattr(self, "reopened_count", 0) or 0,
+            "reopenedReason": getattr(self, "reopened_reason", None),
             "createdAt": self.created_at.isoformat() if self.created_at else None,
             "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -592,6 +616,11 @@ class EvidenceModel(Base):
     retention_days = Column(Integer, default=365)
     integrity_status = Column(String(32), default="VERIFIED")  # VERIFIED, COMPROMISED, UNVERIFIED
     chain_of_custody_json = Column(Text, default="[]")
+    original_filename = Column(String(256), nullable=True)
+    custodian = Column(String(128), nullable=True)
+    retention_policy = Column(String(64), default="STANDARD_365D")
+    retention_until = Column(DateTime, nullable=True)
+    working_copy_parent_id = Column(String(64), nullable=True)
 
     def __init__(self, **kwargs):
         if "incident_id" in kwargs:
@@ -669,6 +698,11 @@ class EvidenceModel(Base):
             "retentionDays": getattr(self, "retention_days", 365) or 365,
             "integrityStatus": getattr(self, "integrity_status", "VERIFIED") or "VERIFIED",
             "chainOfCustody": json.loads(self.chain_of_custody_json) if getattr(self, "chain_of_custody_json", None) else [],
+            "originalFilename": getattr(self, "original_filename", None) or getattr(self, "source_identity", ""),
+            "custodian": getattr(self, "custodian", None) or "CyberShark Evidence Vault",
+            "retentionPolicy": getattr(self, "retention_policy", None) or "STANDARD_365D",
+            "retentionUntil": self.retention_until.isoformat() if getattr(self, "retention_until", None) else None,
+            "workingCopyParentId": getattr(self, "working_copy_parent_id", None) or getattr(self, "parent_evidence_id", None),
         }
 
 class SOARActionModel(Base):
@@ -696,6 +730,16 @@ class SOARActionModel(Base):
     verification_details = Column(Text, nullable=True)
     rollback_details = Column(Text, nullable=True)
     audit_hash = Column(String(64), nullable=True)
+    idempotency_key = Column(String(128), nullable=True, index=True)
+    playbook_id = Column(String(64), nullable=True)
+    playbook_version = Column(String(32), default="1.0.0")
+    parameters_json = Column(Text, default="{}")
+    approval_binding_hash = Column(String(64), nullable=True)
+    approval_expires_at = Column(DateTime, nullable=True)
+    supervisor_approved_by = Column(String(128), nullable=True)
+    verification_status = Column(String(32), default="UNVERIFIED")
+    verified_at = Column(DateTime, nullable=True)
+    compensation_status = Column(String(32), default="NONE")
 
     def __init__(self, **kwargs):
         if "blast_radius" in kwargs:
@@ -727,8 +771,8 @@ class SOARActionModel(Base):
             "policyRule": self.policy_rule,
             "policyAllowed": self.policy_allowed,
             "simulationResult": {
-                "status": "NO_DISRUPTION",
-                "description": "Simulation predicts zero lateral impact on production databases.",
+                "status": "NOT_ASSESSED",
+                "description": "Check dependencies and blast radius before approval.",
                 "affectedServices": ["Direct endpoint network adapter"],
             },
             "approvalStatus": self.approval_status,
@@ -739,6 +783,16 @@ class SOARActionModel(Base):
             "verificationDetails": self.verification_details,
             "rollbackDetails": self.rollback_details,
             "auditHash": self.audit_hash,
+            "idempotencyKey": getattr(self, "idempotency_key", None),
+            "playbookId": getattr(self, "playbook_id", None),
+            "playbookVersion": getattr(self, "playbook_version", None) or "1.0.0",
+            "parameters": json.loads(self.parameters_json) if getattr(self, "parameters_json", None) else {},
+            "approvalBindingHash": getattr(self, "approval_binding_hash", None),
+            "approvalExpiresAt": self.approval_expires_at.isoformat() if getattr(self, "approval_expires_at", None) else None,
+            "supervisorApprovedBy": getattr(self, "supervisor_approved_by", None),
+            "verificationStatus": getattr(self, "verification_status", None) or "UNVERIFIED",
+            "verifiedAt": self.verified_at.isoformat() if getattr(self, "verified_at", None) else None,
+            "compensationStatus": getattr(self, "compensation_status", None) or "NONE",
         }
 
 class AuditEntryModel(Base):
@@ -972,6 +1026,15 @@ class ReportRecordModel(Base):
     size_bytes = Column(Integer, default=245000)
     summary = Column(Text, nullable=False)
     parameters_json = Column(Text, default="{}")
+    version = Column(Integer, default=1)
+    case_snapshot_json = Column(Text, nullable=True)
+    review_status = Column(String(32), default="DRAFT")
+    reviewed_by = Column(String(128), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    job_status = Column(String(32), default="COMPLETED")
+    progress_pct = Column(Integer, default=100)
+    evidence_manifest_json = Column(Text, default="[]")
+    rendered_html = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now)
 
     def to_dict(self):
@@ -988,6 +1051,14 @@ class ReportRecordModel(Base):
             "sizeBytes": self.size_bytes,
             "summary": self.summary,
             "parameters": json.loads(self.parameters_json) if self.parameters_json else {},
+            "version": getattr(self, "version", 1) or 1,
+            "reviewStatus": getattr(self, "review_status", None) or "DRAFT",
+            "reviewedBy": getattr(self, "reviewed_by", None),
+            "reviewedAt": self.reviewed_at.isoformat() if getattr(self, "reviewed_at", None) else None,
+            "jobStatus": getattr(self, "job_status", None) or "COMPLETED",
+            "progressPct": getattr(self, "progress_pct", 100) if getattr(self, "progress_pct", None) is not None else 100,
+            "evidenceManifest": json.loads(self.evidence_manifest_json) if getattr(self, "evidence_manifest_json", None) else [],
+            "hasCaseSnapshot": bool(getattr(self, "case_snapshot_json", None)),
             "generatedAt": self.created_at.isoformat() if self.created_at else None,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
@@ -1816,9 +1887,11 @@ class ChatChannelModel(Base):
     id = Column(String(64), primary_key=True, index=True)
     org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
     name = Column(String(128), nullable=False)
-    channel_type = Column(String(32), nullable=False, default="TEAM", index=True)  # DIRECT, TEAM, INVESTIGATION
+    channel_type = Column(String(32), nullable=False, default="TEAM", index=True)  # DIRECT, TEAM, INVESTIGATION, DEPARTMENT, ANNOUNCEMENT
     investigation_id = Column(String(64), nullable=True, index=True)
     incident_id = Column(String(64), nullable=True, index=True)
+    department = Column(String(64), nullable=True)
+    announcement_only = Column(Boolean, default=False)
     created_by = Column(String(64), nullable=False)
     is_private = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utc_now)
@@ -1832,6 +1905,8 @@ class ChatChannelModel(Base):
             "channelType": self.channel_type,
             "investigationId": self.investigation_id,
             "incidentId": self.incident_id,
+            "department": getattr(self, "department", None),
+            "announcementOnly": bool(getattr(self, "announcement_only", False)),
             "createdBy": self.created_by,
             "isPrivate": bool(self.is_private),
             "createdAt": self.created_at.isoformat() if self.created_at else None,
@@ -1876,6 +1951,14 @@ class ChatMessageModel(Base):
     shared_artifact_type = Column(String(64), nullable=True)  # INVESTIGATION_REPORT, INCIDENT, EVIDENCE, ASSET_INVENTORY, CSQL_QUERY
     shared_artifact_id = Column(String(64), nullable=True)
     shared_artifact_payload_json = Column(Text, default="{}")
+    reply_to_message_id = Column(String(64), nullable=True)
+    mentions_json = Column(Text, default="[]")
+    client_message_id = Column(String(64), nullable=True, index=True)
+    attachment_name = Column(String(256), nullable=True)
+    attachment_mime = Column(String(128), nullable=True)
+    attachment_size = Column(Integer, nullable=True)
+    attachment_sha256 = Column(String(64), nullable=True)
+    attachment_status = Column(String(32), nullable=True)
     created_at = Column(DateTime, default=utc_now, index=True)
 
     def to_dict(self):
@@ -1895,5 +1978,369 @@ class ChatMessageModel(Base):
                 if self.shared_artifact_payload_json
                 else {}
             ),
+            "replyToMessageId": getattr(self, "reply_to_message_id", None),
+            "mentions": json.loads(self.mentions_json) if getattr(self, "mentions_json", None) else [],
+            "clientMessageId": getattr(self, "client_message_id", None),
+            "attachment": {
+                "name": getattr(self, "attachment_name", None),
+                "mimeType": getattr(self, "attachment_mime", None),
+                "sizeBytes": getattr(self, "attachment_size", None),
+                "sha256": getattr(self, "attachment_sha256", None),
+                "status": getattr(self, "attachment_status", None),
+            } if getattr(self, "attachment_name", None) else None,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class TriageReviewModel(Base):
+    """One current human disposition per alert. Revision history lives in the audit chain."""
+    __tablename__ = "triage_reviews"
+    org_id = Column(String(64), primary_key=True)
+    alert_id = Column(String(64), primary_key=True)
+    analyst_id = Column(String(64), nullable=False)
+    decision = Column(String(32), nullable=False)
+    reason = Column(String(300), nullable=False)
+    ground_truth_label = Column(String(32), nullable=True)
+    evaluation_category = Column(String(32), nullable=True)
+    analyst_time_seconds = Column(Float, nullable=True)
+    ai_time_seconds = Column(Float, nullable=True)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, index=True)
+
+
+class ForwarderReceiptModel(Base):
+    """Durable terminal delivery records scoped to a credential-bound endpoint."""
+    __tablename__ = "forwarder_receipts"
+    id = Column(String(80), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    forwarder_id = Column(String(64), nullable=False, index=True)
+    source_event_id = Column(String(256), nullable=False)
+    payload_sha256 = Column(String(64))
+    disposition = Column(String(32), nullable=False)
+    raw_payload = Column(Text, nullable=True)  # quarantined payload only
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+
+class AlertRoutingPolicyModel(Base):
+    """Time-limited, auditable queue routing; original alerts always remain available."""
+    __tablename__ = "alert_routing_policies"
+    id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    source = Column(String(64), nullable=False)
+    title = Column(String(256), nullable=False)
+    host = Column(String(128), nullable=False)
+    severity = Column(String(32), nullable=False)
+    reason = Column(Text, nullable=False)
+    created_by = Column(String(64), nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    enabled = Column(Boolean, default=True, nullable=False)
+
+    def to_dict(self):
+        return {"id": self.id, "source": self.source, "title": self.title, "host": self.host,
+                "severity": self.severity, "reason": self.reason, "createdBy": self.created_by,
+                "expiresAt": self.expires_at.isoformat().replace("+00:00", "") + "Z", "enabled": self.enabled}
+
+
+class AutomatedTriageAdviceModel(Base):
+    """Stored advisory result. Never an analyst disposition or SOAR permission."""
+    __tablename__ = "automated_triage_advice"
+    alert_id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    result_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class SourceMonitorModel(Base):
+    """Server observations, indexed independently of device heartbeat."""
+    __tablename__ = "source_monitors"
+    id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    forwarder_id = Column(String(64), nullable=False, index=True)
+    source = Column(String(512), nullable=False)
+    last_received = Column(DateTime)
+    last_origin = Column(DateTime)
+    received = Column(Integer, nullable=False, default=0)
+    expected_minutes = Column(Integer, nullable=False, default=0)
+    configured_at = Column(DateTime)
+    active_alert_id = Column(String(64))
+    category = Column(String(16), nullable=False, default="log")
+
+
+class PendingDetectionModel(Base):
+    """Receiver-owned work until evaluation completes or needs operator intervention."""
+    __tablename__ = "pending_detections"
+    event_id = Column(String(80), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    forwarder_id = Column(String(64), nullable=False, index=True)
+    document = Column(Text, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(100))
+    due_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+# ============================================================
+# PHASE 2 ENTERPRISE MODELS (ADDITIVE-ONLY)
+# ============================================================
+
+class AIProviderConfigModel(Base):
+    __tablename__ = "ai_provider_configs"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"AIP-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    provider_type = Column(String(32), nullable=False)  # openai, gemini, anthropic, ollama, private, local
+    display_name = Column(String(128), nullable=False)
+    model_name = Column(String(128), nullable=False)
+    model_version = Column(String(64), nullable=True, default="default")
+    endpoint_url = Column(String(256), nullable=True)
+    api_key_encrypted = Column(Text, nullable=True)
+    priority = Column(Integer, nullable=False, default=10)
+    is_enabled = Column(Boolean, default=True)
+    is_local = Column(Boolean, default=False)
+    timeout_seconds = Column(Float, default=15.0)
+    max_tokens = Column(Integer, default=1024)
+    health_status = Column(String(32), default="UNCONFIGURED")  # HEALTHY, DEGRADED, OFFLINE, UNCONFIGURED
+    last_latency_ms = Column(Float, nullable=True)
+    last_error = Column(Text, nullable=True)
+    last_checked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "providerType": self.provider_type,
+            "displayName": self.display_name,
+            "modelName": self.model_name,
+            "modelVersion": self.model_version or "default",
+            "endpointUrl": self.endpoint_url,
+            "hasApiKey": bool(self.api_key_encrypted),
+            "priority": self.priority,
+            "isEnabled": bool(self.is_enabled),
+            "isLocal": bool(self.is_local),
+            "timeoutSeconds": self.timeout_seconds,
+            "maxTokens": self.max_tokens,
+            "healthStatus": self.health_status,
+            "lastLatencyMs": self.last_latency_ms,
+            "lastError": self.last_error,
+            "lastCheckedAt": self.last_checked_at.isoformat() if self.last_checked_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AIUsageMetricModel(Base):
+    __tablename__ = "ai_usage_metrics"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"AIU-{uuid.uuid4().hex[:10].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    provider_type = Column(String(32), nullable=False)
+    model_name = Column(String(128), nullable=False)
+    model_version = Column(String(64), default="default")
+    operation = Column(String(64), nullable=False, index=True)  # triage, investigate, nl_search, report
+    cache_hit = Column(Boolean, default=False)
+    fallback_used = Column(Boolean, default=False)
+    prompt_tokens = Column(Integer, default=0)
+    completion_tokens = Column(Integer, default=0)
+    total_tokens = Column(Integer, default=0)
+    estimated_cost_usd = Column(Float, default=0.0)
+    latency_ms = Column(Float, default=0.0)
+    citation_total = Column(Integer, default=0)
+    citation_valid = Column(Integer, default=0)
+    models_disagreed = Column(Boolean, default=False)
+    status = Column(String(32), default="SUCCESS")  # SUCCESS, FALLBACK, ERROR
+    created_at = Column(DateTime, default=utc_now, index=True)
+
+
+class AIResponseCacheModel(Base):
+    __tablename__ = "ai_response_cache"
+
+    cache_key = Column(String(128), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    provider_type = Column(String(32), nullable=False)
+    model_name = Column(String(128), nullable=False)
+    response_json = Column(Text, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now)
+
+
+class EvaluationSampleModel(Base):
+    __tablename__ = "ai_evaluation_samples"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"EVS-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    dataset_split = Column(String(16), nullable=False, default="holdout", index=True)  # tuning | holdout
+    event_id = Column(String(64), nullable=True, index=True)
+    alert_id = Column(String(64), nullable=True, index=True)
+    ground_truth_label = Column(String(32), nullable=False)  # MALICIOUS | BENIGN | UNCERTAIN
+    predicted_label = Column(String(32), nullable=False)  # ALERT_POSITIVE | NO_ALERT_NEGATIVE | INSUFFICIENT_EVIDENCE | REQUIRES_HUMAN_REVIEW
+    evaluation_category = Column(String(32), nullable=False, index=True)  # TRUE_POSITIVE, FALSE_POSITIVE, TRUE_NEGATIVE, FALSE_NEGATIVE, INSUFFICIENT_EVIDENCE, REQUIRES_HUMAN_REVIEW
+    analyst_time_seconds = Column(Float, nullable=True)
+    ai_time_seconds = Column(Float, nullable=True)
+    model_version = Column(String(64), default="default")
+    reviewed_by = Column(String(128), nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "datasetSplit": self.dataset_split,
+            "eventId": self.event_id,
+            "alertId": self.alert_id,
+            "groundTruthLabel": self.ground_truth_label,
+            "predictedLabel": self.predicted_label,
+            "evaluationCategory": self.evaluation_category,
+            "analystTimeSeconds": self.analyst_time_seconds,
+            "aiTimeSeconds": self.ai_time_seconds,
+            "modelVersion": self.model_version,
+            "reviewedBy": self.reviewed_by,
+            "notes": self.notes or "",
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class TemporaryAccessGrantModel(Base):
+    __tablename__ = "temporary_access_grants"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"TAG-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, index=True)
+    user_id = Column(String(64), nullable=False, index=True)
+    permission_code = Column(String(64), nullable=False)
+    granted_by = Column(String(128), nullable=False)
+    approved_by = Column(String(128), nullable=True)
+    reason = Column(Text, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "userId": self.user_id,
+            "permissionCode": self.permission_code,
+            "grantedBy": self.granted_by,
+            "approvedBy": self.approved_by,
+            "reason": self.reason,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class PlaybookDefinitionModel(Base):
+    __tablename__ = "playbook_definitions"
+
+    id = Column(String(64), primary_key=True, index=True)
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    name = Column(String(128), nullable=False)
+    category = Column(String(64), default="RESPONSE")
+    version = Column(String(32), default="1.0.0")
+    description = Column(Text, default="")
+    trigger_type = Column(String(64), default="ALERT")
+    nodes_json = Column(Text, default="[]")
+    edges_json = Column(Text, default="[]")
+    requires_approval = Column(Boolean, default=True)
+    approval_role = Column(String(64), default="L3_ANALYST")
+    require_supervisor_approval = Column(Boolean, default=False)
+    is_enabled = Column(Boolean, default=True)
+    is_emergency_stopped = Column(Boolean, default=False)
+    created_by = Column(String(128), default="SYSTEM")
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "category": self.category,
+            "version": self.version,
+            "description": self.description,
+            "triggerType": self.trigger_type,
+            "nodes": json.loads(self.nodes_json) if self.nodes_json else [],
+            "edges": json.loads(self.edges_json) if self.edges_json else [],
+            "requiresApproval": bool(self.requires_approval),
+            "approvalRoleRequired": self.approval_role,
+            "requireSupervisorApproval": bool(self.require_supervisor_approval),
+            "isEnabled": bool(self.is_enabled),
+            "isEmergencyStopped": bool(self.is_emergency_stopped),
+            "createdBy": self.created_by,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class SOAREmergencyStopModel(Base):
+    __tablename__ = "soar_emergency_stops"
+
+    org_id = Column(String(64), primary_key=True)
+    active = Column(Boolean, default=False)
+    reason = Column(Text, nullable=True)
+    toggled_by = Column(String(128), nullable=True)
+    toggled_at = Column(DateTime, default=utc_now)
+
+
+class EvidenceAccessLinkModel(Base):
+    __tablename__ = "evidence_access_links"
+
+    token_hash = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    evidence_id = Column(String(64), nullable=False, index=True)
+    created_by = Column(String(128), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    max_downloads = Column(Integer, default=3)
+    downloads_count = Column(Integer, default=0)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+
+class GraphAnnotationModel(Base):
+    __tablename__ = "graph_annotations"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"GANN-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, index=True)
+    case_id = Column(String(64), nullable=True, index=True)
+    node_id = Column(String(128), nullable=False, index=True)
+    epistemic_type = Column(String(32), nullable=False, default="CONFIRMED_OBSERVATION")
+    content = Column(Text, nullable=False)
+    evidence_ids_json = Column(Text, default="[]")
+    author = Column(String(128), nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "caseId": self.case_id,
+            "nodeId": self.node_id,
+            "epistemicType": self.epistemic_type,
+            "content": self.content,
+            "evidenceIds": json.loads(self.evidence_ids_json) if self.evidence_ids_json else [],
+            "author": self.author,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class ChatPresenceModel(Base):
+    __tablename__ = "chat_presence"
+
+    user_id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    status = Column(String(32), default="ONLINE")  # ONLINE, BUSY, AWAY, OFFLINE
+    last_seen_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class NotificationPreferenceModel(Base):
+    __tablename__ = "notification_preferences"
+
+    user_id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    chat_mentions = Column(Boolean, default=True)
+    direct_messages = Column(Boolean, default=True)
+    war_room_alerts = Column(Boolean, default=True)
+    email_digest = Column(Boolean, default=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)

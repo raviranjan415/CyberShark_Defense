@@ -1,0 +1,14 @@
+{
+  "totalFunctions": 1607,
+  "byStatus": {
+    "VERIFIED": 1296,
+    "DEPRECATED": 1,
+    "BLOCKED": 70,
+    "PARTIAL": 240
+  },
+  "byLanguage": {
+    "Python": 1182,
+    "TypeScript": 421,
+    "PowerShell": 4
+  }
+}

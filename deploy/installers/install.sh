@@ -2,6 +2,7 @@
 # CyberShark Defense AI - Production Linux Forwarder Installer
 # Explicitly downloads, verifies SHA-256, installs, enrolls, and starts systemd service.
 set -euo pipefail
+umask 077
 
 SERVER=""
 INSTALLER_BASE_URL=""
@@ -31,8 +32,7 @@ if [[ "$UNINSTALL" == "true" ]]; then
     rm -f /etc/systemd/system/cybershark-forwarder.service
     systemctl daemon-reload || true
   fi
-  rm -rf "$INSTALL_DIR"
-  echo "[CyberShark] Forwarder uninstalled cleanly."
+  echo "[CyberShark] Service removed. Installation, credentials and unsent logs retained in $INSTALL_DIR. Revoke the device in the console."
   exit 0
 fi
 
@@ -49,6 +49,11 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+[[ "$INSTALL_DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "$INSTALL_DIR" != *..* ]] || { echo "Choose an absolute private install directory." >&2; exit 1; }
+[[ "$MODE" =~ ^(production|development|demo)$ && "$PROFILE" =~ ^(basic|auth|advanced_edr|server_security|custom)$ ]] || { echo "Invalid mode or profile." >&2; exit 1; }
+for base in "$SERVER" "$INSTALLER_BASE_URL"; do
+  [[ "$base" =~ ^https?://[a-zA-Z0-9._:/~-]+$ ]] || { echo "Invalid receiver or installer URL." >&2; exit 1; }
+done
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -71,15 +76,14 @@ mkdir -p "$INSTALL_DIR/buffer"
 python3 -m zipfile -e "$TMP_DIR/cybershark-forwarder.zip" "$INSTALL_DIR"
 chmod 750 "$INSTALL_DIR" "$INSTALL_DIR/buffer"
 
-if [[ -f "$INSTALL_DIR/requirements.txt" ]]; then
-  python3 -m pip install --quiet -r "$INSTALL_DIR/requirements.txt" || true
-fi
+python3 -m venv "$INSTALL_DIR/venv" || { echo "Install python3-venv and retry." >&2; exit 1; }
+"$INSTALL_DIR/venv/bin/python" -m pip install --quiet -r "$INSTALL_DIR/requirements.txt"
 
 cd "$INSTALL_DIR"
 export PYTHONPATH="$INSTALL_DIR"
 export ENROLLMENT_TOKEN="$TOKEN"
 export STATE_FILE="$INSTALL_DIR/buffer/forwarder_state.json"
-python3 -m cybershark_forwarder.forwarder --server "$SERVER" --buffer-dir "$INSTALL_DIR/buffer" --mode "$MODE" --profile "$PROFILE" --once
+"$INSTALL_DIR/venv/bin/python" -m cybershark_forwarder.forwarder --server "$SERVER" --buffer-dir "$INSTALL_DIR/buffer" --mode "$MODE" --profile "$PROFILE" --once
 unset ENROLLMENT_TOKEN
 
 if [[ $EUID -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
@@ -92,7 +96,8 @@ After=network-online.target
 Type=simple
 WorkingDirectory=$INSTALL_DIR
 Environment=PYTHONPATH=$INSTALL_DIR
-ExecStart=/usr/bin/python3 -m cybershark_forwarder.forwarder --server $SERVER --buffer-dir $INSTALL_DIR/buffer --mode $MODE --profile $PROFILE
+UMask=0077
+ExecStart=$INSTALL_DIR/venv/bin/python -m cybershark_forwarder.forwarder --server $SERVER --buffer-dir $INSTALL_DIR/buffer --mode $MODE --profile $PROFILE
 Restart=on-failure
 RestartSec=5
 
@@ -100,7 +105,8 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now cybershark-forwarder
+  systemctl enable cybershark-forwarder
+  systemctl restart cybershark-forwarder
   systemctl is-active --quiet cybershark-forwarder
   echo "[CyberShark] systemd service cybershark-forwarder is active."
 fi

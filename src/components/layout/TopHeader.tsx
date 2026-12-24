@@ -210,7 +210,7 @@ export const TopHeader: React.FC = () => {
         ) : (
           <span className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-emerald-950/60 border border-emerald-500/50 rounded text-[11px] font-mono font-bold text-emerald-300 shadow-sm">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            PRODUCTION (REAL TELEMETRY)
+            API MODE
           </span>
         )}
 
@@ -304,6 +304,7 @@ export const TopHeader: React.FC = () => {
                 </div>
               </div>
 
+              <button className="text-cyan-300 text-xs" onClick={()=>{setRoleDropdownOpen(false);navigate('/account')}}>Account security</button>
               {/* Logout */}
               <div>
                 <button

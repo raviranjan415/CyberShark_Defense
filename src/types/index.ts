@@ -5,6 +5,7 @@
 export type UserRole =
   | 'SUPER_ADMIN'
   | 'ORG_ADMIN'
+  | 'SOC_MANAGER' | 'SECURITY_ADMINISTRATOR' | 'DETECTION_ENGINEER' | 'THREAT_HUNTER' | 'INCIDENT_RESPONDER'
   | 'SOC_LEAD'
   | 'SOC_ANALYST_L2'
   | 'SOC_ANALYST_L1'
@@ -30,9 +31,13 @@ export type Permission =
   | 'MANAGE_POLICIES'
   | 'MANAGE_SETTINGS'
   | 'MANAGE_CONNECTORS'
+  | 'MANAGE_FORWARDERS' | 'SOAR_REQUEST_ACTION' | 'REVIEW_ALERTS' | 'SEARCH' | 'VIEW_EVENTS' | 'EXPORT_EVENTS'
+  | 'MANAGE_RULES' | 'APPROVE_RULES' | 'EXECUTE_PLAYBOOKS' | 'MANAGE_ORGANIZATIONS'
   | 'GENERATE_REPORTS';
 
 export interface User {
+  mfaEnabled?: boolean;
+  orgId?: string;
   id: string;
   name: string;
   email: string;
@@ -386,12 +391,12 @@ export interface AIInvestigationReport {
   query: string;
   timestamp: string;
   verdict: 'CRITICAL_THREAT' | 'HIGH_RISK' | 'SUSPICIOUS_ANOMALY' | 'BENIGN' | 'INSUFFICIENT_EVIDENCE';
-  confidence: number; // 0 - 100
+  confidence: number | null; // 0 - 100
   summary: string;
-  evidenceCoverage: number; // 0 - 100
-  sourceReliability: number; // 0 - 100
-  freshness: number; // 0 - 100
-  crossSourceAgreement: number; // 0 - 100
+  evidenceCoverage: number | null; // 0 - 100
+  sourceReliability: number | null; // 0 - 100
+  freshness: number | null; // 0 - 100
+  crossSourceAgreement: number | null; // 0 - 100
   findings: string[];
   evidenceIds: string[];
   relatedAssetIds: string[];
@@ -462,7 +467,7 @@ export interface SOARActionRequest {
     description: string;
     affectedServices: string[];
   };
-  approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'EXECUTED' | 'VERIFIED' | 'ROLLED_BACK';
+  approvalStatus: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'DISPATCH_FAILED' | 'DISPATCHING' | 'EXECUTED' | 'VERIFIED' | 'ROLLED_BACK';
   requestedAt: string;
   approvedBy?: string;
   executedAt?: string;

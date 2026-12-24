@@ -8,7 +8,7 @@ import datetime
 import json
 import uuid
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import Query, APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from backend.engine.audit_logger import log_audit_event
 from backend.engine.csql_engine import csql_engine, eval_bool_ast
 from backend.engine.detection_engine import detection_engine
 from backend.engine.event_store import event_store
+from backend.engine.ueba import UEBA_ANOMALY_RISK, analyze_user_behaviour, compute_entity_risk, risk_level, utc_window_start
 from backend.infrastructure.wazuh_client import wazuh_client
 from backend.inventory.base import sanitize_engine_brand
 
@@ -69,10 +70,11 @@ class FeedbackSubmitRequest(BaseModel):
 @router.get("/detections")
 @router.get("/alerts")
 def get_alerts(
+    limit: int | None = Query(None, ge=1, le=1000),
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).order_by(AlertModel.timestamp.desc()).all()
+    alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).order_by(AlertModel.timestamp.desc()).limit(limit).all()
     return [a.to_dict() for a in alerts]
 
 
@@ -336,7 +338,7 @@ def get_self_learning_proposals(
     return [p.to_dict() for p in proposals]
 
 
-@router.post("/detection-engine/proposals/{proposal_id}/backtest")
+@router.post("/detection-engine/proposals/{proposal_id}/backtest", dependencies=[Depends(require_permission("MANAGE_RULES"))])
 def run_proposal_backtest(
     proposal_id: str,
     db: Session = Depends(get_db),
@@ -353,7 +355,7 @@ def run_proposal_backtest(
     return metrics
 
 
-@router.post("/detection-engine/proposals/{proposal_id}/apply")
+@router.post("/detection-engine/proposals/{proposal_id}/apply", dependencies=[Depends(require_permission("APPROVE_RULES"))])
 def apply_proposal(
     proposal_id: str,
     db: Session = Depends(get_db),
@@ -396,8 +398,18 @@ def get_entity_risk_scores(
             "riskScore": score,
             "openAlertCount": info["alertCount"],
             "mitreTechniques": sorted(info["techniques"]),
+            "type": "host",
+            "riskLevel": risk_level(score),
         })
     db.commit()
+    # UEBA: users with explainable behavioural anomalies also carry risk (last 24h of telemetry).
+    for an in analyze_user_behaviour(_org_events(tenant_id, 24)):
+        score = min(100.0, UEBA_ANOMALY_RISK)
+        results.append({
+            "entity": an["user"], "riskScore": score, "openAlertCount": 1, "mitreTechniques": [an["techniqueId"]],
+            "type": "user", "riskLevel": risk_level(score), "uebaAnomaly": an["type"],
+        })
+    results.sort(key=lambda r: r["riskScore"], reverse=True)
     return {"orgId": tenant_id, "entities": results}
 
 
@@ -629,3 +641,21 @@ def backtest_rule_with_labelled_data(
     rule.false_positives = fp
     db.commit()
     return {"ruleId": rule_id, "samplesEvaluated": len(req.samples), "tp": tp, "fp": fp, "fn": fn, "tn": tn, "precision": precision, "recall": recall, "f1Score": f1}
+
+
+def _org_events(tenant_id: str, hours: int) -> List[Dict[str, Any]]:
+    evs = event_store.get_events_in_range(start_epoch=utc_window_start(hours), limit=20000)
+    return [e for e in evs if (e.get("orgId") or e.get("org_id") or "ORG-CYBERSHARK") == tenant_id]
+
+
+@router.post("/detection-engine/ueba/analyze")
+def run_ueba_analysis(
+    hours: int = 24,
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Deterministic, explainable user-behaviour analytics over the last `hours` (1-168) of telemetry."""
+    hours = max(1, min(168, hours))
+    events = _org_events(tenant_id, hours)
+    anomalies = analyze_user_behaviour(events)
+    return {"windowHours": hours, "eventsAnalyzed": len(events), "anomaliesDetected": len(anomalies), "anomalies": anomalies}

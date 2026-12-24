@@ -1,0 +1,17 @@
+# CyberShark Defense — API Integration Status (Phase 2)
+
+This report strictly separates verified functional integrations from unconfigured/offline integrations marked `BLOCKED`.
+
+| Category | Integration / Endpoint Group | Status | Evidence & Notes |
+| --- | --- | --- | --- |
+| Core Auth & IAM | `/api/v1/auth/*`, `/api/v1/users/*`, `/users/{id}/temporary-access` | **VERIFIED** | Argon2id password verify, JWT access+refresh rotation, account lockout, IP throttling, 12 canonical roles, expiring access grants. |
+| AI Provider Gateway | `/api/v1/ai/providers`, `/redact-preview`, `/usage`, `/evaluation`, `/performance` | **VERIFIED (Local/Mocked External)** | Provider registry, encrypted secret storage, secret redaction, fallback engine, and 6-category confusion matrix verified in pytest. External cloud LLM calls depend on live internet + tenant API keys (**BLOCKED** offline). |
+| CSQL v2 Search | `/api/v1/search/fields`, `/autocomplete`, `/preview-plan`, `/execute`, `/cancel`, `/hunts`, `/bookmarks` | **VERIFIED** | Dual grammar (`FROM events WHERE ...` & pipeline), dotted aliases, cursor pagination, cooperative cancel, 3-mode plan equivalence verified. |
+| Incident Response | `/api/v1/incidents/*` (`/priority`, `/reopen`, `/merge`, `/comments`, `/checklist`, `/evidence`) | **VERIFIED** | 9 canonical states, ownership handoff trail, SLA tracking, mandatory closure classification verified. |
+| DFIR Vault & Graph | `/api/v1/evidence/upload`, `/access-link`, `/download/{id}`, `/dfir/graph`, `/evidence/graph/annotations` | **VERIFIED** | 64KB chunked streaming write to `0o444` read-only vault, incremental SHA-256 verification, expiring token limits, bounded `O(V+E)` traversal, epistemic tags verified. |
+| Enterprise Reports | `/api/v1/reports/catalog`, `/generate`, `/status`, `/review`, `/download`, `/compliance` | **VERIFIED** | 18 templates (all 13 Section 9 + 5 legacy), 5 export formats (`PDF`, `CSV`, `JSON`, `HTML`, valid `DOCX`), async worker status, `DRAFT->REVIEWED` gate verified. |
+| Internal SOC Chat | `/api/v1/collaboration/*` (channels, messages, search, attachments, presence, prefs) | **VERIFIED** | `DIRECT`, `TEAM`, `INVESTIGATION`, `DEPARTMENT`, `ANNOUNCEMENT` channels, `@mentions`, replies, `clientMessageId` idempotency, quarantine enforcement on executable uploads verified. |
+| SOAR Orchestration | `/api/v1/soar/playbook-definitions`, `/emergency-stop`, `/actions`, `/approve`, `/verify-outcome` | **VERIFIED** | DAG cycle validation, global kill-switch (`423`), SHA-256 approval binding, dual supervisor approval verified; remote execution against `:55000` verified via fixture & offline diagnostic. |
+| Telemetry Catalog | `/api/v1/connectors/catalog`, `/connectors/{id}/sync`, `/health` | **VERIFIED (Native) / BLOCKED (Cloud SaaS)** | 16-adapter catalog & circuit breaker verified; external AWS/Azure/GCP/M365/Google connectors honestly return `BLOCKED` without SDKs/credentials. |
+| Live Wazuh Engine & Indexer | `:55000` API & `:9200` OpenSearch Indexer | **BLOCKED (Offline Environment)** | Clients cleanly return `engine_connected: false` / `indexer_connected: false` with real error details; live checks execute automatically when endpoints are reachable (`-m live_engine`). |
+| SOC Performance KPIs | `/api/v1/dashboard/metrics`, `/api/v1/dashboard/soc-performance` | **VERIFIED** | Live MTTD, MTTA, MTTI, MTTR, conversion, FP rate, SLA, source coverage, evidence integrity, CPU/RAM/disk/queue metrics + formula metadata verified. |

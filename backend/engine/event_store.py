@@ -3,12 +3,16 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import threading
 from typing import Dict, List, Optional, Any, Tuple
-from collections import defaultdict
+from collections import defaultdict, deque
 import bisect
 from backend.config import settings
+
+logger = logging.getLogger("cybershark.event_store")
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_\.\-]+")
 
 logger = logging.getLogger("cybershark.event_store")
 
@@ -37,9 +41,12 @@ class EventStore:
         self._events: Dict[str, Dict[str, Any]] = {}
         # Chronological index: list of (timestamp_epoch, event_id)
         self._timeline: List[Tuple[float, str]] = []
+        # Deterministic O(1) sort-key lookup eliminating O(N) per-query timeline dict rebuilds
+        self._event_sort_key: Dict[str, Tuple[float, str]] = {}
         
         # Inverted index tables: field_name -> value -> set of event_ids
         self._indexes: Dict[str, Dict[str, set]] = {
+            "agent_id": defaultdict(set),
             "host": defaultdict(set),
             "user": defaultdict(set),
             "source_ip": defaultdict(set),
@@ -62,7 +69,7 @@ class EventStore:
         self._listeners: List[Any] = []
 
         # Real-time Ingestion Tracking for Real Measured EPS
-        self._recent_ingestion_timestamps: List[float] = []
+        self._recent_ingestion_timestamps: deque = deque()
         
         # Ensure data directory exists
         os.makedirs(os.path.dirname(self.persist_path), exist_ok=True)
@@ -80,9 +87,54 @@ class EventStore:
     def _tokenize(self, text: str) -> List[str]:
         if not text:
             return []
-        import re
-        tokens = re.findall(r'[a-zA-Z0-9_\.\-]+', text.lower())
+        tokens = _TOKEN_RE.findall(text.lower())
         return [t for t in tokens if len(t) >= 2]
+
+    def _event_field_value(self, event: Dict[str, Any], field: str) -> Any:
+        if field == "agent_id":
+            return event.get("forwarderId") or event.get("agent_id")
+        if field == "source_ip":
+            return event.get("sourceIp") or event.get("source_ip")
+        if field == "destination_ip":
+            return event.get("destinationIp") or event.get("destination_ip")
+        if field == "source_type":
+            return event.get("sourceType") or event.get("source_type")
+        if field == "event_type":
+            return event.get("eventType") or event.get("event_type")
+        if field == "org_id":
+            return event.get("orgId") or event.get("org_id") or "ORG-CYBERSHARK"
+        return event.get(field)
+
+    def _event_text_corpus(self, event: Dict[str, Any]) -> str:
+        return (
+            f"{event.get('id', '')} {event.get('event_id', '')} {event.get('sourceEventId', '')} "
+            f"{event.get('forwarderId', '')} {event.get('agent_id', '')} "
+            f"{event.get('eventType', '')} {event.get('rawLog', '')} "
+            f"{event.get('message', '')} {event.get('host', '')} "
+            f"{event.get('user', '')} {event.get('sourceIp', '')}"
+        )
+
+    def _evict_event_internal(self, oldest_id: str) -> None:
+        """Purge evicted event from primary map, sort keys, field indexes, and token index to prevent unbounded leaks."""
+        old_ev = self._events.pop(oldest_id, None)
+        self._event_sort_key.pop(oldest_id, None)
+        if not old_ev:
+            return
+        for field, index_map in self._indexes.items():
+            val = self._event_field_value(old_ev, field)
+            if val is not None:
+                val_str = str(val).lower().strip()
+                bucket = index_map.get(val_str)
+                if bucket:
+                    bucket.discard(oldest_id)
+                    if not bucket:
+                        del index_map[val_str]
+        for token in self._tokenize(self._event_text_corpus(old_ev)):
+            tbucket = self._token_index.get(token)
+            if tbucket:
+                tbucket.discard(oldest_id)
+                if not tbucket:
+                    del self._token_index[token]
 
     def _load_persisted(self):
         if not os.path.exists(self.persist_path):
@@ -170,7 +222,7 @@ class EventStore:
 
         # Provenance & ingestion metadata defaults
         if "ingestionTimestamp" not in event:
-            event["ingestionTimestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
+            event["ingestionTimestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         if "validationStatus" not in event:
             event["validationStatus"] = "VALID"
         if "sourceType" not in event or not event["sourceType"]:
@@ -184,57 +236,44 @@ class EventStore:
             raw_content = f"{event_id}|{ts_str}|{event.get('source')}|{event.get('eventType')}|{event.get('host')}|{event.get('user')}|{event.get('rawLog', '')}"
             event["hashSha256"] = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
 
+        # Persist before advertising success or exposing the event through the hot cache.
+        if persist and not settings.OPENSEARCH_ENABLED and not settings.WAZUH_INDEXER_URL.strip():
+            if not self.persist_path:
+                raise RuntimeError("Local event persistence is not configured")
+            with open(self.persist_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
         # Store in primary table
         self._events[event_id] = event
+        sort_key = (epoch, event_id)
+        self._event_sort_key[event_id] = sort_key
 
-        # Insert into chronological timeline maintaining sorted order
-        bisect.insort(self._timeline, (epoch, event_id))
+        # Insert into chronological timeline in O(1) when ordered; bisect only for out-of-order arrivals
+        if not self._timeline or sort_key >= self._timeline[-1]:
+            self._timeline.append(sort_key)
+        else:
+            bisect.insort(self._timeline, sort_key)
 
         # Index standard fields
         for field, index_map in self._indexes.items():
-            # Support camelCase mappings
-            val = None
-            if field == "source_ip":
-                val = event.get("sourceIp") or event.get("source_ip")
-            elif field == "destination_ip":
-                val = event.get("destinationIp") or event.get("destination_ip")
-            elif field == "source_type":
-                val = event.get("sourceType") or event.get("source_type")
-            elif field == "event_type":
-                val = event.get("eventType") or event.get("event_type")
-            elif field == "org_id":
-                val = event.get("orgId") or event.get("org_id") or "ORG-CYBERSHARK"
-            else:
-                val = event.get(field)
-
+            val = self._event_field_value(event, field)
             if val is not None:
                 val_str = str(val).lower().strip()
                 index_map[val_str].add(event_id)
 
         # Full-text token indexing (include id, agent/forwarder id, and core text fields)
-        text_corpus = (
-            f"{event.get('id', '')} {event.get('event_id', '')} "
-            f"{event.get('forwarderId', '')} {event.get('agent_id', '')} "
-            f"{event.get('eventType', '')} {event.get('rawLog', '')} "
-            f"{event.get('message', '')} {event.get('host', '')} "
-            f"{event.get('user', '')} {event.get('sourceIp', '')}"
-        )
-        for token in self._tokenize(text_corpus):
+        for token in self._tokenize(self._event_text_corpus(event)):
             self._token_index[token].add(event_id)
 
-        # Append to persistent JSONL storage ONLY when OpenSearch is explicitly disabled (never silent fallback)
-        if persist and not settings.OPENSEARCH_ENABLED and self.persist_path:
-            try:
-                with open(self.persist_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(event) + "\n")
-            except Exception as e:
-                logger.error("[EventStore] Error persisting event: %s", e)
-
-        # Evict oldest if exceeding capacity
-        if len(self._events) > self.max_events:
-            oldest_epoch, oldest_id = self._timeline.pop(0)
-            if oldest_id in self._events:
-                del self._events[oldest_id]
+        # Evict oldest in O(1) via insertion-ordered dict pop + amortized lazy _timeline compaction
+        while len(self._events) > self.max_events:
+            oldest_id = next(iter(self._events))
+            self._evict_event_internal(oldest_id)
+        if len(self._timeline) > self.max_events * 2:
+            _evs = self._events
+            self._timeline = [item for item in self._timeline if item[1] in _evs]
 
         return event
 
@@ -248,7 +287,7 @@ class EventStore:
                 import uuid
                 event["id"] = f"EVT-{uuid.uuid4().hex[:8].upper()}"
             if "timestamp" not in event:
-                event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
+                event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
             if "status" not in event:
                 event["status"] = "processed"
             event["severity"] = normalize_severity_level(event.get("severity"), default="info")
@@ -282,7 +321,7 @@ class EventStore:
                     import uuid
                     ev["id"] = f"EVT-{uuid.uuid4().hex[:8].upper()}"
                 if "timestamp" not in ev:
-                    ev["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
+                    ev["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
                 if "status" not in ev:
                     ev["status"] = "processed"
                 ev["severity"] = normalize_severity_level(ev.get("severity"), default="info")
@@ -290,6 +329,15 @@ class EventStore:
                 normalized = self._index_event_internal(ev, persist=False)
                 to_persist.append(normalized)
                 result.append(normalized)
+
+            if to_persist and self.persist_path and not settings.OPENSEARCH_ENABLED and not settings.WAZUH_INDEXER_URL.strip():
+                try:
+                    with open(self.persist_path, "a", encoding="utf-8") as f:
+                        f.write("\n".join(json.dumps(e) for e in to_persist) + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                except Exception as e:
+                    logger.error("[EventStore] Error persisting batch: %s", e)
 
             # Record batch timestamps for real EPS calculation
             now_t = time.time()
@@ -302,13 +350,6 @@ class EventStore:
                         listener(normalized)
                     except Exception as e:
                         print(f"[EventStore] Listener notification error: {e}")
-
-            if to_persist and self.persist_path and not settings.OPENSEARCH_ENABLED:
-                try:
-                    with open(self.persist_path, "a", encoding="utf-8") as f:
-                        f.write("\n".join(json.dumps(e) for e in to_persist) + "\n")
-                except Exception as e:
-                    logger.error("[EventStore] Error persisting batch: %s", e)
 
         return result
 
@@ -332,6 +373,7 @@ class EventStore:
         end_epoch: Optional[float] = None,
         page: int = 1,
         limit: int = 50,
+        agent_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """
         Execute sub-millisecond filtered query using inverted set intersections.
@@ -346,7 +388,8 @@ class EventStore:
 
                 start_idx = bisect.bisect_left(self._timeline, (start_val, ""))
                 end_idx = bisect.bisect_right(self._timeline, (end_val, "\uffff"))
-                time_matched_ids = {self._timeline[i][1] for i in range(start_idx, end_idx)}
+                _evs = self._events
+                time_matched_ids = {self._timeline[i][1] for i in range(start_idx, end_idx) if self._timeline[i][1] in _evs}
                 candidate_ids = time_matched_ids
 
             # Helper to intersect sets
@@ -366,6 +409,7 @@ class EventStore:
             intersect(self._indexes["source"], source)
             intersect(self._indexes["source_type"], source_type)
             intersect(self._indexes["host"], host)
+            intersect(self._indexes["agent_id"], agent_id)
             intersect(self._indexes["user"], user)
             intersect(self._indexes["source_ip"], source_ip)
             intersect(self._indexes["destination_ip"], destination_ip)
@@ -389,11 +433,12 @@ class EventStore:
 
             # If no filters were applied, return all in reverse chronological order
             if candidate_ids is None:
-                all_ids = [item[1] for item in reversed(self._timeline)]
+                _evs = self._events
+                all_ids = [item[1] for item in reversed(self._timeline) if item[1] in _evs]
             else:
-                # Order candidates by reverse chronological order
-                timeline_order = {item[1]: idx for idx, item in enumerate(self._timeline)}
-                all_ids = sorted(list(candidate_ids), key=lambda eid: timeline_order.get(eid, -1), reverse=True)
+                # Order candidates by reverse chronological sort key in O(K log K) without scanning all _timeline
+                _sk = self._event_sort_key
+                all_ids = sorted(candidate_ids, key=lambda eid: _sk.get(eid, (0.0, "")), reverse=True)
 
             total = len(all_ids)
             start_offset = (page - 1) * limit
@@ -407,7 +452,7 @@ class EventStore:
         return results
 
 
-    def get_aggregations(self, time_window_hours: int = 24, org_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_aggregations(self, time_window_hours: int = 24, org_id: Optional[str] = None, top_n: int = 25) -> Dict[str, Any]:
         """
         Compute statistical aggregations: count by severity, event_type, source, host,
         and timeline histogram buckets.
@@ -418,7 +463,8 @@ class EventStore:
             
             # Fetch events in time window using bisect
             start_idx = bisect.bisect_left(self._timeline, (start_epoch, ""))
-            window_event_ids = [self._timeline[i][1] for i in range(start_idx, len(self._timeline))]
+            _evs = self._events
+            window_event_ids = [self._timeline[i][1] for i in range(start_idx, len(self._timeline)) if self._timeline[i][1] in _evs]
             if org_id:
                 org_key = org_id.lower().strip()
                 org_ids = self._indexes["org_id"].get(org_key, set())
@@ -487,7 +533,7 @@ class EventStore:
                 "by_severity": dict(by_severity),
                 "by_event_type": dict(sorted(by_event_type.items(), key=lambda x: x[1], reverse=True)[:25]),
                 "by_source": dict(sorted(by_source.items(), key=lambda x: x[1], reverse=True)[:25]),
-                "by_host": dict(sorted(by_host.items(), key=lambda x: x[1], reverse=True)[:25]),
+                "by_host": dict(sorted(by_host.items(), key=lambda x: x[1], reverse=True)[:max(1, top_n)]),
                 "timeline": timeline_buckets,
             }
 
@@ -499,7 +545,8 @@ class EventStore:
         with self.lock:
             now = time.time()
             cutoff = now - window_seconds
-            self._recent_ingestion_timestamps = [t for t in self._recent_ingestion_timestamps if t >= cutoff]
+            while self._recent_ingestion_timestamps and self._recent_ingestion_timestamps[0] < cutoff:
+                self._recent_ingestion_timestamps.popleft()
             if not self._recent_ingestion_timestamps:
                 return 0.0
             return round(len(self._recent_ingestion_timestamps) / window_seconds, 2)

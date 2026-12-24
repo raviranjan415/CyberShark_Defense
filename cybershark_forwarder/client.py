@@ -1,8 +1,12 @@
+import gzip
 import json
+import hashlib
+import uuid
 import logging
 import os
 import random
 import stat
+import threading
 import time
 import httpx
 from typing import Dict, Any, List, Optional
@@ -17,36 +21,39 @@ class ForwarderHTTPClient:
     Handles fail-closed enrollment, protected credential storage, health heartbeats,
     automatic transport recovery, and reliable batch event delivery with exponential backoff.
     """
-    def __init__(self, config: ForwarderConfig):
+    def __init__(self, config: ForwarderConfig, stop_event: Optional[threading.Event] = None):
         self.config = config
         self._verify_opt = config.tls_ca_bundle if config.tls_ca_bundle else config.tls_verify
         self.client = self._build_client()
+        self._hb_client = self._build_client()
+        self._stop_event = stop_event
         self.backoff_seconds = 1.0
         self.max_backoff = getattr(config, "max_backoff_seconds", 60.0)
         self.last_error: Optional[str] = None
         self.last_status_code: Optional[int] = None
         self.credential_state: str = "UNINITIALIZED"
+        self.last_raw_bytes: int = 0
+        self.last_wire_bytes: int = 0
+        self.total_raw_bytes_sent: int = 0
+        self.total_wire_bytes_sent: int = 0
+        self.last_trace_id: Optional[str] = None
 
     def _build_client(self) -> httpx.Client:
         limits = httpx.Limits(max_connections=10, max_keepalive_connections=4, keepalive_expiry=20.0)
         return httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), verify=self._verify_opt, limits=limits)
 
     def _reset_client(self):
-        # Preserve injected httpx.Client subclasses (e.g. FastAPI TestClient) in unit tests
-        if type(self.client) is not httpx.Client:
-            return
-        try:
-            self.client.close()
-        except Exception:
-            pass
-        self.client = self._build_client()
+        # HTTPX discards failed connections. Closing the shared pool here would
+        # also abort an in-flight heartbeat on the other thread.
+        pass
 
     def close(self):
-        if type(self.client) is httpx.Client:
-            try:
-                self.client.close()
-            except Exception:
-                pass
+        for cl in (self.client, self._hb_client):
+            if type(cl) is httpx.Client:
+                try:
+                    cl.close()
+                except Exception:
+                    pass
 
     def _secure_state_file(self, path: str):
         """Restrict state file permissions to owner read/write where supported by OS."""
@@ -102,6 +109,10 @@ class ForwarderHTTPClient:
             try:
                 with open(self.config.state_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                    if data.get("server_url", self.config.server_url).rstrip("/") != self.config.server_url.rstrip("/"):
+                        self.credential_state = "AUTH_FAILED"
+                        self.last_error = "Receiver changed. Re-enroll with a fresh one-time token."
+                        return False
                     self.config.forwarder_id = data.get("forwarder_id", "")
                     self.config.secret_token = data.get("secret_token", "")
                     if self.config.forwarder_id and self.config.secret_token:
@@ -116,6 +127,21 @@ class ForwarderHTTPClient:
             logger.warning("[Client] Enrollment blocked: %s", self.last_error)
             return False
 
+        # New installations persist identity before contacting the gateway. Older
+        # installations retain legacy enrollment compatibility using their existing state.
+        instance_path = os.path.join(self.config.buffer_dir, "installation_id")
+        instance_id = None
+        if os.path.exists(instance_path):
+            with open(instance_path, encoding="utf-8") as f:
+                instance_id = f.read().strip()
+        elif not os.path.exists(self.config.state_file):
+            os.makedirs(self.config.buffer_dir, exist_ok=True)
+            instance_id = uuid.uuid4().hex
+            fd = os.open(instance_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(instance_id)
+                f.flush()
+                os.fsync(f.fileno())
         url = f"{self.config.server_url}/api/v1/forwarders/enroll"
         payload = {
             "enrollmentToken": self.config.enrollment_token,
@@ -123,6 +149,7 @@ class ForwarderHTTPClient:
             "ipAddress": self.config.ip_address or detect_local_ip(),
             "osType": self.config.os_type,
             "version": self.config.version,
+            "instanceId": instance_id,
         }
 
         try:
@@ -136,13 +163,18 @@ class ForwarderHTTPClient:
                 self.config.enrollment_token = ""
 
                 os.makedirs(os.path.dirname(os.path.abspath(self.config.state_file)), exist_ok=True)
-                with open(self.config.state_file, "w", encoding="utf-8") as f:
+                temp = self.config.state_file + ".new"
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump({
                         "forwarder_id": self.config.forwarder_id,
                         "secret_token": self.config.secret_token,
                         "hostname": self.config.hostname,
                         "server_url": self.config.server_url,
                     }, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp, self.config.state_file)
                 self._secure_state_file(self.config.state_file)
                 self.credential_state = "ENROLLED"
                 self.last_error = None
@@ -168,12 +200,15 @@ class ForwarderHTTPClient:
         headers = {"Authorization": f"Bearer {self.config.secret_token}"}
         payload = {
             "forwarderId": self.config.forwarder_id,
+            "agentVersion": self.config.version,
             **metrics,
         }
 
+        # Preserve test mock compatibility when tests assign http_client.client = TestClient(app)
+        hb_transport = self._hb_client if type(self.client) is httpx.Client else self.client
         for attempt in range(2):
             try:
-                resp = self.client.post(url, json=payload, headers=headers)
+                resp = hb_transport.post(url, json=payload, headers=headers)
                 self.last_status_code = resp.status_code
                 if resp.status_code == 200:
                     self.credential_state = "ENROLLED"
@@ -207,14 +242,50 @@ class ForwarderHTTPClient:
             return False
 
         url = f"{self.config.server_url}/api/v1/forwarders/{self.config.forwarder_id}/events"
+        trace_id = f"TRC-{uuid.uuid4().hex[:12]}"
+        self.last_trace_id = trace_id
+        # The queue assigns IDs before persistence. Direct callers without an ID
+        # receive a stable ID for this invocation.
+        for event in events:
+            event.setdefault("id", uuid.uuid4().hex)
+        batch_id = hashlib.sha256(json.dumps([e["id"] for e in events]).encode()).hexdigest()
+        raw_body = json.dumps(
+            {"events": events, "deliveryProtocol": 2, "batchId": batch_id},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        wire_body = raw_body
         headers = {
             "Authorization": f"Bearer {self.config.secret_token}",
             "Content-Type": "application/json",
+            "X-Request-ID": trace_id,
+            "X-Trace-ID": trace_id,
         }
+        if (
+            getattr(self.config, "compression_enabled", True)
+            and len(raw_body) >= getattr(self.config, "compression_min_bytes", 1024)
+        ):
+            compressed = gzip.compress(raw_body, compresslevel=6)
+            if len(compressed) < len(raw_body):
+                wire_body = compressed
+                headers["Content-Encoding"] = "gzip"
+        self.last_raw_bytes = len(raw_body)
+        self.last_wire_bytes = len(wire_body)
+        self.total_raw_bytes_sent += len(raw_body)
+        self.total_wire_bytes_sent += len(wire_body)
         try:
-            resp = self.client.post(url, json={"events": events}, headers=headers)
+            resp = self.client.post(url, content=wire_body, headers=headers)
             self.last_status_code = resp.status_code
             if resp.status_code == 200:
+                data = resp.json()
+                receipts = data.get("receipts")
+                if (data.get("deliveryProtocol") != 2 or data.get("batchId") != batch_id
+                        or not isinstance(receipts, list) or len(receipts) != len(events)
+                        or any(not isinstance(r, dict) or r.get("sourceId") != ev["id"]
+                               or r.get("status") not in ("INDEXED", "QUARANTINED")
+                               for r, ev in zip(receipts, events))):
+                    self.last_error = "Incomplete or invalid delivery acknowledgement; batch retained"
+                    self._apply_backoff()
+                    return False
                 self.credential_state = "ENROLLED"
                 self.backoff_seconds = 1.0
                 self.last_error = None
@@ -238,5 +309,9 @@ class ForwarderHTTPClient:
 
     def _apply_backoff(self):
         jitter = random.uniform(0.8, 1.2)
-        time.sleep(min(self.backoff_seconds * jitter, self.max_backoff))
+        delay = min(self.backoff_seconds * jitter, self.max_backoff)
+        if self._stop_event is not None:
+            self._stop_event.wait(delay)
+        else:
+            time.sleep(delay)
         self.backoff_seconds = min(self.backoff_seconds * 1.5, self.max_backoff)

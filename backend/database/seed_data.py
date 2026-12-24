@@ -36,8 +36,34 @@ from backend.config import settings
 def hash_pw(password: str) -> str:
     return hash_password(password)
 
+def _resolve_seed_password() -> str:
+    """Seed-account password. A published, hard-coded password for SUPER_ADMIN is a critical flaw, so
+    it is only allowed in test/development/demo. Elsewhere: CYBERSHARK_SEED_PASSWORD, else a random
+    per-install password written once to data/initial_credentials.txt (mode 0600)."""
+    import os, secrets
+    from pathlib import Path
+    explicit = os.getenv("CYBERSHARK_SEED_PASSWORD", "").strip()
+    if explicit:
+        return explicit
+    if str(settings.ENVIRONMENT).lower() in ("test", "demo"):
+        return "@Lpucap1970"
+    path = Path(os.getenv("CYBERSHARK_SECRETS_DIR", "./data")) / "initial_credentials.txt"
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("password="):
+                return line.split("=", 1)[1].strip()
+    pw = secrets.token_urlsafe(18) + "aA1!"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("# CyberShark initial credentials - change immediately, then delete this file.\npassword=" + pw + "\n")
+    return pw
+
+
 def seed_database(db: Session):
-    default_password_hash = hash_pw("@Lpucap1970")
+    first_install = db.query(UserModel.id).first() is None
+    fixtures = settings.is_demo or settings.is_test
+    default_password_hash = hash_pw(_resolve_seed_password()) if first_install else None
 
     # 1. Seed Multi-Tenant Organizations
     org_cyber = db.query(OrganizationModel).filter(OrganizationModel.id == "ORG-CYBERSHARK").first()
@@ -53,7 +79,7 @@ def seed_database(db: Session):
         ))
 
     org_tenant2 = db.query(OrganizationModel).filter(OrganizationModel.id == "ORG-TENANT2").first()
-    if not org_tenant2:
+    if fixtures and not org_tenant2:
         db.add(OrganizationModel(
             id="ORG-TENANT2",
             name="Apex Financial Security",
@@ -65,7 +91,7 @@ def seed_database(db: Session):
         ))
     db.commit()
 
-    # 1B. Seed 10 Canonical Roles and Permission Matrix
+    # 1B. Seed canonical roles and Permission Matrix
     canonical_roles = [
         {"id": "SUPER_ADMIN", "name": "Super Administrator", "displayName": "System Administrator", "desc": "Full unconstrained administrative authority across platform configuration, IAM, and all tenants."},
         {"id": "ORG_ADMIN", "name": "Organization Administrator", "displayName": "Organization Administrator", "desc": "Manages organization policies, users, connectors, and security operations within tenant scope."},
@@ -78,6 +104,9 @@ def seed_database(db: Session):
         {"id": "INCIDENT_RESPONDER", "name": "Incident Responder", "displayName": "Incident Responder", "desc": "Leads incident containment, mitigation playbook execution, and forensic dossier reporting."},
         {"id": "AUDITOR", "name": "Compliance Auditor", "displayName": "Read-only Auditor", "desc": "Read-only access to audit logs, cryptographic evidence provenance, and compliance reports."},
     ]
+    for code in sorted(set(ROLE_PERMISSIONS) - {r["id"] for r in canonical_roles}):
+        name = code.replace("_", " ").title()
+        canonical_roles.append(dict(id=code, name=name, displayName=name, desc=name))
     for r in canonical_roles:
         existing_role = db.query(RoleModel).filter(RoleModel.id == r["id"]).first()
         if not existing_role:
@@ -231,24 +260,9 @@ def seed_database(db: Session):
         },
     ]
 
-    for u_spec in users_data:
-        existing = db.query(UserModel).filter(
-            (UserModel.id == u_spec["id"]) | (UserModel.email == u_spec["email"])
-        ).first()
-        if existing:
-            existing.id = u_spec["id"]
-            existing.org_id = u_spec["org_id"]
-            existing.name = u_spec["name"]
-            existing.email = u_spec["email"]
-            existing.password_hash = u_spec["password_hash"]
-            existing.role = u_spec["role"]
-            existing.status = u_spec["status"]
-            existing.department = u_spec["department"]
-            existing.permissions = u_spec["permissions"]
-            if not existing.user_uuid:
-                existing.user_uuid = str(uuid.uuid4())
-            target_uid = existing.id
-        else:
+    # Never recreate removed identities or reset passwords, roles or suspensions on restart.
+    if first_install:
+        for u_spec in (users_data if fixtures else users_data[:1]):
             new_u = UserModel(
                 user_uuid=str(uuid.uuid4()),
                 **u_spec
@@ -256,31 +270,32 @@ def seed_database(db: Session):
             db.add(new_u)
             target_uid = u_spec["id"]
 
-        # Ensure primary email record exists
-        uem = db.query(UserEmailModel).filter(UserEmailModel.email == u_spec["email"]).first()
-        if not uem:
-            db.add(UserEmailModel(
-                user_id=target_uid,
-                email=u_spec["email"],
-                is_primary=True,
-                is_verified=True,
-            ))
-
-        # Ensure role assignment record exists
-        ura = db.query(UserRoleAssignmentModel).filter(
-            UserRoleAssignmentModel.user_id == target_uid,
-            UserRoleAssignmentModel.role_id == u_spec["role"],
-        ).first()
-        if not ura:
-            db.add(UserRoleAssignmentModel(
-                user_id=target_uid,
-                role_id=u_spec["role"],
-                assigned_by="SYSTEM_BOOTSTRAP",
-            ))
-
+            # Ensure primary email record exists
+            uem = db.query(UserEmailModel).filter(UserEmailModel.email == u_spec["email"]).first()
+            if not uem:
+                db.add(UserEmailModel(
+                    user_id=target_uid,
+                    email=u_spec["email"],
+                    is_primary=True,
+                    is_verified=True,
+                ))
+    
+            # Ensure role assignment record exists
+            ura = db.query(UserRoleAssignmentModel).filter(
+                UserRoleAssignmentModel.user_id == target_uid,
+                UserRoleAssignmentModel.role_id == u_spec["role"],
+            ).first()
+            if not ura:
+                db.add(UserRoleAssignmentModel(
+                    user_id=target_uid,
+                    role_id=u_spec["role"],
+                    assigned_by="SYSTEM_BOOTSTRAP",
+                ))
+    
+    
     # Backward compatibility alias for Sarah Vance
     sarah = db.query(UserModel).filter(UserModel.email == "sarah.vance@cybershark.defense").first()
-    if not sarah:
+    if first_install and fixtures and not sarah:
         db.add(UserModel(
             id="USR-001",
             org_id="ORG-CYBERSHARK",
@@ -630,7 +645,7 @@ def seed_database(db: Session):
                 mitre_techniques=json.dumps(["Command and Scripting Interpreter: PowerShell", "Obfuscated Files or Information"]),
                 technique_id="T1059.001",
                 rule_type="SIGMA",
-                logic="process == 'powershell.exe' and (command_line contains '-enc' or command_line contains '-EncodedCommand' or command_line contains 'bypass')",
+                logic="process == 'powershell.exe' and (command_line contains ' -enc ' or command_line contains ' -ec ' or command_line contains '-EncodedCommand' or (command_line contains 'bypass' and command_line contains 'hidden'))",
                 schedule="*/1 * * * *",
                 status="ENABLED",
                 precision_score=96.2,

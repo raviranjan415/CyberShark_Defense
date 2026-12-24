@@ -4,6 +4,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("cybershark.forwarder.buffer")
@@ -26,7 +27,7 @@ class DiskBoundedQueue:
 
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
         self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
         self._init_schema()
 
         self.collected_count = 0
@@ -58,7 +59,35 @@ class DiskBoundedQueue:
             self._conn.execute(
                 "INSERT OR IGNORE INTO buffer_counters (id, collected_count, delivered_count, dropped_count) VALUES (1, 0, 0, 0)"
             )
+            self._conn.execute("CREATE TABLE IF NOT EXISTS source_checkpoint (source TEXT PRIMARY KEY, value TEXT NOT NULL)")
             self._conn.commit()
+
+    def checkpoint(self, source, default=None):
+        with self.lock:
+            row = self._conn.execute("SELECT value FROM source_checkpoint WHERE source=?", (source,)).fetchone()
+            return json.loads(row[0]) if row else default
+
+    def available(self):
+        return max(0, self.max_events - self.get_pending_count())
+
+    def enqueue_checkpoint(self, events, source, checkpoint):
+        """Commit source progress and its events together, or leave both unchanged."""
+        with self.lock:
+            if len(events) > self.available():
+                return False
+            payloads = [json.dumps({**e, "id": e.get("id") or uuid.uuid4().hex}, separators=(",", ":")) for e in events]
+            try:
+                self._conn.executemany("INSERT INTO event_queue(payload,enqueued_at) VALUES(?,?)",
+                    [(raw,time.time()) for raw in payloads])
+                self._conn.execute("INSERT INTO source_checkpoint(source,value) VALUES(?,?) ON CONFLICT(source) DO UPDATE SET value=excluded.value",
+                    (source,json.dumps(checkpoint)))
+                self._conn.execute("UPDATE buffer_counters SET collected_count=collected_count+? WHERE id=1",(len(events),))
+                self._conn.commit()
+                self._load_counters()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def _load_counters(self):
         with self.lock:
@@ -90,7 +119,7 @@ class DiskBoundedQueue:
                 )
                 return False
 
-            payload = json.dumps(event, separators=(",", ":"))
+            payload = json.dumps({**event, "id": event.get("id") or uuid.uuid4().hex}, separators=(",", ":"))
             self._conn.execute(
                 "INSERT INTO event_queue (payload, enqueued_at) VALUES (?, ?)",
                 (payload, time.time()),
@@ -99,19 +128,40 @@ class DiskBoundedQueue:
             self._conn.commit()
             return True
 
-    def get_batch(self, batch_size: int = 100) -> List[Dict[str, Any]]:
+    def get_batch(self, batch_size: int = 100, max_bytes: int = 4 * 1024 * 1024) -> List[Dict[str, Any]]:
+        """Stream oldest queued records row-by-row up to count or byte budget without buffering excess rows."""
         with self.lock:
-            rows = self._conn.execute(
+            cur = self._conn.execute(
                 "SELECT payload FROM event_queue ORDER BY seq ASC LIMIT ?",
                 (max(1, int(batch_size)),),
-            ).fetchall()
+            )
             batch: List[Dict[str, Any]] = []
-            for (raw,) in rows:
-                try:
-                    batch.append(json.loads(raw))
-                except Exception as exc:
-                    logger.error("[Buffer] Corrupted queued event skipped: %s", exc)
+            size = 0
+            try:
+                for (raw,) in cur:
+                    size += len(raw.encode("utf-8")) + 256
+                    if batch and size > max_bytes:
+                        break
+                    try:
+                        batch.append(json.loads(raw))
+                    except Exception as exc:
+                        raise RuntimeError("Corrupt spool record. Preserve database for recovery.") from exc
+            finally:
+                cur.close()
             return batch
+
+    def get_batch_metrics(self) -> Dict[str, Any]:
+        """Return queue utilization and local counter snapshot for reconciliation diagnostics."""
+        with self.lock:
+            pending = self.get_pending_count()
+            return {
+                "pending": pending,
+                "maxEvents": self.max_events,
+                "utilizationPct": self.get_buffer_utilization(),
+                "collected": self.collected_count,
+                "delivered": self.delivered_count,
+                "dropped": self.dropped_count,
+            }
 
     def acknowledge_batch(self, count: int, byte_length: Optional[int] = None):
         """Atomically delete acknowledged oldest events and advance delivered counter."""
@@ -143,16 +193,26 @@ class DiskBoundedQueue:
                 return 0.0
             return round(min(100.0, (pending / self.max_events) * 100.0), 2)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
     def close(self):
         with self.lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            if hasattr(self, "_conn") and self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     def __del__(self):
         try:
             if hasattr(self, "_conn") and self._conn is not None:
                 self._conn.close()
+                self._conn = None
         except Exception:
             pass

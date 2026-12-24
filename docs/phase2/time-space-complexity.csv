@@ -1,0 +1,11 @@
+module,operation,timeComplexity,spaceComplexity,measuredLatencyOrBound,notes
+backend/engine/csql_engine.py,parse_and_compile_csql_v2,O(Q) query tokens,O(Q),14.48 ms / 100 queries,SQL/OpenSearch-style FROM events WHERE + nesting limit <= 8
+backend/engine/csql_engine.py,execute_search_with_cursor,O(N log N) sorted slice,O(K) cursor page,"Bounded result limit <= 5000, pageSize <= 500",Cooperative query cancellation + deterministic base64 offset cursor
+backend/engine/event_store.py,add_events_batch / query_events,"O(M) batch, O(K) index intersect",O(E) bounded max_events,500 ingest=26.94ms; query=0.47ms,Single lock acquisition + batched JSONL fsync
+backend/dfir/graph_service.py,build_attack_graph,O(V + E) bounded BFS/merge,O(maxNodes + maxEdges),"Bounded (maxNodes<=500, maxEdges<=1000, maxDepth<=5)",Hard edge/node truncation prevents exponential explosion
+backend/engine/ai_providers.py,redact_for_ai,O(L) text length,O(L),3.47 ms / 100 payloads,Regex scrubbing of JWT/AWS keys/PANs/SSNs/emails before LLM call
+backend/engine/ai_evaluation.py,compute_confusion_metrics,O(S) evaluated samples,O(1),6.23 ms / 1000 calls,Zero-division safe returning N/A cleanly
+backend/dfir/evidence_service.py,register_uploaded_file_streaming,O(F) 64KB chunked stream,O(1) 64KB RAM buffer,100MB max streaming cap,Reads in 64KB chunks directly to read-only 0444 vault
+backend/api/routers/connectors.py,_compute_soc_performance,O(I + A + S) tenant rows,O(I),Single-pass tenant aggregation,Computes MTTD/MTTA/MTTI/MTTR/SLA/system metrics in one pass
+backend/engine/audit_logger.py,verify_chain,O(C) chain entries,O(1) incremental,Sequential hash validation,Per-entry SHA-256 chain link verification
+backend/database/session.py,sqlite_wal_pragmas,O(1) connection init,O(1) 16MB cache,busy_timeout=30000ms WAL,Eliminates multi-worker SQLITE_BUSY contention

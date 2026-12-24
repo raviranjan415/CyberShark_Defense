@@ -8,6 +8,7 @@ import {
   AttackGraphTimelineEvent,
 } from '../../services/api/dfir';
 import { incidentsApi } from '../../services/api/incidents';
+import { evidenceApi } from '../../services/api/evidence';
 import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { Button } from '../../components/ui/Button';
@@ -36,6 +37,10 @@ import {
   WifiOff,
   ZoomIn,
   ZoomOut,
+  Download,
+  ChevronLeft,
+  ChevronRight,
+  MessageSquare,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
@@ -208,6 +213,14 @@ export const EvidenceGraphPage: React.FC = () => {
   const [activeTypeFilter, setActiveTypeFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [panOrigin, setPanOrigin] = useState<{ x: number; y: number } | null>(null);
+  const [epistemicFilter, setEpistemicFilter] = useState<string>('all');
+  const [maxNodesLimit, setMaxNodesLimit] = useState<number>(150);
+  const [timelineStepIdx, setTimelineStepIdx] = useState<number>(0);
+  const [annotationType, setAnnotationType] = useState<'CONFIRMED_OBSERVATION' | 'ANALYST_HYPOTHESIS' | 'AI_INFERENCE' | 'MISSING_INFORMATION'>('ANALYST_HYPOTHESIS');
+  const [annotationText, setAnnotationText] = useState('');
+  const [annotationEvidenceId, setAnnotationEvidenceId] = useState('');
 
   const [selectedNode, setSelectedNode] = useState<AttackGraphNode | null>(null);
   const [selectedLink, setSelectedLink] = useState<AttackGraphEdge | null>(null);
@@ -246,6 +259,7 @@ export const EvidenceGraphPage: React.FC = () => {
       severityFilter,
       timeRange,
       includeLive,
+      maxNodesLimit,
     ],
     queryFn: () =>
       dfirApi.getAttackGraph({
@@ -254,8 +268,34 @@ export const EvidenceGraphPage: React.FC = () => {
         severity: severityFilter === 'all' ? undefined : severityFilter,
         startTime: startTimeIso,
         includeLive,
+        maxNodes: maxNodesLimit,
+        maxEdges: maxNodesLimit * 2,
+        maxDepth: 3,
       }),
     retry: false,
+  });
+
+  const annotationsQ = useQuery({
+    queryKey: ['dfir-graph-annotations', incidentFilter || caseFilter],
+    queryFn: () => evidenceApi.getGraphAnnotations(incidentFilter || caseFilter || undefined),
+    retry: false,
+  });
+
+  const annotationMut = useMutation({
+    mutationFn: () =>
+      evidenceApi.addGraphAnnotation({
+        nodeId: selectedNode!.id,
+        caseId: incidentFilter || caseFilter || undefined,
+        epistemicType: annotationType,
+        content: annotationText.trim(),
+        evidenceIds: annotationEvidenceId.trim() ? [annotationEvidenceId.trim()] : [],
+      }),
+    onSuccess: () => {
+      setAnnotationText('');
+      setAnnotationEvidenceId('');
+      annotationsQ.refetch();
+      refetch();
+    },
   });
 
   useEffect(() => {
@@ -359,6 +399,9 @@ export const EvidenceGraphPage: React.FC = () => {
     return layoutNodes.filter((node) => {
       const normType = normalizeEntityType(node.entityType || node.type);
       if (activeTypeFilter !== 'all' && normType !== activeTypeFilter) return false;
+      if (epistemicFilter !== 'all' && (node.epistemicType || 'CONFIRMED_OBSERVATION') !== epistemicFilter) {
+        return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         return (
@@ -370,7 +413,7 @@ export const EvidenceGraphPage: React.FC = () => {
       }
       return true;
     });
-  }, [layoutNodes, activeTypeFilter, searchQuery]);
+  }, [layoutNodes, activeTypeFilter, epistemicFilter, searchQuery]);
 
   const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
 
@@ -512,13 +555,32 @@ export const EvidenceGraphPage: React.FC = () => {
             Zoom Out
           </Button>
           <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => {
+              const payload = JSON.stringify({ nodes: visibleNodes, edges: visibleLinks, timeline: mergedTimeline, metrics: graphData?.traversalMetrics }, null, 2);
+              const blob = new Blob([payload], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `cybershark_attack_graph_${incidentFilter || 'all'}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            leftIcon={<Download className="w-3 h-3" />}
+          >
+            Export JSON
+          </Button>
+          <Button
             variant="ghost"
             size="xs"
             onClick={() => {
               setZoomLevel(1);
+              setPanOffset({ x: 0, y: 0 });
               setSelectedNode(null);
               setSelectedLink(null);
               setActiveTypeFilter('all');
+              setEpistemicFilter('all');
               setSearchQuery('');
               setExpandedNodes([]);
               setExpandedEdges([]);
@@ -634,6 +696,30 @@ export const EvidenceGraphPage: React.FC = () => {
             ))}
           </div>
 
+          <select
+            value={epistemicFilter}
+            onChange={(e) => setEpistemicFilter(e.target.value)}
+            className="bg-[#121b2f] border border-[#1f2d47] text-xs text-slate-200 px-2 py-1.5 rounded focus:outline-none"
+            title="Filter by epistemic classification"
+          >
+            <option value="all">All Epistemic Tags</option>
+            <option value="CONFIRMED_OBSERVATION">Confirmed Observation</option>
+            <option value="ANALYST_HYPOTHESIS">Analyst Hypothesis</option>
+            <option value="AI_INFERENCE">AI Inference</option>
+            <option value="MISSING_INFORMATION">Missing Information</option>
+          </select>
+
+          <select
+            value={maxNodesLimit}
+            onChange={(e) => setMaxNodesLimit(Number(e.target.value))}
+            className="bg-[#121b2f] border border-[#1f2d47] text-xs text-slate-200 px-2 py-1.5 rounded focus:outline-none"
+            title="Bounded O(V+E) Graph Node Cap"
+          >
+            <option value={50}>Max 50 nodes</option>
+            <option value={150}>Max 150 nodes</option>
+            <option value={300}>Max 300 nodes</option>
+          </select>
+
           <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer ml-auto">
             <input
               type="checkbox"
@@ -667,7 +753,28 @@ export const EvidenceGraphPage: React.FC = () => {
       {/* Main Canvas & Inspection Drawer */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-4 min-h-[460px]">
         {/* Graph Canvas Container (3 Cols) */}
-        <div className="lg:col-span-3 bg-[#0a0f1d] border border-[#1f2d47] rounded-lg overflow-hidden relative flex items-center justify-center p-4">
+        <div
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (!visibleNodes.length) return;
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const idx = visibleNodes.findIndex((n) => n.id === selectedNode?.id);
+              const nextIdx = e.key === 'ArrowRight'
+                ? (idx + 1) % visibleNodes.length
+                : (idx - 1 + visibleNodes.length) % visibleNodes.length;
+              setSelectedNode(visibleNodes[nextIdx]);
+              setSelectedLink(null);
+            }
+          }}
+          onMouseDown={(e) => setPanOrigin({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y })}
+          onMouseMove={(e) => {
+            if (panOrigin) setPanOffset({ x: e.clientX - panOrigin.x, y: e.clientY - panOrigin.y });
+          }}
+          onMouseUp={() => setPanOrigin(null)}
+          onMouseLeave={() => setPanOrigin(null)}
+          className="lg:col-span-3 bg-[#0a0f1d] border border-[#1f2d47] rounded-lg overflow-hidden relative flex items-center justify-center p-4 cursor-grab active:cursor-grabbing focus:outline-none focus:border-cyan-600"
+        >
           {isLoading ? (
             <LoadingSpinner size="lg" text="Correlating live attack graph entities..." />
           ) : visibleNodes.length === 0 ? (
@@ -699,7 +806,10 @@ export const EvidenceGraphPage: React.FC = () => {
             <svg
               className="w-full h-full min-h-[450px]"
               viewBox="0 0 920 480"
-              style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center center' }}
+              style={{
+                transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomLevel})`,
+                transformOrigin: 'center center',
+              }}
             >
               <defs>
                 <pattern id="graphGrid" width="30" height="30" patternUnits="userSpaceOnUse">
@@ -882,6 +992,11 @@ export const EvidenceGraphPage: React.FC = () => {
                     Key: <span className="text-slate-300">{selectedNode.entityKey}</span>
                   </div>
                 )}
+                <div className="text-[10px] pt-1">
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-950/70 border border-indigo-700/60 text-indigo-200">
+                    {selectedNode.epistemicType || 'CONFIRMED_OBSERVATION'}
+                  </span>
+                </div>
               </div>
 
               {selectedNode.riskScore !== undefined && (
@@ -930,6 +1045,54 @@ export const EvidenceGraphPage: React.FC = () => {
                   <Terminal className="w-3.5 h-3.5" />
                   <span>Pivot to CSQL →</span>
                 </Link>
+
+                {/* Node Epistemic Annotation Composer */}
+                <div className="p-2.5 bg-[#080d17] border border-[#182235] rounded space-y-2">
+                  <div className="text-[10px] text-slate-400 uppercase font-bold flex items-center gap-1">
+                    <MessageSquare className="w-3 h-3 text-indigo-400" /> Epistemic Annotation
+                  </div>
+                  <select
+                    value={annotationType}
+                    onChange={(e) => setAnnotationType(e.target.value as any)}
+                    className="w-full bg-[#0c1220] border border-[#1f2d47] rounded px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    <option value="ANALYST_HYPOTHESIS">Analyst Hypothesis</option>
+                    <option value="CONFIRMED_OBSERVATION">Confirmed Observation</option>
+                    <option value="AI_INFERENCE">AI Inference</option>
+                    <option value="MISSING_INFORMATION">Missing Information</option>
+                  </select>
+                  {annotationType === 'CONFIRMED_OBSERVATION' && (
+                    <input
+                      value={annotationEvidenceId}
+                      onChange={(e) => setAnnotationEvidenceId(e.target.value)}
+                      placeholder="Required Evidence ID (EVD-...)"
+                      className="w-full bg-[#0c1220] border border-[#1f2d47] rounded px-2 py-1 text-[11px] text-slate-200"
+                    />
+                  )}
+                  <textarea
+                    rows={2}
+                    value={annotationText}
+                    onChange={(e) => setAnnotationText(e.target.value)}
+                    placeholder="Record hypothesis or telemetry gap note..."
+                    className="w-full bg-[#0c1220] border border-[#1f2d47] rounded px-2 py-1 text-[11px] text-slate-200 resize-none"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    className="w-full"
+                    disabled={!annotationText.trim() || (annotationType === 'CONFIRMED_OBSERVATION' && !annotationEvidenceId.trim())}
+                    isLoading={annotationMut.isPending}
+                    onClick={() => annotationMut.mutate()}
+                  >
+                    Save Node Annotation
+                  </Button>
+                  {((annotationsQ.data || []).filter((a) => a.nodeId === selectedNode.id)).map((ann) => (
+                    <div key={ann.id} className="p-1.5 bg-[#0c1220] border border-[#182235] rounded text-[10px]">
+                      <div className="text-indigo-300 font-bold">{ann.epistemicType} · {ann.author}</div>
+                      <div className="text-slate-300">{ann.content}</div>
+                    </div>
+                  ))}
+                </div>
 
                 {normalizeEntityType(selectedNode.entityType || selectedNode.type) === 'host' && (
                   <Link
@@ -1013,10 +1176,46 @@ export const EvidenceGraphPage: React.FC = () => {
             <h3 className="font-semibold text-slate-200 uppercase tracking-wider">
               CHRONOLOGICAL KILL-CHAIN TIMELINE ({mergedTimeline.length})
             </h3>
+            {graphData?.traversalMetrics && (
+              <span className="text-[10px] px-2 py-0.5 rounded bg-[#121b2f] border border-[#1e2d47] text-slate-400">
+                Rendered {graphData.traversalMetrics.renderedNodes}/{graphData.traversalMetrics.totalCandidateNodes} nodes (O(V+E))
+              </span>
+            )}
           </div>
-          <span className="text-[11px] font-mono text-slate-500">
-            Click an event step to focus its graph entities or pivot into raw logs
-          </span>
+          <div className="flex items-center gap-2 text-[11px] font-mono">
+            {mergedTimeline.length > 0 && (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  onClick={() => {
+                    const nextIdx = Math.max(0, timelineStepIdx - 1);
+                    setTimelineStepIdx(nextIdx);
+                    const ev = mergedTimeline[nextIdx];
+                    const n = layoutNodes.find((x) => x.id === ev?.target) || layoutNodes.find((x) => x.id === ev?.source);
+                    if (n) { setSelectedNode(n); setSelectedLink(null); }
+                  }}
+                  className="px-2 py-0.5 rounded bg-[#121b2f] border border-[#1f2d47] text-slate-300 hover:text-white inline-flex items-center gap-1"
+                >
+                  <ChevronLeft className="w-3 h-3" /> Prev
+                </button>
+                <span className="text-cyan-300">Step {Math.min(timelineStepIdx + 1, mergedTimeline.length)}/{mergedTimeline.length}</span>
+                <button
+                  onClick={() => {
+                    const nextIdx = Math.min(mergedTimeline.length - 1, timelineStepIdx + 1);
+                    setTimelineStepIdx(nextIdx);
+                    const ev = mergedTimeline[nextIdx];
+                    const n = layoutNodes.find((x) => x.id === ev?.target) || layoutNodes.find((x) => x.id === ev?.source);
+                    if (n) { setSelectedNode(n); setSelectedLink(null); }
+                  }}
+                  className="px-2 py-0.5 rounded bg-[#121b2f] border border-[#1f2d47] text-slate-300 hover:text-white inline-flex items-center gap-1"
+                >
+                  Next <ChevronRight className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+            <span className="text-slate-500 hidden md:inline">
+              Arrow keys navigate nodes · Drag canvas to pan
+            </span>
+          </div>
         </div>
 
         {mergedTimeline.length === 0 ? (

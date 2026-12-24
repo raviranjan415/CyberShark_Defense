@@ -15,7 +15,7 @@ from backend.database.models import (
     SOARActionModel,
     IncidentModel,
 )
-from backend.api.deps import create_access_token
+
 
 client = TestClient(app)
 
@@ -49,7 +49,7 @@ def test_full_25_step_enterprise_siem_workflow():
         # STEP 3: Multi-tenant isolation test: Tenant 2 cannot read Tenant 1 data
         t2_user = db.query(UserModel).filter(UserModel.email == "secops@apexfin.com").first()
         assert t2_user is not None
-        t2_token = create_access_token({"sub": t2_user.id, "role": t2_user.role, "org_id": t2_user.org_id})
+        t2_token = client.post("/api/v1/auth/login", json={"identifier": t2_user.id, "password": "@Lpucap1970"}).json()["accessToken"]
         t2_headers = {"Authorization": f"Bearer {t2_token}"}
 
         t2_conns = client.get("/api/v1/connectors", headers=t2_headers).json()
@@ -137,7 +137,8 @@ def test_full_25_step_enterprise_siem_workflow():
             json={"name": "Palo Alto NGFW Flow", "type": "FIREWALL", "category": "Network"}
         )
         assert create_conn.status_code == 200, f"Step 13 Failed: {create_conn.text}"
-        assert create_conn.json()["status"] == "CONNECTED"
+        # A newly deployed connector has not yet proven connectivity: it must start as CONFIGURING, never a false CONNECTED.
+        assert create_conn.json()["status"] == "CONFIGURING"
 
         # STEP 14: Forwarder management: generate enrollment token
         token_res = client.post("/api/v1/forwarders/generate-token", headers=admin_headers)
@@ -146,10 +147,19 @@ def test_full_25_step_enterprise_siem_workflow():
         assert "installCommandLinux" in token_res.json()
 
         # STEP 15: Forwarder heartbeat and telemetry check
-        fwd = db.query(ForwarderModel).filter(ForwarderModel.org_id == "ORG-CYBERSHARK").first()
+        enrollment = client.post("/api/v1/forwarders/enroll",json={
+            "hostname":"WORKFLOW-"+str(time.time_ns()),"osType":"Linux","ipAddress":"192.0.2.14",
+            "enrollmentToken":token_res.json()["enrollmentToken"]})
+        assert enrollment.status_code == 200
+        fwd = db.get(ForwarderModel,enrollment.json()["forwarderId"])
         assert fwd is not None
-        hb_res = client.post("/api/v1/forwarders/heartbeat", json={"forwarderId": fwd.id, "eventsDelivered": 1500}, headers=admin_headers)
-        assert hb_res.status_code == 200, f"Step 15 Failed: {hb_res.text}"
+        payload={"forwarderId":fwd.id,"eventsDelivered":1500}
+        assert client.post("/api/v1/forwarders/heartbeat",json=payload,headers=admin_headers).status_code==401
+        hb_res=client.post("/api/v1/forwarders/heartbeat",json=payload,
+            headers={"Authorization":"Bearer "+enrollment.json()["secretToken"]})
+        assert hb_res.status_code==200
+        db.refresh(fwd)
+        assert fwd.events_delivered == 0
 
         # STEP 16: Assets & Vulnerabilities: view monitored endpoints and CVE risk scores
         assets_res = client.get("/api/v1/assets", headers=admin_headers)

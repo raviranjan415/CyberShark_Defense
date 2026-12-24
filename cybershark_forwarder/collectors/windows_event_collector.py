@@ -128,19 +128,24 @@ class WindowsEventLogCollector(BaseCollector):
         bookmark_file: str = "./forwarder_buffer/win_bookmarks.json",
         max_events_per_poll: int = 50,
         auto_discover_channels: bool = True,
+        queue=None,
     ):
         self.channels = list(channels) if channels else list(DEFAULT_WINDOWS_CHANNELS)
         self.bookmark_file = bookmark_file
         self.max_events_per_poll = max_events_per_poll
         self.auto_discover_channels = auto_discover_channels
         self.hostname = socket.gethostname()
+        self.queue = queue
         self.bookmarks: Dict[str, int] = self._load_bookmarks()
+        if queue is not None:
+            self.bookmarks = queue.checkpoint("windows:bookmarks", self.bookmarks)
         self.collection_errors: Dict[str, str] = {}
         self.unavailable_channels: Dict[str, str] = {}
         self.discovered_channels: List[str] = []
         self.active_channels: List[str] = []
         self.sysmon_installed: Optional[bool] = None
         self._last_discovery_at: float = 0.0
+        self._poll_start = 0
         self._channel_retry_after: Dict[str, float] = {}
         self._wevtapi = self._init_wevtapi()
 
@@ -293,7 +298,8 @@ class WindowsEventLogCollector(BaseCollector):
             self.discover_available_channels(force=True)
 
     def stop(self):
-        self._save_bookmarks()
+        if self.queue is None:
+            self._save_bookmarks()
 
     def _level_to_severity(self, level: Any) -> str:
         try:
@@ -538,7 +544,7 @@ class WindowsEventLogCollector(BaseCollector):
         raw_label = RAW_OS_LEVEL_LABELS.get(raw_sev, "INFORMATIONAL")
 
         # Collision-free per-channel ID hash (prevents Microsoft-Windows-* collisions)
-        chan_tag = hashlib.sha1(resolved_channel.encode("utf-8")).hexdigest()[:6].upper()
+        chan_tag = hashlib.sha256((computer + "|" + resolved_channel + "|" + ts + "|" + xml_str).encode()).hexdigest()
 
         event_payload: Dict[str, Any] = {
             "id": f"EVT-WIN-{chan_tag}-{rec_id}",
@@ -557,6 +563,7 @@ class WindowsEventLogCollector(BaseCollector):
             "eventId": ev_id,
             "recordId": rec_id,
             "eventData": raw_kv,
+            "raw_event": xml_str,
             "rawLog": f"[{resolved_channel}] EventID={ev_id} Provider={provider} RecordId={rec_id} {summary_data}".strip(),
         }
         event_payload.update(structured)
@@ -602,9 +609,15 @@ class WindowsEventLogCollector(BaseCollector):
         wevt = self._wevtapi
         collected: List[Dict[str, Any]] = []
         active_now: List[str] = []
+        before = dict(self.bookmarks)
+        capacity = self.queue.available() if self.queue is not None else 100000
         now = time.time()
 
-        for channel in self.channels:
+        channels = self.channels[self._poll_start:] + self.channels[:self._poll_start]
+        self._poll_start = (self._poll_start + 1) % max(1,len(self.channels))
+        for channel in channels:
+            if len(collected) >= capacity:
+                break
             retry_at = self._channel_retry_after.get(channel, 0.0)
             if retry_at > now:
                 continue
@@ -623,14 +636,15 @@ class WindowsEventLogCollector(BaseCollector):
                     # Event log cleared or wrapped: reset stale bookmark so collection resumes immediately
                     last_rec_id = 0
                     self.bookmarks[canonical_channel] = 0
-                    self._save_bookmarks()
+                    if self.queue is None:
+                        self._save_bookmarks()
 
             if last_rec_id > 0:
                 xpath = f"*[System[(EventRecordID>{last_rec_id})]]"
                 flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION
             else:
                 xpath = "*"
-                flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION
+                flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION
 
             h_query = wevt.EvtQuery(None, canonical_channel, xpath, flags)
             if not h_query:
@@ -655,7 +669,7 @@ class WindowsEventLogCollector(BaseCollector):
             active_now.append(canonical_channel)
             self.unavailable_channels.pop(canonical_channel, None)
             try:
-                batch_limit = max(1, min(self.max_events_per_poll, 100))
+                batch_limit = max(1, min(self.max_events_per_poll, 100, capacity - len(collected)))
                 handles = (wintypes.HANDLE * batch_limit)()
                 returned = wintypes.DWORD(0)
 
@@ -672,6 +686,7 @@ class WindowsEventLogCollector(BaseCollector):
 
                 channel_events: List[Dict[str, Any]] = []
                 max_seen = last_rec_id
+                failed_channel = False
                 for i in range(returned.value):
                     ev_handle = handles[i]
                     try:
@@ -681,9 +696,17 @@ class WindowsEventLogCollector(BaseCollector):
                             if parsed and parsed["recordId"] > last_rec_id:
                                 channel_events.append(parsed)
                                 max_seen = max(max_seen, parsed["recordId"])
+                            elif not parsed:
+                                failed_channel = True
+                        else:
+                            failed_channel = True
                     finally:
                         wevt.EvtClose(ev_handle)
 
+                if failed_channel:
+                    self.collection_errors[canonical_channel] = "Event XML rendering/parsing failed; checkpoint retained"
+                    self.bookmarks[canonical_channel] = before.get(canonical_channel, last_rec_id)
+                    continue
                 channel_events.sort(key=lambda e: e["recordId"])
                 collected.extend(channel_events)
                 if max_seen > last_rec_id:
@@ -693,6 +716,14 @@ class WindowsEventLogCollector(BaseCollector):
                 wevt.EvtClose(h_query)
 
         self.active_channels = active_now
-        if collected:
+        if self.queue is not None:
+            try:
+                if not self.queue.enqueue_checkpoint(collected, "windows:bookmarks", self.bookmarks):
+                    self.bookmarks = before
+                    return []
+            except Exception:
+                self.bookmarks = before
+                raise
+        elif collected:
             self._save_bookmarks()
         return collected

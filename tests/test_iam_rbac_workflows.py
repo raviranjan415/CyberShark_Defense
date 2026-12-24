@@ -556,7 +556,7 @@ def test_workflow_11_ai_analyst_cites_real_event_ids(admin_token):
 # ==============================================================================
 # WORKFLOW 12: Approved playbook executes -> action is recorded in audit logs
 # ==============================================================================
-def test_workflow_12_soar_playbook_approval_and_audit_trail(admin_token):
+def test_workflow_12_soar_playbook_approval_and_audit_trail(mock_accepted_response, admin_token):
     unique_suffix = uuid.uuid4().hex[:6]
     action_id = f"ACT-WF12-{unique_suffix}"
 

@@ -28,6 +28,8 @@ import {
   RefreshCw,
   Trash2,
   Database,
+  StopCircle,
+  Eye,
 } from 'lucide-react';
 
 const PRESET_TO_TIMERANGE: Record<string, string> = {
@@ -121,6 +123,11 @@ export const SearchAndReportingPage: React.FC = () => {
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
   const [bookmarkingId, setBookmarkingId] = useState<string | null>(null);
+  const [autocompleteSuggestions, setAutocompleteSuggestions] = useState<Array<{ label: string; kind: string }>>([]);
+  const [planPreview, setPlanPreview] = useState<Record<string, any> | null>(null);
+  const [activeQueryId, setActiveQueryId] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMoreCursor, setHasMoreCursor] = useState<boolean>(false);
 
   // Visual Builder State
   const [visualFilters, setVisualFilters] = useState({
@@ -133,6 +140,8 @@ export const SearchAndReportingPage: React.FC = () => {
 
   // Pre-built CSQL Templates
   const templates = [
+    { label: 'FROM High Alerts', query: 'FROM events WHERE severity="high"' },
+    { label: 'FROM Auth GROUP BY', query: 'FROM events WHERE event.category="authentication" GROUP BY user.name COUNT()' },
     { label: 'Failed Logins (> 3)', query: 'search event_type="auth_failure" | stats count by user, src_ip | where count > 3 | sort -count' },
     { label: 'PowerShell Bypass', query: 'search process="powershell.exe" | fields timestamp, host, user, command_line | sort -timestamp' },
     { label: 'Outbound Volume', query: 'search category="network" direction="outbound" | stats sum(bytes) as total_bytes by dst_ip | sort -total_bytes | head 10' },
@@ -159,8 +168,8 @@ export const SearchAndReportingPage: React.FC = () => {
     }
   };
 
-  const applySearchResponse = (res: any) => {
-    setResults(res.results || []);
+  const applySearchResponse = (res: any, append = false) => {
+    setResults((prev) => (append ? [...prev, ...(res.results || [])] : res.results || []));
     setTimeline(res.timeline || res.histogram || []);
     setRawFacets(res.facets || {});
     setFieldFacets(res.field_facets || {});
@@ -172,6 +181,8 @@ export const SearchAndReportingPage: React.FC = () => {
     setNlExplanation(res.explanation || res.summary || null);
     setIndexerConnected(res.indexer_connected !== false);
     setIndexerError(res.indexer_error || null);
+    setNextCursor(res.nextCursor || null);
+    setHasMoreCursor(Boolean(res.hasMore && res.nextCursor));
   };
 
   const executeSearch = async (
@@ -179,10 +190,13 @@ export const SearchAndReportingPage: React.FC = () => {
     overrideMode?: SearchMode,
     overrideTimeRange?: string,
     batchIdParam?: string,
+    cursorParam?: string | null,
   ) => {
     const qToRun = overrideQuery ?? query;
     const mToRun = overrideMode ?? mode;
     const rangeToRun = overrideTimeRange ?? timeRange;
+    const qid = `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setActiveQueryId(qid);
     setLoading(true);
     setErrorMessage(null);
     setStatusNotice(null);
@@ -200,6 +214,9 @@ export const SearchAndReportingPage: React.FC = () => {
           mode: mToRun,
           query: qToRun,
           timeRange: rangeToRun,
+          queryId: qid,
+          cursor: cursorParam || undefined,
+          pageSize: 50,
         };
         if (rangeToRun === 'Custom' && customStart) {
           payload.startTime = new Date(customStart).toISOString();
@@ -213,13 +230,49 @@ export const SearchAndReportingPage: React.FC = () => {
         res = await searchApi.executeQuery(payload);
       }
 
-      applySearchResponse(res);
+      applySearchResponse(res, Boolean(cursorParam));
       fetchMetadata();
     } catch (err: any) {
       console.error('CSQL search error:', err);
       setErrorMessage(err?.response?.data?.detail || err?.message || 'Search query execution failed');
     } finally {
       setLoading(false);
+      setActiveQueryId(null);
+    }
+  };
+
+  const handleQueryInputChange = async (nextVal: string) => {
+    setQuery(nextVal);
+    const lastToken = nextVal.split(/\s+/).pop() || '';
+    if (lastToken.length >= 2) {
+      try {
+        const ac = await searchApi.getAutocomplete(lastToken);
+        setAutocompleteSuggestions((ac.suggestions || []).slice(0, 6));
+      } catch {
+        setAutocompleteSuggestions([]);
+      }
+    } else {
+      setAutocompleteSuggestions([]);
+    }
+  };
+
+  const handlePreviewPlan = async () => {
+    try {
+      const plan = await searchApi.previewPlan({ mode, query, timeRange });
+      setPlanPreview(plan);
+      setErrorMessage(null);
+    } catch (e: any) {
+      setErrorMessage(e?.response?.data?.detail || 'Failed to compile query preview plan');
+    }
+  };
+
+  const handleCancelActiveQuery = async () => {
+    if (!activeQueryId) return;
+    try {
+      await searchApi.cancelQuery(activeQueryId);
+      setStatusNotice(`Requested cooperative cancellation for ${activeQueryId}`);
+    } catch {
+      /* ignore cancel race */
     }
   };
 
@@ -574,12 +627,12 @@ export const SearchAndReportingPage: React.FC = () => {
           )}
 
           {/* Large Code Editor */}
-          <div className="relative font-mono">
+          <div className="relative font-mono space-y-1.5">
             <textarea
               rows={3}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder='search severity="critical" | stats count by host | sort -count'
+              onChange={(e) => handleQueryInputChange(e.target.value)}
+              placeholder='search severity="critical" | stats count by host | sort -count  OR  FROM events WHERE host.name = "LAB-01"'
               className="w-full bg-[#060a12] border border-[#1e2d47] focus:border-cyan-500 rounded p-3 text-xs font-mono text-cyan-200 focus:outline-none resize-none leading-relaxed"
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -587,6 +640,26 @@ export const SearchAndReportingPage: React.FC = () => {
                 }
               }}
             />
+            {autocompleteSuggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="text-slate-500">Suggestions:</span>
+                {autocompleteSuggestions.map((s, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      const parts = query.split(/\s+/);
+                      parts[parts.length - 1] = s.label;
+                      setQuery(parts.join(' ') + ' ');
+                      setAutocompleteSuggestions([]);
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#0c1526] hover:bg-cyan-950 border border-[#1e2d47] text-cyan-300"
+                  >
+                    {s.label} <span className="text-slate-500">({s.kind})</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Execution Bar */}
@@ -662,6 +735,26 @@ export const SearchAndReportingPage: React.FC = () => {
               </div>
 
               <button
+                type="button"
+                onClick={handlePreviewPlan}
+                className="flex items-center gap-1 px-2.5 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-indigo-300 transition-colors"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Preview Plan</span>
+              </button>
+
+              {loading && activeQueryId && (
+                <button
+                  type="button"
+                  onClick={handleCancelActiveQuery}
+                  className="flex items-center gap-1 px-2.5 py-1 bg-red-950/60 hover:bg-red-900 border border-red-800 rounded text-red-200"
+                >
+                  <StopCircle className="w-3.5 h-3.5" />
+                  <span>Cancel</span>
+                </button>
+              )}
+
+              <button
                 onClick={() => executeSearch()}
                 disabled={loading}
                 className="flex items-center gap-1.5 px-4 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold shadow-md transition-colors disabled:opacity-50"
@@ -671,6 +764,20 @@ export const SearchAndReportingPage: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {planPreview && (
+            <div className="p-2.5 bg-[#060a12] border border-indigo-900/60 rounded text-[11px] font-mono space-y-1">
+              <div className="flex items-center justify-between text-indigo-300 font-bold">
+                <span>TRANSLATED QUERY PLAN ({planPreview.grammarVersion}) — valid={String(planPreview.valid)}</span>
+                <button onClick={() => setPlanPreview(null)} className="text-slate-400 hover:text-white">×</button>
+              </div>
+              <div className="text-cyan-300">Canonical CSQL: {planPreview.canonicalCsql}</div>
+              {planPreview.error && <div className="text-red-400">Syntax Error: {planPreview.error}</div>}
+              {Array.isArray(planPreview.assumptions) && planPreview.assumptions.length > 0 && (
+                <div className="text-slate-400">Assumptions: {planPreview.assumptions.join(' | ')}</div>
+              )}
+            </div>
+          )}
 
           {saveDialogOpen && (
             <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#182235] font-mono text-xs">
@@ -930,6 +1037,17 @@ export const SearchAndReportingPage: React.FC = () => {
               </table>
             )}
           </div>
+          {hasMoreCursor && nextCursor && (
+            <div className="p-3 border-t border-[#182235] flex justify-center font-mono text-xs">
+              <button
+                onClick={() => executeSearch(undefined, undefined, undefined, undefined, nextCursor)}
+                disabled={loading}
+                className="px-4 py-1.5 bg-[#121b2f] hover:bg-cyan-950 border border-[#1e2d47] text-cyan-300 rounded font-bold"
+              >
+                {loading ? 'Loading Page...' : 'Load Next Cursor Page →'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

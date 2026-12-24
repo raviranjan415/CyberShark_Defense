@@ -54,8 +54,9 @@ export const Sidebar: React.FC = () => {
     {
       title: 'SOC OPERATIONS',
       items: [
-        { label: 'Security Posture', to: '/posture', icon: LayoutDashboard },
-        { label: 'Search & Reporting', to: '/search', icon: Search, permission: 'VIEW_LOGS' },
+        { label: 'Security Posture', to: '/posture', icon: LayoutDashboard, permission: 'VIEW_ALERTS' },
+        { label: 'AI Triage', to: '/triage', icon: Bot, permission: 'BASIC_AI_QUERY' },
+        { label: 'Search & Reporting', to: '/search', icon: Search, permission: 'SEARCH' },
         { label: 'Investigations', to: '/investigations', icon: Share2, permission: 'INVESTIGATE_INCIDENTS' },
         { label: 'SOC Chat & Sharing', to: '/soc-chat', icon: MessageSquare },
         { label: 'Incidents', to: '/incidents', icon: Flame, permission: 'INVESTIGATE_INCIDENTS' },
@@ -75,7 +76,7 @@ export const Sidebar: React.FC = () => {
       title: 'INGESTION & FLEET',
       items: [
         { label: 'Data Sources', to: '/data-sources', icon: Database, permission: 'MANAGE_CONNECTORS' },
-        { label: 'Forwarder Management', to: '/forwarders', icon: Radio, permission: 'MANAGE_CONNECTORS' },
+        { label: 'Forwarder Management', to: '/forwarders', icon: Radio, permission: 'MANAGE_FORWARDERS' },
       ],
     },
     {
@@ -85,6 +86,7 @@ export const Sidebar: React.FC = () => {
         { label: 'Reports', to: '/reports', icon: FileText, permission: 'GENERATE_REPORTS' },
         { label: 'Audit Trail', to: '/audit', icon: ScrollText, permission: 'VIEW_AUDIT' },
         { label: 'Administration', to: '/admin', icon: Users, permission: 'MANAGE_USERS' },
+        { label: 'Account security', to: '/account', icon: Shield },
         { label: 'System Health', to: '/system-health', icon: Activity },
       ],
     },
@@ -142,6 +144,8 @@ export const Sidebar: React.FC = () => {
         {navSections.map((sec) => {
           // Filter items by RBAC
           const visibleItems = sec.items.filter((item) => {
+            if (item.to === '/triage' && !hasPermission('VIEW_ALERTS')) return false;
+            if (item.to === '/search' && !hasPermission('VIEW_EVENTS')) return false;
             if (!item.permission) return true;
             return hasPermission(item.permission as never);
           });

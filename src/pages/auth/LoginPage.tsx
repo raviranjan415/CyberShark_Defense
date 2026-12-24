@@ -50,7 +50,7 @@ export const LoginPage: React.FC = () => {
     try {
       clearError();
       await login(data.identifier, data.password, data.mfaCode, data.rememberDevice);
-      navigate('/dashboard');
+      navigate(useAuthStore.getState().hasPermission('VIEW_ALERTS')?'/dashboard':'/account');
     } catch {
       // Error state managed by authStore
     }

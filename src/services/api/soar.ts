@@ -38,9 +38,51 @@ export const soarApi = {
     agentId?: string;
     ttlSeconds?: number;
     dryRun?: boolean;
+    idempotencyKey?: string;
+    requireSupervisorApproval?: boolean;
     title?: string;
   }): Promise<SOARActionRequest | SoarDryRunPreview> {
     const response = await apiClient.post<SOARActionRequest | SoarDryRunPreview>('/soar/actions', payload);
+    return response.data;
+  },
+
+  async verifyOutcome(actionId: string): Promise<any> {
+    const response = await apiClient.post(`/soar/actions/${encodeURIComponent(actionId)}/verify-outcome`, {});
+    return response.data;
+  },
+
+  async getEmergencyStop(): Promise<{ orgId: string; active: boolean; reason?: string | null; toggledBy?: string | null; toggledAt?: string | null }> {
+    const response = await apiClient.get('/soar/emergency-stop');
+    return response.data;
+  },
+
+  async setEmergencyStop(active: boolean, reason: string): Promise<{ orgId: string; active: boolean; reason?: string | null; toggledBy?: string | null; toggledAt?: string | null }> {
+    const response = await apiClient.post('/soar/emergency-stop', { active, reason });
+    return response.data;
+  },
+
+  async getPlaybookDefinitions(): Promise<any[]> {
+    const response = await apiClient.get<any[]>('/soar/playbook-definitions');
+    return response.data;
+  },
+
+  async createPlaybookDefinition(payload: {
+    name: string;
+    category?: string;
+    description?: string;
+    triggerType?: string;
+    nodes: Array<Record<string, any>>;
+    edges: Array<Record<string, any>>;
+    requiresApproval?: boolean;
+    approvalRoleRequired?: string;
+    requireSupervisorApproval?: boolean;
+  }): Promise<any> {
+    const response = await apiClient.post('/soar/playbook-definitions', payload);
+    return response.data;
+  },
+
+  async executePlaybookDefinition(playbookId: string, payload: { incidentId: string; targetEntity: string }): Promise<any> {
+    const response = await apiClient.post(`/soar/playbook-definitions/${encodeURIComponent(playbookId)}/execute`, payload);
     return response.data;
   },
 

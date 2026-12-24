@@ -81,8 +81,8 @@ export const AIInvestigationCard: React.FC<AIInvestigationCardProps> = ({
         {/* Verdict Badge & Confidence */}
         <div className="flex items-center gap-3">
           <div className="flex flex-col items-end">
-            <span className="text-[10px] font-mono text-slate-400">REASONING CONFIDENCE</span>
-            <span className="text-sm font-mono font-bold text-cyan-400">{report.confidence}%</span>
+            <span className="text-[10px] font-mono text-slate-400">MATCHED EVENTS SHOWN</span>
+            <span className="text-sm font-mono font-bold text-cyan-400">{report.evidenceIds.length}</span>
           </div>
           <div
             className={cn(
@@ -114,7 +114,7 @@ export const AIInvestigationCard: React.FC<AIInvestigationCardProps> = ({
               Supporting Evidence Citations
             </h4>
             <span className="text-[11px] font-mono text-slate-400">
-              Coverage: <strong className="text-slate-200">{report.evidenceCoverage}%</strong> • Source Reliability: <strong className="text-slate-200">{report.sourceReliability}%</strong>
+              Share of search results shown · {report.evidenceCoverage == null ? "—" : report.evidenceCoverage+"%"}
             </span>
           </div>
           <div className="flex flex-wrap gap-2">

@@ -6,6 +6,7 @@ import { assetsApi } from '../../services/api/assets';
 import { dfirApi, ForensicJobItem, ForensicReportItem, ForensicAdapterInfo } from '../../services/api/dfir';
 import { EvidenceItem } from '../../types';
 import { IntegrityStatusBadge } from '../../components/evidence/IntegrityStatusBadge';
+import { EvidenceVaultControls } from '../../components/phase2/EvidenceVaultControls';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
 import { formatTimestamp, truncateHash } from '../../utils/formatters';
@@ -434,6 +435,7 @@ export const EvidencePage: React.FC = () => {
       {/* TAB 1: EVIDENCE LEDGER */}
       {activeTab === 'EVIDENCE_LEDGER' && (
         <div className="space-y-4">
+          <EvidenceVaultControls />
           <div className="bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs flex items-center justify-between">
             <div className="flex items-center gap-2 max-w-md bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded flex-1">
               <Search className="w-3.5 h-3.5 text-slate-500" />

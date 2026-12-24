@@ -1,73 +1,84 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { ProtectedRoute } from './ProtectedRoute';
 import { RBACRoute } from './RBACRoute';
 import { AppShell } from '../components/layout/AppShell';
 
+// Landing Page
+const LandingPage = lazy(() => import('../pages/landing/LandingPage').then((m) => ({ default: m.LandingPage })));
+
 // Auth Pages
 import { LoginPage } from '../pages/auth/LoginPage';
-import { RegisterPage } from '../pages/auth/RegisterPage';
-import { ForgotPasswordPage } from '../pages/auth/ForgotPasswordPage';
+const RegisterPage = lazy(() => import('../pages/auth/RegisterPage').then((m) => ({ default: m.RegisterPage })));
+const ForgotPasswordPage = lazy(() => import('../pages/auth/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })));
 
 // Enterprise SIEM Pages
-import { SecurityPosturePage } from '../pages/posture/SecurityPosturePage';
-import { SearchAndReportingPage } from '../pages/search/SearchAndReportingPage';
-import { InvestigationsPage } from '../pages/investigations/InvestigationsPage';
-import { CollaborationPage } from '../pages/collaboration/CollaborationPage';
-import { DetectionEngineeringPage } from '../pages/detection-engineering/DetectionEngineeringPage';
-import { DataSourcesPage } from '../pages/data-sources/DataSourcesPage';
-import { ForwardersManagementPage } from '../pages/forwarders/ForwardersManagementPage';
-import { AssetsVulnerabilitiesPage } from '../pages/assets-vulnerabilities/AssetsVulnerabilitiesPage';
-import { ThreatHuntingPage } from '../pages/threat-hunting/ThreatHuntingPage';
-import { SystemHealthPage } from '../pages/system-health/SystemHealthPage';
+const SecurityPosturePage = lazy(() => import('../pages/posture/SecurityPosturePage').then((m) => ({ default: m.SecurityPosturePage })));
+const SearchAndReportingPage = lazy(() => import('../pages/search/SearchAndReportingPage').then((m) => ({ default: m.SearchAndReportingPage })));
+const InvestigationsPage = lazy(() => import('../pages/investigations/InvestigationsPage').then((m) => ({ default: m.InvestigationsPage })));
+const CollaborationPage = lazy(() => import('../pages/collaboration/CollaborationPage').then((m) => ({ default: m.CollaborationPage })));
+const DetectionEngineeringPage = lazy(() => import('../pages/detection-engineering/DetectionEngineeringPage').then((m) => ({ default: m.DetectionEngineeringPage })));
+const DataSourcesPage = lazy(() => import('../pages/data-sources/DataSourcesPage').then((m) => ({ default: m.DataSourcesPage })));
+const ForwardersManagementPage = lazy(() => import('../pages/forwarders/ForwardersManagementPage').then((m) => ({ default: m.ForwardersManagementPage })));
+const AssetsVulnerabilitiesPage = lazy(() => import('../pages/assets-vulnerabilities/AssetsVulnerabilitiesPage').then((m) => ({ default: m.AssetsVulnerabilitiesPage })));
+const ThreatHuntingPage = lazy(() => import('../pages/threat-hunting/ThreatHuntingPage').then((m) => ({ default: m.ThreatHuntingPage })));
+const SystemHealthPage = lazy(() => import('../pages/system-health/SystemHealthPage').then((m) => ({ default: m.SystemHealthPage })));
 
+const AccountPage = lazy(()=>import('../pages/auth/AccountPage'));
+const TriagePage = lazy(()=>import('../pages/triage/TriagePage'));
 // SOC Pages
-import { DashboardPage } from '../pages/dashboard/DashboardPage';
-import { LiveMonitorPage } from '../pages/live-monitor/LiveMonitorPage';
-import { LogsExplorerPage } from '../pages/logs/LogsExplorerPage';
-import { DetectionsPage } from '../pages/detections/DetectionsPage';
-import { IncidentsPage } from '../pages/incidents/IncidentsPage';
-import { IncidentDetailsPage } from '../pages/incidents/IncidentDetailsPage';
+const DashboardPage = lazy(() => import('../pages/dashboard/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const LiveMonitorPage = lazy(() => import('../pages/live-monitor/LiveMonitorPage').then((m) => ({ default: m.LiveMonitorPage })));
+const LogsExplorerPage = lazy(() => import('../pages/logs/LogsExplorerPage').then((m) => ({ default: m.LogsExplorerPage })));
+const DetectionsPage = lazy(() => import('../pages/detections/DetectionsPage').then((m) => ({ default: m.DetectionsPage })));
+const IncidentsPage = lazy(() => import('../pages/incidents/IncidentsPage').then((m) => ({ default: m.IncidentsPage })));
+const IncidentDetailsPage = lazy(() => import('../pages/incidents/IncidentDetailsPage').then((m) => ({ default: m.IncidentDetailsPage })));
 
 // Security Pages
-import { AssetsPage } from '../pages/assets/AssetsPage';
-import { AssetDetailsPage } from '../pages/assets/AssetDetailsPage';
-import { VulnerabilitiesPage } from '../pages/vulnerabilities/VulnerabilitiesPage';
-import { VulnerabilityDetailsPage } from '../pages/vulnerabilities/VulnerabilityDetailsPage';
-import { ThreatIntelligencePage } from '../pages/threat-intelligence/ThreatIntelligencePage';
-import { ThreatDetailsPage } from '../pages/threat-intelligence/ThreatDetailsPage';
+const AssetsPage = lazy(() => import('../pages/assets/AssetsPage').then((m) => ({ default: m.AssetsPage })));
+const AssetDetailsPage = lazy(() => import('../pages/assets/AssetDetailsPage').then((m) => ({ default: m.AssetDetailsPage })));
+const VulnerabilitiesPage = lazy(() => import('../pages/vulnerabilities/VulnerabilitiesPage').then((m) => ({ default: m.VulnerabilitiesPage })));
+const VulnerabilityDetailsPage = lazy(() => import('../pages/vulnerabilities/VulnerabilityDetailsPage').then((m) => ({ default: m.VulnerabilityDetailsPage })));
+const ThreatIntelligencePage = lazy(() => import('../pages/threat-intelligence/ThreatIntelligencePage').then((m) => ({ default: m.ThreatIntelligencePage })));
+const ThreatDetailsPage = lazy(() => import('../pages/threat-intelligence/ThreatDetailsPage').then((m) => ({ default: m.ThreatDetailsPage })));
 
 // Intelligence & Evidence Pages
-import { EvidencePage } from '../pages/evidence/EvidencePage';
-import { EvidenceDetailsPage } from '../pages/evidence/EvidenceDetailsPage';
-import { EvidenceGraphPage } from '../pages/evidence-graph/EvidenceGraphPage';
-import { AISearchPage } from '../pages/ai-search/AISearchPage';
-import { AIAnalystPage } from '../pages/ai-analyst/AIAnalystPage';
+const EvidencePage = lazy(() => import('../pages/evidence/EvidencePage').then((m) => ({ default: m.EvidencePage })));
+const EvidenceDetailsPage = lazy(() => import('../pages/evidence/EvidenceDetailsPage').then((m) => ({ default: m.EvidenceDetailsPage })));
+const EvidenceGraphPage = lazy(() => import('../pages/evidence-graph/EvidenceGraphPage').then((m) => ({ default: m.EvidenceGraphPage })));
+const AISearchPage = lazy(() => import('../pages/ai-search/AISearchPage').then((m) => ({ default: m.AISearchPage })));
+const AIAnalystPage = lazy(() => import('../pages/ai-analyst/AIAnalystPage').then((m) => ({ default: m.AIAnalystPage })));
 
 // Response & SOAR Pages
-import { AISoarPage } from '../pages/ai-soar/AISoarPage';
-import { PlaybooksPage } from '../pages/playbooks/PlaybooksPage';
-import { AutomationPage } from '../pages/automation/AutomationPage';
+const AISoarPage = lazy(() => import('../pages/ai-soar/AISoarPage').then((m) => ({ default: m.AISoarPage })));
+const PlaybooksPage = lazy(() => import('../pages/playbooks/PlaybooksPage').then((m) => ({ default: m.PlaybooksPage })));
+const AutomationPage = lazy(() => import('../pages/automation/AutomationPage').then((m) => ({ default: m.AutomationPage })));
 
 // Governance & Settings
-import { PolicyLabPage } from '../pages/policy-lab/PolicyLabPage';
-import { AuditPage } from '../pages/audit/AuditPage';
-import { ReportsPage } from '../pages/reports/ReportsPage';
-import { UsersPage } from '../pages/users/UsersPage';
-import { SettingsPage } from '../pages/settings/SettingsPage';
+const PolicyLabPage = lazy(() => import('../pages/policy-lab/PolicyLabPage').then((m) => ({ default: m.PolicyLabPage })));
+const AuditPage = lazy(() => import('../pages/audit/AuditPage').then((m) => ({ default: m.AuditPage })));
+const ReportsPage = lazy(() => import('../pages/reports/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const UsersPage = lazy(() => import('../pages/users/UsersPage').then((m) => ({ default: m.UsersPage })));
+const SettingsPage = lazy(() => import('../pages/settings/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 // Errors
-import { NotFoundPage, UnauthorizedPage } from '../pages/errors/NotFoundPage';
+const NotFoundPage = lazy(() => import('../pages/errors/NotFoundPage').then((m) => ({ default: m.NotFoundPage })));
+const UnauthorizedPage = lazy(() => import('../pages/errors/NotFoundPage').then((m) => ({ default: m.UnauthorizedPage })));
 
 export const AppRoutes: React.FC = () => {
   return (
+    <Suspense fallback={<div className="min-h-screen w-full bg-[#070b14] text-slate-400 flex items-center justify-center text-sm">Loading…</div>}>
     <Routes>
+      {/* Public Landing Page */}
+      <Route path="/home" element={<LandingPage />} />
+
       {/* Public Auth Routes */}
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      {/* Root redirect: unauthenticated → landing, authenticated → dashboard */}
+      <Route path="/" element={<Navigate to="/home" replace />} />
 
-      {/* Protected SOC Application Shell */}
       <Route
         path="/"
         element={
@@ -77,12 +88,14 @@ export const AppRoutes: React.FC = () => {
         }
       >
         <Route index element={<Navigate to="/posture" replace />} />
+        <Route path="account" element={<AccountPage/>}/>
+        <Route path="triage" element={<RBACRoute requiredPermission="VIEW_ALERTS"><RBACRoute requiredPermission="BASIC_AI_QUERY"><TriagePage /></RBACRoute></RBACRoute>} />
         <Route path="posture" element={<SecurityPosturePage />} />
         <Route path="dashboard" element={<SecurityPosturePage />} />
-        <Route path="search" element={<SearchAndReportingPage />} />
-        <Route path="investigations" element={<InvestigationsPage />} />
+        <Route path="search" element={<RBACRoute requiredPermission="SEARCH"><SearchAndReportingPage /></RBACRoute>} />
+        <Route path="investigations" element={<RBACRoute requiredPermission="INVESTIGATE_INCIDENTS"><InvestigationsPage /></RBACRoute>} />
         <Route path="soc-chat" element={<CollaborationPage />} />
-        <Route path="threat-hunting" element={<ThreatHuntingPage />} />
+        <Route path="threat-hunting" element={<RBACRoute requiredPermission="THREAT_HUNTING"><ThreatHuntingPage /></RBACRoute>} />
         <Route
           path="detection-engineering"
           element={
@@ -102,13 +115,13 @@ export const AppRoutes: React.FC = () => {
         <Route
           path="forwarders"
           element={
-            <RBACRoute requiredPermission="MANAGE_CONNECTORS">
+            <RBACRoute requiredPermission="MANAGE_FORWARDERS">
               <ForwardersManagementPage />
             </RBACRoute>
           }
         />
         <Route path="assets-vulnerabilities" element={<AssetsVulnerabilitiesPage />} />
-        <Route path="soar" element={<AISoarPage />} />
+        <Route path="soar" element={<RBACRoute requiredPermission="SOAR_EXECUTE_ACTION"><AISoarPage /></RBACRoute>} />
         <Route
           path="admin"
           element={
@@ -118,7 +131,7 @@ export const AppRoutes: React.FC = () => {
           }
         />
         <Route path="system-health" element={<SystemHealthPage />} />
-        <Route path="live-monitor" element={<LiveMonitorPage />} />
+        <Route path="live-monitor" element={<RBACRoute requiredPermission="VIEW_EVENTS"><LiveMonitorPage /></RBACRoute>} />
         
         <Route
           path="logs"
@@ -201,7 +214,7 @@ export const AppRoutes: React.FC = () => {
           }
         />
 
-        <Route path="ai-soar" element={<AISoarPage />} />
+        <Route path="ai-soar" element={<RBACRoute requiredPermission="SOAR_EXECUTE_ACTION"><AISoarPage /></RBACRoute>} />
         <Route path="playbooks" element={<PlaybooksPage />} />
         <Route path="automation" element={<AutomationPage />} />
         <Route
@@ -245,5 +258,6 @@ export const AppRoutes: React.FC = () => {
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
+    </Suspense>
   );
 };

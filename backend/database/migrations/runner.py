@@ -13,7 +13,7 @@ from sqlalchemy import inspect, text
 from backend.database.session import engine as default_engine, Base
 import backend.database.models  # noqa: F401  Ensure all ORM models are registered
 
-LATEST_MIGRATION_VERSION = "2026.12.01.001"
+LATEST_MIGRATION_VERSION = "2026.12.24.003"
 
 
 def sqlite_safe_backup(db_path: str, backup_path: str) -> str:
@@ -115,6 +115,19 @@ def run_pending_migrations(target_engine=None) -> Dict[str, Any]:
             conn.execute(text("UPDATE forwarders SET enrolled_at = created_at WHERE enrolled_at IS NULL AND created_at IS NOT NULL"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_forwarders_status ON forwarders (status)"))
 
+        # Phase 3 composite query-performance indexes (strictly idempotent)
+        if "alerts" in db_tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_alerts_org_ts ON alerts (org_id, timestamp)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_alerts_org_status ON alerts (org_id, status)"))
+        if "incidents" in db_tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_incidents_org_status_created ON incidents (org_id, status, created_at)"))
+        if "forwarder_receipts" in db_tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_forwarder_receipts_org_fwd_created ON forwarder_receipts (org_id, forwarder_id, created_at)"))
+        if "pending_detections" in db_tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_pending_detections_due_attempts ON pending_detections (due_at, attempts)"))
+        if "audit_entries" in db_tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_org_ts ON audit_entries (org_id, timestamp)"))
+
         existing_ver = conn.execute(
             text("SELECT version FROM schema_migrations WHERE version = :v"),
             {"v": LATEST_MIGRATION_VERSION},
@@ -124,7 +137,7 @@ def run_pending_migrations(target_engine=None) -> Dict[str, Any]:
                 text("INSERT INTO schema_migrations (version, description, applied_at) VALUES (:v, :d, :t)"),
                 {
                     "v": LATEST_MIGRATION_VERSION,
-                    "d": "Add ForwarderModel lifecycle timestamps and sync ORM columns",
+                    "d": "Phase 3 forwarder lifecycle timestamps and composite SOC performance indexes",
                     "t": datetime.datetime.now(datetime.timezone.utc),
                 },
             )

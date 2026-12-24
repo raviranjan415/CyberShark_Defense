@@ -72,12 +72,28 @@ export const reportsApi = {
     return response.data;
   },
 
+  async getCatalog(): Promise<Array<{ type: string; name: string; category: string; description: string }>> {
+    const response = await apiClient.get('/reports/catalog');
+    return response.data;
+  },
+
+  async getReportStatus(reportId: string): Promise<any> {
+    const response = await apiClient.get(`/reports/${encodeURIComponent(reportId)}/status`);
+    return response.data;
+  },
+
+  async reviewReport(reportId: string, reviewStatus: 'REVIEWED' | 'APPROVED', notes = ''): Promise<any> {
+    const response = await apiClient.post(`/reports/${encodeURIComponent(reportId)}/review`, { reviewStatus, notes });
+    return response.data;
+  },
+
   async generateReport(
     type: string,
     title: string,
-    fileFormat: 'PDF' | 'CSV' | 'JSON' = 'PDF',
-    parameters: Record<string, unknown> = {}
-  ): Promise<ReportItem> {
+    fileFormat: 'PDF' | 'CSV' | 'JSON' | 'HTML' | 'DOCX' = 'PDF',
+    parameters: Record<string, unknown> = {},
+    asyncWorker = false
+  ): Promise<ReportItem & Record<string, any>> {
     if (USE_MOCK_API) {
       await new Promise((r) => setTimeout(r, 400));
       const newReport: ReportItem = {
@@ -99,6 +115,7 @@ export const reportsApi = {
       fileFormat,
       title,
       parameters,
+      asyncWorker,
     });
     return response.data;
   },

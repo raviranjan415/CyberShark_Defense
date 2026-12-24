@@ -1,6 +1,9 @@
 import ipaddress
+import logging
 import os
+import secrets
 import socket
+from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -144,6 +147,7 @@ class Settings(BaseSettings):
     
     # Forwarder Settings
     ENROLLMENT_TOKEN: str = os.getenv("ENROLLMENT_TOKEN", "CYBERSHARK-ENROLL-SECRET-2026")
+    ALLOW_LEGACY_ENROLLMENT: bool = os.getenv("CYBERSHARK_ALLOW_LEGACY_ENROLLMENT","false").lower()=="true"
     MAX_BATCH_SIZE: int = 500
     MAX_EVENT_PAYLOAD_BYTES: int = 5 * 1024 * 1024  # 5MB
     AGENT_HEARTBEAT_INTERVAL_SECONDS: int = int(os.getenv("CYBERSHARK_HEARTBEAT_INTERVAL", "30"))
@@ -171,13 +175,18 @@ class Settings(BaseSettings):
     WAZUH_INDEXER_URL: str = os.getenv("WAZUH_INDEXER_URL", "")
     WAZUH_INDEXER_USER: str = os.getenv("WAZUH_INDEXER_USER", "admin")
     WAZUH_INDEXER_PASSWORD: str = os.getenv("WAZUH_INDEXER_PASSWORD", "")
-    WAZUH_VERIFY_SSL: bool = os.getenv("WAZUH_VERIFY_SSL", "false").lower() == "true"
+    WAZUH_VERIFY_SSL: bool = os.getenv("WAZUH_VERIFY_SSL", "true").lower() == "true"
 
     # Network Syslog Receiver & Connector Credential Key
     SYSLOG_ENABLED: bool = os.getenv("CYBERSHARK_SYSLOG_ENABLED", "false").lower() == "true"
     SYSLOG_HOST: str = os.getenv("CYBERSHARK_SYSLOG_HOST", "0.0.0.0")
     SYSLOG_UDP_PORT: int = int(os.getenv("CYBERSHARK_SYSLOG_UDP_PORT", "5514"))
     SYSLOG_TCP_PORT: int = int(os.getenv("CYBERSHARK_SYSLOG_TCP_PORT", "5515"))
+    # Comma-separated CIDRs/IPs allowed to send syslog (empty = accept any source; set this in production).
+    SYSLOG_ALLOWED_SOURCES: str = os.getenv("CYBERSHARK_SYSLOG_ALLOWED_SOURCES", "")
+    SYSLOG_MAX_INFLIGHT: int = int(os.getenv("CYBERSHARK_SYSLOG_MAX_INFLIGHT", "256"))
+    SYSLOG_TCP_IDLE_SECONDS: int = int(os.getenv("CYBERSHARK_SYSLOG_TCP_IDLE_SECONDS", "60"))
+    SYSLOG_TCP_MAX_CLIENTS: int = int(os.getenv("CYBERSHARK_SYSLOG_TCP_MAX_CLIENTS", "500"))
     SYSLOG_DEFAULT_ORG_ID: str = os.getenv("CYBERSHARK_SYSLOG_ORG_ID", "ORG-CYBERSHARK")
     DEDUP_WINDOW_SECONDS: int = int(os.getenv("CYBERSHARK_DEDUP_WINDOW_SECONDS", "60"))
 
@@ -197,7 +206,7 @@ class Settings(BaseSettings):
     BACKEND_PORT: int = int(os.getenv("CYBERSHARK_BACKEND_PORT", "8080"))
     PUBLIC_SERVER_URL: str = os.getenv("CYBERSHARK_PUBLIC_SERVER_URL", "")
     INSTALLER_BASE_URL: str = os.getenv("CYBERSHARK_INSTALLER_BASE_URL", "")
-    FORWARDER_VERSION: str = os.getenv("CYBERSHARK_FORWARDER_VERSION", "2.0.0")
+    FORWARDER_VERSION: str = os.getenv("CYBERSHARK_FORWARDER_VERSION", "2.2.0")
 
     @property
     def resolved_server_url(self) -> str:
@@ -252,6 +261,50 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
+# ---------------------------------------------------------------------------------------------
+# Secure-by-default secrets. The repository used to ship a fixed JWT signing key and enrollment
+# token; anyone who has read the source could forge admin sessions, decrypt stored connector
+# credentials (key derived from JWT_SECRET) or enroll rogue forwarders. Published/weak values are
+# now replaced by a random per-installation secret that is persisted (0600) so restarts keep
+# sessions and encrypted data readable. Provide your own via JWT_SECRET / ENROLLMENT_TOKEN env vars.
+# ---------------------------------------------------------------------------------------------
+_log = logging.getLogger("cybershark.config")
+_KNOWN_DEFAULT_SECRETS = {
+    "CyberShark-SOC-SuperSecretKey-2026-ProductionSafe",
+    "CYBERSHARK-ENROLL-SECRET-2026",
+    "changeme", "secret", "password",
+}
+
+
+def _persisted_secret(name: str, nbytes: int) -> str:
+    base = Path(os.getenv("CYBERSHARK_SECRETS_DIR", "./data"))
+    path = base / f".{name}"
+    try:
+        if path.exists():
+            val = path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        base.mkdir(parents=True, exist_ok=True)
+        val = secrets.token_urlsafe(nbytes)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(val)
+        _log.warning("Generated a new random %s and stored it in %s (mode 0600).", name, path)
+        return val
+    except OSError:
+        _log.warning("Could not persist %s; using an ephemeral random value for this process.", name)
+        return secrets.token_urlsafe(nbytes)
+
+
+def _is_weak_secret(value: str, min_len: int) -> bool:
+    return (not value) or value in _KNOWN_DEFAULT_SECRETS or len(value) < min_len
+
+
+if _is_weak_secret(settings.JWT_SECRET, 32):
+    settings.JWT_SECRET = _persisted_secret("jwt_secret", 48)
+if _is_weak_secret(settings.ENROLLMENT_TOKEN, 16):
+    settings.ENROLLMENT_TOKEN = _persisted_secret("enrollment_token", 24)
+
 try:
     local_addresses: set[str] = {
         socket.gethostname(),
@@ -261,6 +314,16 @@ try:
     }
     for cand in detect_lan_ipv4_candidates():
         local_addresses.add(cand["ip"])
+    import urllib.parse as _urlparse
+    for _cfg_url in (settings.PUBLIC_SERVER_URL, settings.INSTALLER_BASE_URL):
+        if _cfg_url and _cfg_url.strip():
+            _parsed = _urlparse.urlparse(_cfg_url.strip())
+            if _parsed.hostname:
+                local_addresses.add(_parsed.hostname)
+            if _parsed.scheme and _parsed.netloc:
+                _origin = f"{_parsed.scheme}://{_parsed.netloc}"
+                if _origin not in settings.BACKEND_CORS_ORIGINS:
+                    settings.BACKEND_CORS_ORIGINS.append(_origin)
     for _, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
         address = sockaddr[0]
         if ":" not in address:

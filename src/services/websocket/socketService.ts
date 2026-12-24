@@ -99,12 +99,10 @@ class CyberSharkWebSocketService {
         this.setStatus('OFFLINE');
         return;
       }
-      const sep = WS_URL.includes('?') ? '&' : '?';
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const fullWsUrl = WS_URL.startsWith('ws')
-        ? `${WS_URL}${sep}token=${encodeURIComponent(token)}`
-        : `${protocol}//${window.location.host}${WS_URL}${sep}token=${encodeURIComponent(token)}`;
-      this.socket = new WebSocket(fullWsUrl);
+      const fullWsUrl = WS_URL.startsWith('ws') ? WS_URL : `${protocol}//${window.location.host}${WS_URL}`;
+      const ws = new WebSocket(fullWsUrl, ['cybershark', 'bearer.' + token]);
+      this.socket = ws;
 
       this.socket.onopen = () => {
         this.reconnectAttempt = 0;
@@ -133,6 +131,7 @@ class CyberSharkWebSocketService {
       };
 
       this.socket.onclose = () => {
+        if (this.socket !== ws) return;
         this.clearHeartbeat();
         this.socket = null;
         if (this.manuallyDisconnected) {

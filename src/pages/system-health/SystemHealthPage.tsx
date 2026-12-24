@@ -9,6 +9,9 @@ import {
   Radio,
   Server,
   Shield,
+  HardDrive,
+  Download,
+  CheckCircle2,
 } from 'lucide-react';
 
 export const SystemHealthPage: React.FC = () => {
@@ -16,6 +19,64 @@ export const SystemHealthPage: React.FC = () => {
   const [pipeline, setPipeline] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [backups, setBackups] = useState<any[]>([]);
+  const [drLoading, setDrLoading] = useState(false);
+  const [rehearsalResult, setRehearsalResult] = useState<any>(null);
+  const [drMsg, setDrMsg] = useState<string | null>(null);
+
+  const fetchBackups = async () => {
+    try {
+      const b = await systemHealthApi.listBackups();
+      setBackups(b?.backups || []);
+    } catch {
+      // Authorized admin/auditor only; omit noisy popup for non-admin sessions
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    setDrLoading(true);
+    setDrMsg(null);
+    try {
+      const created = await systemHealthApi.createBackup();
+      setDrMsg(`Created snapshot ${created.backupId}`);
+      await fetchBackups();
+    } catch (e: any) {
+      setDrMsg(`Backup failed: ${e?.response?.data?.detail || e?.message || 'Error'}`);
+    } finally {
+      setDrLoading(false);
+    }
+  };
+
+  const handleVerifyRehearsal = async (backupId: string) => {
+    setDrLoading(true);
+    setDrMsg(null);
+    try {
+      const res = await systemHealthApi.verifyRestoreStaging(backupId);
+      setRehearsalResult(res);
+      setDrMsg(res.rehearsalPassed ? `DR Rehearsal PASSED (${res.rtoMs} ms)` : 'DR Rehearsal FAILED');
+    } catch (e: any) {
+      setDrMsg(`Rehearsal failed: ${e?.response?.data?.detail || e?.message || 'Error'}`);
+    } finally {
+      setDrLoading(false);
+    }
+  };
+
+  const handleDownloadDiagnosticBundle = async () => {
+    try {
+      const bundle = await systemHealthApi.getDiagnosticBundle();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cybershark-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      setDrMsg(`Diagnostic export failed: ${e?.response?.data?.detail || e?.message || 'Error'}`);
+    }
+  };
 
   const fetchHealth = async () => {
     setLoading(true);
@@ -37,6 +98,7 @@ export const SystemHealthPage: React.FC = () => {
 
   useEffect(() => {
     fetchHealth();
+    fetchBackups();
     const interval = setInterval(fetchHealth, 10000);
     return () => clearInterval(interval);
   }, []);
@@ -287,34 +349,134 @@ export const SystemHealthPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#182235]">
-              {pipeline?.channels?.map((ch: any) => (
-                <tr key={ch.id} className="hover:bg-[#121b2f] transition-colors">
-                  <td className="py-2 px-3 font-bold text-slate-200">{ch.name}</td>
-                  <td className="py-2 px-3 text-slate-400">{ch.category}</td>
-                  <td className="py-2 px-3 text-cyan-400 font-bold">{ch.eps} EPS</td>
-                  <td className="py-2 px-3 text-slate-300">{ch.lagSeconds}s</td>
-                  <td className="py-2 px-3 text-slate-200">{ch.eventsProcessed?.toLocaleString()}</td>
-                  <td className="py-2 px-3 text-emerald-400">{ch.eventsFailed ?? 0}</td>
-                  <td className="py-2 px-3">
-                    <span className="px-2 py-0.2 rounded text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800 font-bold">
-                      {ch.status}
-                    </span>
+              {!pipeline?.channels || pipeline.channels.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-5 text-center text-slate-500">
+                    No active ingestion channels reported.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                pipeline.channels.map((ch: any) => (
+                  <tr key={ch.id} className="hover:bg-[#121b2f] transition-colors">
+                    <td className="py-2 px-3 font-bold text-slate-200">{ch.name}</td>
+                    <td className="py-2 px-3 text-slate-400">{ch.category}</td>
+                    <td className="py-2 px-3 text-cyan-400 font-bold">{ch.eps} EPS</td>
+                    <td className="py-2 px-3 text-slate-300">{ch.lagSeconds}s</td>
+                    <td className="py-2 px-3 text-slate-200">{ch.eventsProcessed?.toLocaleString()}</td>
+                    <td className="py-2 px-3 text-emerald-400">{ch.eventsFailed ?? 0}</td>
+                    <td className="py-2 px-3">
+                      <span className="px-2 py-0.2 rounded text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800 font-bold">
+                        {ch.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
       </div>
 
-      {/* Row 4: Host Telemetry */}
-      <div className="bg-[#0c1220] border border-[#182235] p-3 rounded-lg flex items-center justify-between text-slate-400 text-xs">
-        <div className="flex items-center gap-4">
-          <span>CPU Utilization: <strong className="text-white">{host.cpuUtilizationPercent ?? 12.5}%</strong></span>
-          <span>Memory RSS: <strong className="text-white">{host.memoryRssMb ?? 142.0} MB</strong></span>
-          <span>Worker Threads: <strong className="text-white">{host.threadsCount ?? 8}</strong></span>
+      {/* Row 4: Host Telemetry (No fabricated placeholders when metrics unavailable) */}
+      <div className="bg-[#0c1220] border border-[#182235] p-3 rounded-lg flex flex-wrap items-center justify-between gap-2 text-slate-400 text-xs">
+        <div className="flex flex-wrap items-center gap-4">
+          <span>
+            CPU Utilization:{' '}
+            <strong className="text-white">
+              {host.cpuUtilizationPercent !== undefined && host.cpuUtilizationPercent !== null ? `${host.cpuUtilizationPercent}%` : '—'}
+            </strong>
+          </span>
+          <span>
+            Memory RSS:{' '}
+            <strong className="text-white">
+              {host.memoryRssMb !== undefined && host.memoryRssMb !== null ? `${host.memoryRssMb} MB` : '—'}
+            </strong>
+          </span>
+          <span>
+            Worker Threads:{' '}
+            <strong className="text-white">{host.threadsCount ?? '—'}</strong>
+          </span>
         </div>
         <span className="text-[10px] text-slate-500">CyberShark Defense Gateway Process Telemetry</span>
+      </div>
+
+      {/* Row 5: Disaster Recovery Snapshots, Staging Rehearsal & Support Diagnostics */}
+      <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-cyan-400" />
+            <span className="font-bold text-slate-100">DISASTER RECOVERY & DIAGNOSTIC BUNDLE</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              disabled={drLoading}
+              onClick={handleCreateBackup}
+              className="px-2.5 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-cyan-300 font-bold disabled:opacity-50"
+            >
+              Create Snapshot Backup
+            </button>
+            <button
+              disabled={drLoading || backups.length === 0}
+              onClick={() => backups[0] && handleVerifyRehearsal(backups[0].backupId)}
+              className="px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-800 rounded text-emerald-300 font-bold disabled:opacity-50"
+            >
+              Verify Latest Staging Restore
+            </button>
+            <button
+              onClick={handleDownloadDiagnosticBundle}
+              className="px-2.5 py-1 bg-[#070b14] hover:bg-[#121b2f] border border-[#1e2d47] rounded text-slate-200 inline-flex items-center gap-1"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Export Redacted Diagnostics</span>
+            </button>
+          </div>
+        </div>
+
+        {drMsg && (
+          <div className="p-2 rounded bg-[#070b14] border border-[#1e2d47] text-slate-200 text-[11px]">
+            {drMsg}
+          </div>
+        )}
+
+        {rehearsalResult && (
+          <div className="p-2.5 rounded bg-emerald-950/25 border border-emerald-800/60 text-[11px] space-y-1">
+            <div className="flex items-center gap-2 font-bold text-emerald-300">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>
+                Staging Rehearsal ({rehearsalResult.backupId}): {rehearsalResult.rehearsalPassed ? 'PASS' : 'FAIL'} — SQLite Integrity: {rehearsalResult.sqliteIntegrityCheck} — RTO: {rehearsalResult.rtoMs} ms
+              </span>
+            </div>
+            <div className="text-slate-400 flex flex-wrap gap-3">
+              {Object.entries(rehearsalResult.restoredRecordCounts || {}).map(([tbl, cnt]) => (
+                <span key={tbl}>{tbl}: <strong className="text-slate-200">{String(cnt)}</strong></span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {backups.length === 0 ? (
+          <div className="text-[11px] text-slate-500">No backup snapshots found under ./backups/ yet. Click &quot;Create Snapshot Backup&quot; to generate a verified SHA-256 snapshot.</div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            {backups.slice(0, 3).map((b: any) => (
+              <div key={b.backupId} className="p-2.5 bg-[#070b14] border border-[#16223b] rounded flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-200 truncate">{b.backupId}</div>
+                  <div className="text-[10px] text-slate-500">
+                    {new Date(b.createdAt).toLocaleString()} • {((b.totalBytes ?? 0) / 1024).toFixed(1)} KB
+                  </div>
+                </div>
+                <button
+                  disabled={drLoading}
+                  onClick={() => handleVerifyRehearsal(b.backupId)}
+                  className="px-2 py-1 text-[10px] bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-cyan-300 shrink-0"
+                >
+                  Verify DR
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -37,3 +37,9 @@ backups/
 .DS_Store
 Thumbs.db
 *.log
+
+# Generated per-install secrets (never commit)
+data/.jwt_secret
+data/.enrollment_token
+data/initial_credentials.txt
+data/*.jsonl

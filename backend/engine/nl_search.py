@@ -181,6 +181,14 @@ class NaturalLanguageSearchEngine:
             generated_csql = base_filter_csql
             parsed = csql_engine.parse(generated_csql)
 
+        assumptions = [
+            f"Time window resolved to '{time_label}' (bounded epoch filter enforced)",
+            f"Tenant isolation scoped strictly to org_id='{org_id or 'ORG-CYBERSHARK'}'",
+            "Compiled to validated CSQL v2.1 AST without raw database/SQL string interpolation",
+        ]
+        if not predicates:
+            assumptions.append("No narrow entity matched; broadened to keyword/wildcard safety filter")
+
         explanation = (
             f"Compiled CSQL for {interpreted_intent} ({time_label}): "
             + (", ".join(explanation_parts) if explanation_parts else "all indexed telemetry")
@@ -190,6 +198,8 @@ class NaturalLanguageSearchEngine:
             "generatedCsql": generated_csql,
             "baseFilterCsql": base_filter_csql,
             "csqlValid": bool(parsed.get("valid")),
+            "ast": parsed,
+            "assumptions": assumptions,
             "explanation": explanation,
             "interpretedIntent": interpreted_intent,
             "entities": entities,
@@ -247,6 +257,8 @@ class NaturalLanguageSearchEngine:
             "generatedCsql": plan["generatedCsql"],
             "generated_csql": plan["generatedCsql"],
             "csqlValid": plan["csqlValid"],
+            "assumptions": plan.get("assumptions", []),
+            "ast": plan.get("ast"),
             "explanation": plan["explanation"],
             "answer": plan["explanation"],
             "interpretedIntent": plan["interpretedIntent"],

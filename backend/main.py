@@ -1,9 +1,15 @@
 import asyncio
 import datetime
 import json
+import os
+import threading
+import time
+import uuid
+import zlib
 from contextlib import asynccontextmanager
 from typing import List, Set
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Request, Response, WebSocket, WebSocketDisconnect, status
+from backend.api.deps import require_permission, require_any_permission, require_write_access
 from fastapi.middleware.cors import CORSMiddleware
 from backend.config import settings
 from backend.database.session import engine, Base, SessionLocal
@@ -13,6 +19,7 @@ from backend.engine.event_store import event_store
 # Import all API routers
 from backend.api.routers.auth import router as auth_router
 from backend.api.routers.forwarders import router as forwarders_router
+from backend.api.routers.collection_health import router as collection_health_router
 from backend.api.routers.events import router as events_router
 from backend.api.routers.detections import router as detections_router
 from backend.api.routers.incidents import router as incidents_router
@@ -46,12 +53,16 @@ from backend.api.routers.collaboration import router as collaboration_router
 class ConnectionManager:
     """Manages active authenticated WebSocket connections for tenant-isolated real-time SOC telemetry streaming."""
     def __init__(self):
+        self.tokens = {}
         self.active_connections: dict[WebSocket, str] = {}
         self.connection_filters: dict[WebSocket, str] = {}
         self.device_connections: dict[str, set[WebSocket]] = {}
 
     async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK", device_id: str | None = None):
-        await websocket.accept()
+        if "cybershark" in getattr(websocket, "scope", {}).get("subprotocols", []):
+            await websocket.accept(subprotocol="cybershark")
+        else:
+            await websocket.accept()
         self.active_connections[websocket] = org_id
         if device_id:
             self.device_connections.setdefault(device_id, set()).add(websocket)
@@ -64,6 +75,7 @@ class ConnectionManager:
             self.connection_filters.pop(websocket, None)
 
     def disconnect(self, websocket: WebSocket):
+        self.tokens.pop(websocket, None)
         self.active_connections.pop(websocket, None)
         self.connection_filters.pop(websocket, None)
         for dev_id, sockets in list(self.device_connections.items()):
@@ -81,6 +93,29 @@ class ConnectionManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def authorize_stream(token, tenant, message):
+        from fastapi.security import HTTPAuthorizationCredentials
+        from backend.api.deps import get_current_user, effective_permissions
+        from backend.api.routers.collaboration import _ensure_channel_access
+        with SessionLocal() as db:
+            try:
+                user = get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+                if user.org_id != tenant:
+                    return "close"
+                perms = effective_permissions(user)
+            except Exception:
+                return "close"
+            kind = message.get("type")
+            if kind == "collaboration_message":
+                try:
+                    _ensure_channel_access(db, message["payload"]["channelId"], user, tenant)
+                    return "allow"
+                except Exception:
+                    return "skip"
+            required = {"audit_event": "VIEW_AUDIT", "new_event": "VIEW_EVENTS", "eps_pulse": "VIEW_EVENTS"}
+            return "allow" if required.get(kind) in perms else "skip"
+
     async def broadcast(self, message: dict, target_org_id: str | None = None):
         dead_connections = []
         serialized = json.dumps(message)
@@ -93,12 +128,19 @@ class ConnectionManager:
                 if self.connection_filters[connection] not in ser_lower:
                     continue
             try:
+                if connection in self.tokens:
+                    decision = await asyncio.to_thread(self.authorize_stream, self.tokens[connection], conn_org, message)
+                    if decision == "close":
+                        dead_connections.append(connection)
+                        await connection.close(code=4003, reason="Session no longer valid")
+                        continue
+                    if decision != "allow":
+                        continue
                 await connection.send_text(serialized)
             except Exception:
                 dead_connections.append(connection)
         for dc in dead_connections:
-            self.active_connections.pop(dc, None)
-            self.connection_filters.pop(dc, None)
+            self.disconnect(dc)
 
 ws_manager = ConnectionManager()
 
@@ -111,7 +153,7 @@ async def eps_pulse_task():
                 real_eps = event_store.get_real_eps()
                 await ws_manager.broadcast({
                     "type": "eps_pulse",
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                     "payload": {"eps": real_eps},
                 })
         except asyncio.CancelledError:
@@ -174,6 +216,10 @@ async def lifespan(app: FastAPI):
 
     # Start background EPS broadcaster
     pulse_task = asyncio.create_task(eps_pulse_task())
+    from backend.engine.auto_triage import auto_review_loop
+    advisory_task = asyncio.create_task(auto_review_loop())
+    from backend.engine.detection_delivery import maintenance
+    monitor_task = asyncio.create_task(maintenance())
 
     # Start async Network Syslog receiver if enabled
     from backend.engine.syslog_receiver import syslog_receiver
@@ -185,6 +231,9 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     pulse_task.cancel()
+    advisory_task.cancel()
+    monitor_task.cancel()
+    await asyncio.gather(monitor_task,advisory_task,pulse_task,return_exceptions=True)
     if syslog_receiver.running:
         await syslog_receiver.stop()
     event_store.remove_listener(on_event_ingested)
@@ -198,6 +247,154 @@ app = FastAPI(
 )
 
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+_METRICS_LOCK = threading.Lock()
+_HTTP_METRICS = {
+    "requests_total": 0,
+    "errors_5xx_total": 0,
+    "latency_ms_sum": 0.0,
+}
+
+
+class GzipRequestMiddleware:
+    """Safely decompress inbound Content-Encoding: gzip JSON requests with strict decompressed size bounds."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        headers = [(k.lower(), v) for k, v in (scope.get("headers") or [])]
+        enc = ""
+        for k, v in headers:
+            if k == b"content-encoding":
+                enc = v.decode("latin-1").strip().lower()
+                break
+        if "gzip" not in enc:
+            return await self.app(scope, receive, send)
+
+        max_uncompressed = settings.MAX_EVENT_PAYLOAD_BYTES + 65536
+        decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+        raw_parts: List[bytes] = []
+        total_out = 0
+        total_in = 0
+        more_body = True
+        try:
+            while more_body:
+                msg = await receive()
+                if msg.get("type") != "http.request":
+                    continue
+                chunk = msg.get("body", b"")
+                total_in += len(chunk)
+                if total_in > max_uncompressed:
+                    resp = {"detail": "Compressed request exceeds payload limit"}
+                    body_bytes = json.dumps(resp).encode()
+                    await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+                    await send({"type": "http.response.body", "body": body_bytes})
+                    return
+                if chunk:
+                    out = decompressor.decompress(chunk, max_uncompressed - total_out + 1)
+                    total_out += len(out)
+                    if total_out > max_uncompressed or decompressor.unconsumed_tail:
+                        resp = {"detail": "Decompressed request exceeds payload limit"}
+                        body_bytes = json.dumps(resp).encode()
+                        await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+                        await send({"type": "http.response.body", "body": body_bytes})
+                        return
+                    raw_parts.append(out)
+                more_body = bool(msg.get("more_body", False))
+            tail = decompressor.flush()
+            if tail:
+                total_out += len(tail)
+                if total_out > max_uncompressed:
+                    resp = {"detail": "Decompressed request exceeds payload limit"}
+                    body_bytes = json.dumps(resp).encode()
+                    await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+                    await send({"type": "http.response.body", "body": body_bytes})
+                    return
+                raw_parts.append(tail)
+        except zlib.error:
+            body_bytes = json.dumps({"detail": "Invalid gzip payload"}).encode()
+            await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": body_bytes})
+            return
+
+        decompressed_body = b"".join(raw_parts)
+        new_headers = [
+            (k, v) for k, v in (scope.get("headers") or [])
+            if k.lower() not in (b"content-encoding", b"content-length")
+        ]
+        new_headers.append((b"content-length", str(len(decompressed_body)).encode("latin-1")))
+        new_scope = dict(scope)
+        new_scope["headers"] = new_headers
+        sent = False
+
+        async def replay_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": decompressed_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        return await self.app(new_scope, replay_receive, send)
+
+
+class RequestTraceMiddleware:
+    """Propagates X-Request-ID / X-Trace-ID and captures aggregate latency telemetry without secrets."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        req_id = ""
+        for k, v in (scope.get("headers") or []):
+            if k.lower() in (b"x-request-id", b"x-trace-id"):
+                req_id = v.decode("latin-1").strip()[:64]
+                if req_id:
+                    break
+        if not req_id:
+            req_id = f"TRC-{uuid.uuid4().hex[:12]}"
+        t0 = time.perf_counter()
+        status_code_holder = [200]
+
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                status_code_holder[0] = int(message.get("status", 200))
+                hdrs = list(message.get("headers") or [])
+                hdrs.append((b"x-request-id", req_id.encode("latin-1")))
+                hdrs.append((b"x-trace-id", req_id.encode("latin-1")))
+                message = {**message, "headers": hdrs}
+            return await send(message)
+
+        try:
+            return await self.app(scope, receive, send_wrapper)
+        finally:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            with _METRICS_LOCK:
+                _HTTP_METRICS["requests_total"] += 1
+                _HTTP_METRICS["latency_ms_sum"] += dt_ms
+                if status_code_holder[0] >= 500:
+                    _HTTP_METRICS["errors_5xx_total"] += 1
+
+
+app.add_middleware(GzipRequestMiddleware)
+app.add_middleware(RequestTraceMiddleware)
+
+@app.middleware("http")
+async def api_rate_limit_middleware(request: Request, call_next):
+    from fastapi.responses import JSONResponse
+    from backend.api.rate_limit import EXEMPT_PREFIXES, configured_limit, limiter
+    limit = configured_limit()
+    path = request.url.path
+    if limit > 0 and path.startswith("/api") and not path.startswith(EXEMPT_PREFIXES):
+        wait = limiter.check(request.client.host if request.client else "unknown", limit)
+        if wait:
+            return JSONResponse({"detail": "Too many requests. Slow down."}, status_code=429, headers={"Retry-After": str(wait)})
+    return await call_next(request)
+
 
 app.add_middleware(
     TrustedHostMiddleware,
@@ -232,31 +429,34 @@ async def add_security_headers(request: Request, call_next):
 # Register All API Routers under /api/v1
 app.include_router(auth_router, prefix=settings.API_V1_STR)
 app.include_router(forwarders_router, prefix=settings.API_V1_STR)
+app.include_router(collection_health_router, prefix=settings.API_V1_STR)
 app.include_router(events_router, prefix=settings.API_V1_STR)
-app.include_router(detections_router, prefix=settings.API_V1_STR)
+app.include_router(detections_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("VIEW_ALERTS")), Depends(require_write_access)])
 app.include_router(incidents_router, prefix=settings.API_V1_STR)
-app.include_router(assets_router, prefix=settings.API_V1_STR)
-app.include_router(vulnerabilities_router, prefix=settings.API_V1_STR)
-app.include_router(threats_router, prefix=settings.API_V1_STR)
-app.include_router(evidence_router, prefix=settings.API_V1_STR)
+app.include_router(assets_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
+app.include_router(vulnerabilities_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
+app.include_router(threats_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
+app.include_router(evidence_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
+from backend.api.routers.triage import router as triage_router
+app.include_router(triage_router, prefix=settings.API_V1_STR)
 app.include_router(ai_router, prefix=settings.API_V1_STR)
-app.include_router(soar_router, prefix=settings.API_V1_STR)
-app.include_router(connectors_router, prefix=settings.API_V1_STR)
+app.include_router(soar_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("VIEW_ALERTS")), Depends(require_write_access)])
+app.include_router(connectors_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
 app.include_router(audit_router, prefix=settings.API_V1_STR)
 app.include_router(reports_router, prefix=settings.API_V1_STR)
 app.include_router(users_router, prefix=settings.API_V1_STR)
-app.include_router(search_router, prefix=settings.API_V1_STR)
-app.include_router(posture_router, prefix=settings.API_V1_STR)
-app.include_router(investigations_router, prefix=settings.API_V1_STR)
+app.include_router(search_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("SEARCH")), Depends(require_permission("VIEW_EVENTS"))])
+app.include_router(posture_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("VIEW_ALERTS")), Depends(require_write_access)])
+app.include_router(investigations_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
 app.include_router(system_health_router, prefix=settings.API_V1_STR)
 app.include_router(organizations_router, prefix=settings.API_V1_STR)
-app.include_router(dfir_router, prefix=settings.API_V1_STR)
-app.include_router(mitre_router, prefix=settings.API_V1_STR)
+app.include_router(dfir_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("INVESTIGATE_INCIDENTS")), Depends(require_write_access)])
+app.include_router(mitre_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
 app.include_router(orchestrator_router, prefix=settings.API_V1_STR)
 app.include_router(ingest_router, prefix=settings.API_V1_STR)
-app.include_router(logs_router, prefix=settings.API_V1_STR)
+app.include_router(logs_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_permission("VIEW_LOGS")), Depends(require_permission("VIEW_EVENTS"))])
 app.include_router(agents_router, prefix=settings.API_V1_STR)
-app.include_router(analyst_playbooks_router, prefix=settings.API_V1_STR)
+app.include_router(analyst_playbooks_router, prefix=settings.API_V1_STR, dependencies=[Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE")), Depends(require_write_access)])
 app.include_router(notifications_router, prefix=settings.API_V1_STR)
 app.include_router(watchlists_router, prefix=settings.API_V1_STR)
 app.include_router(collaboration_router, prefix=settings.API_V1_STR)
@@ -268,7 +468,9 @@ async def websocket_endpoint(websocket: WebSocket):
     from fastapi.security import HTTPAuthorizationCredentials
     from backend.api.deps import get_current_user
 
-    token = websocket.query_params.get("token")
+    protocols = websocket.scope.get("subprotocols", [])
+    token = next((p[7:] for p in protocols if p.startswith("bearer.")), None)
+    token = token or websocket.query_params.get("token")
     if not token:
         auth_header = websocket.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
@@ -288,6 +490,7 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         db.close()
 
+    ws_manager.tokens[websocket] = token
     await ws_manager.connect(websocket, org_id=org_id)
     try:
         while True:
@@ -296,7 +499,7 @@ async def websocket_endpoint(websocket: WebSocket):
             if raw_msg.strip().lower() == "ping":
                 await websocket.send_text(json.dumps({
                     "type": "pong",
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                 }))
             else:
                 try:
@@ -304,13 +507,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     if isinstance(parsed, dict) and parsed.get("type") == "ping":
                         await websocket.send_text(json.dumps({
                             "type": "pong",
-                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                         }))
                     elif isinstance(parsed, dict) and parsed.get("type") == "subscribe_filter":
                         ws_manager.set_filter(websocket, str(parsed.get("filter") or ""))
                         await websocket.send_text(json.dumps({
                             "type": "filter_updated",
-                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                             "payload": {"filter": str(parsed.get("filter") or "")},
                         }))
                 except Exception:
@@ -328,7 +531,7 @@ def health_check():
         "status": "healthy",
         "service": "CyberShark Defense Gateway",
         "version": settings.VERSION,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
 @app.get("/ready")
@@ -357,5 +560,55 @@ def readiness_check():
         "opensearch": os_health,
         "redis": rd_health,
         "eventStore": f"{event_store.count()} events indexed",
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     }
+
+
+@app.get("/metrics")
+@app.get(f"{settings.API_V1_STR}/system-health/metrics")
+def prometheus_metrics():
+    """Prometheus-compatible operational gauges without credentials or tenant PII."""
+    import psutil
+    from backend.database.models import PendingDetectionModel
+
+    proc = psutil.Process(os.getpid())
+    rss_bytes = proc.memory_info().rss
+    pending_det = 0
+    try:
+        with SessionLocal() as db:
+            pending_det = db.query(PendingDetectionModel).count()
+    except Exception:
+        pending_det = 0
+
+    with _METRICS_LOCK:
+        req_total = _HTTP_METRICS["requests_total"]
+        err_5xx = _HTTP_METRICS["errors_5xx_total"]
+        lat_sum = round(_HTTP_METRICS["latency_ms_sum"], 3)
+
+    lines = [
+        "# HELP cybershark_events_indexed_total Current events in active EventStore",
+        "# TYPE cybershark_events_indexed_total gauge",
+        f"cybershark_events_indexed_total {event_store.count()}",
+        "# HELP cybershark_ingestion_eps Current live events per second",
+        "# TYPE cybershark_ingestion_eps gauge",
+        f"cybershark_ingestion_eps {event_store.get_real_eps()}",
+        "# HELP cybershark_pending_detections Number of queued detection evaluation jobs",
+        "# TYPE cybershark_pending_detections gauge",
+        f"cybershark_pending_detections {pending_det}",
+        "# HELP cybershark_dlq_events Total quarantined events in dead-letter storage",
+        "# TYPE cybershark_dlq_events gauge",
+        f"cybershark_dlq_events {len(event_store.get_quarantined_events(limit=5000))}",
+        "# HELP cybershark_process_rss_bytes Resident set size of backend process in bytes",
+        "# TYPE cybershark_process_rss_bytes gauge",
+        f"cybershark_process_rss_bytes {rss_bytes}",
+        "# HELP cybershark_http_requests_total Total HTTP API requests served",
+        "# TYPE cybershark_http_requests_total counter",
+        f"cybershark_http_requests_total {req_total}",
+        "# HELP cybershark_http_5xx_total Total HTTP 5xx server responses",
+        "# TYPE cybershark_http_5xx_total counter",
+        f"cybershark_http_5xx_total {err_5xx}",
+        "# HELP cybershark_http_latency_ms_sum Cumulative HTTP request duration in ms",
+        "# TYPE cybershark_http_latency_ms_sum counter",
+        f"cybershark_http_latency_ms_sum {lat_sum}",
+    ]
+    return Response(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

@@ -52,24 +52,23 @@ class CyberSharkForwarder:
     """
     def __init__(self, config: ForwarderConfig):
         self.config = config
+        self._stop_event = threading.Event()
         self.buffer = DiskBoundedQueue(
             buffer_dir=config.buffer_dir,
             max_events=config.max_buffer_events,
         )
-        self.client = ForwarderHTTPClient(config)
+        self.client = ForwarderHTTPClient(config, stop_event=self._stop_event)
         self.collectors: List[BaseCollector] = []
 
         if config.mode == "demo":
             self.collectors.append(SecurityTelemetryCollector(hostname=config.hostname))
             print("[Forwarder] Mode: DEMO (synthetic telemetry generator active).")
         else:
-            if config.log_file_path:
-                self.collectors.append(
-                    FileTailerCollector(
-                        file_path=config.log_file_path,
-                        source_name=f"{config.os_type} Custom Log",
-                    )
-                )
+            extra = list(dict.fromkeys(config.extra_log_paths + ([config.log_file_path] if config.log_file_path else [])))
+            if os.name == "nt":
+                for path in extra:
+                    self.collectors.append(FileTailerCollector(
+                        path, "Windows/Custom Log", queue=self.buffer))
             if os.name == "nt":
                 resolved_channels = resolve_windows_channels_for_profile(
                     config.collection_profile,
@@ -80,12 +79,14 @@ class CyberSharkForwarder:
                         channels=resolved_channels,
                         bookmark_file=os.path.join(config.buffer_dir, "win_bookmarks.json"),
                         auto_discover_channels=True,
+                        queue=self.buffer,
                     )
                 )
             else:
                 self.collectors.append(
                     LinuxSystemCollector(
-                        log_paths=config.linux_log_paths,
+                        log_paths=list(dict.fromkeys(config.linux_log_paths + extra)),
+                        queue=self.buffer, collect_journal=config.collect_journal,
                         cursor_file=os.path.join(config.buffer_dir, "journald.cursor"),
                     )
                 )
@@ -96,23 +97,39 @@ class CyberSharkForwarder:
 
         self.logger = _configure_forwarder_logging(config.buffer_dir)
         self.running = False
-        self._stop_event = threading.Event()
         self._heartbeat_thread: Optional[threading.Thread] = None
         self.last_heartbeat = 0.0
         self.last_heartbeat_attempt = 0.0
+        self.last_collected_at: Optional[str] = None
         self.started_at = time.time()
         self.loop_errors: Dict[str, str] = {}
         self.last_delivery_error: Optional[str] = None
         self._state_lock = threading.RLock()
+        self.source_stats = {}
 
     def collect_once(self) -> List[dict]:
         collected: List[dict] = []
         for c in self.collectors:
             cname = c.__class__.__name__
             try:
+                if not self.buffer.available():
+                    break
                 items = c.collect()
                 if items:
                     collected.extend(items)
+                    with self._state_lock:
+                        for item in items:
+                            if item.get("timestamp"):
+                                self.last_collected_at = str(item.get("timestamp"))
+                            source = str(item.get("source") or cname)[:150]
+                            if source not in self.source_stats and len(self.source_stats) >= 128:
+                                source = "Other sources"
+                            stat = self.source_stats.setdefault(source, {"count":0,"last":None})
+                            stat["count"] += 1
+                            stat["last"] = item.get("timestamp")
+                    if getattr(c, "queue", None) is None:
+                        for event in items:
+                            self.buffer.enqueue(event)
                 with self._state_lock:
                     self.loop_errors.pop(cname, None)
             except Exception as exc:
@@ -127,7 +144,8 @@ class CyberSharkForwarder:
         with self._state_lock:
             errors: Dict[str, str] = dict(self.loop_errors)
             delivery_err = self.last_delivery_error
-        collector_status: Dict[str, Any] = {}
+            sources = {k:dict(v) for k,v in self.source_stats.items()}
+        collector_status: Dict[str, Any] = {"sourceStats":sources}
         for c in self.collectors:
             cname = c.__class__.__name__
             if getattr(c, "collection_errors", None):
@@ -180,6 +198,9 @@ class CyberSharkForwarder:
             "hostname": self.config.hostname,
             "lastError": last_err_text,
             "last_error": last_err_text,
+            "lastCollectedAt": self.last_collected_at,
+            "wireBytesSent": self.client.total_wire_bytes_sent,
+            "rawBytesSent": self.client.total_raw_bytes_sent,
             "channelStatus": collector_status or None,
             "collectorStatus": collector_status or None,
             "collector_status": collector_status or None,
@@ -263,11 +284,10 @@ class CyberSharkForwarder:
 
         while self.running and not self._stop_event.is_set():
             try:
-                new_events = self.collect_once()
-                enqueued_now = 0
-                for ev in new_events:
-                    if self.buffer.enqueue(ev):
-                        enqueued_now += 1
+                before_count = self.buffer.collected_count
+                paused = self.client.credential_state in ("REVOKED_OR_SUSPENDED", "AUTH_FAILED", "UNREGISTERED", "ENROLLMENT_REJECTED")
+                new_events = self.collect_once() if not paused and self.buffer.available() else []
+                enqueued_now = self.buffer.collected_count - before_count
                 if enqueued_now > 0 or new_events:
                     self.logger.info(
                         "[Collector] Collected %d events (queued=%d, pending_buffer=%d).",
@@ -282,11 +302,14 @@ class CyberSharkForwarder:
                     elif os.path.exists(self.config.state_file) and self.client.credential_state == "UNINITIALIZED":
                         self.client.enroll()
 
-                if self.config.forwarder_id and self.client.credential_state != "REVOKED_OR_SUSPENDED":
+                if self.config.forwarder_id and self.client.credential_state not in ("REVOKED_OR_SUSPENDED", "AUTH_FAILED", "UNREGISTERED"):
                     for _ in range(10):
                         if self._stop_event.is_set():
                             break
-                        batch = self.buffer.get_batch(batch_size=self.config.batch_size)
+                        batch = self.buffer.get_batch(
+                            batch_size=self.config.batch_size,
+                            max_bytes=getattr(self.config, "max_batch_bytes", 1024 * 1024),
+                        )
                         if not batch:
                             break
                         success = self.client.send_events(batch)
@@ -354,7 +377,7 @@ def main():
     parser.add_argument("--state-file", type=str, default=os.getenv("STATE_FILE", ""), help="State JSON file path")
     parser.add_argument("--mode", type=str, default="production", choices=["production", "development", "demo"], help="Operational mode")
     parser.add_argument("--profile", type=str, default="basic", choices=["basic", "auth", "advanced_edr", "server_security", "custom"], help="Collection profile")
-    parser.add_argument("--file", type=str, default=None, help="Optional explicit log file to tail")
+    parser.add_argument("--file", action="append", default=[], help="Repeat to collect additional log files")
     parser.add_argument("--once", action="store_true", help="Run single collection and flush cycle then exit")
     args = parser.parse_args()
 
@@ -367,7 +390,7 @@ def main():
         state_file=resolved_state_file,
         mode=args.mode,
         collection_profile=args.profile,
-        log_file_path=args.file,
+        extra_log_paths=ForwarderConfig().extra_log_paths + args.file,
     )
 
     forwarder = CyberSharkForwarder(config)

@@ -34,7 +34,7 @@ const initialToken = typeof window !== 'undefined'
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   isAuthenticated: !!initialToken,
-  isLoading: false,
+  isLoading: !!initialToken,
   error: null,
 
   clearError: () => set({ error: null }),
@@ -92,6 +92,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } finally {
       clearSessionTokens();
       socketService.disconnect();
+      sessionStorage.removeItem('cybershark_tenant_id');
       set({ user: null, isAuthenticated: false, error: null });
     }
   },
@@ -99,7 +100,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   hasPermission: (permission: Permission) => {
     const user = get().user;
     if (!user) return false;
-    if (user.role === 'SUPER_ADMIN' || user.role === 'ORG_ADMIN') return true;
+
     return user.permissions?.includes(permission) || false;
   },
 

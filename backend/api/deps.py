@@ -1,4 +1,5 @@
 import datetime
+import json
 import time
 import threading
 import uuid
@@ -133,7 +134,7 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "VIEW_AUDIT", "VIEW_PROVENANCE", "MANAGE_USERS", "MANAGE_POLICIES",
         "MANAGE_SETTINGS", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "GENERATE_REPORTS",
         "SEARCH", "VIEW_EVENTS", "EXPORT_EVENTS", "MANAGE_RULES", "APPROVE_RULES",
-        "EXECUTE_PLAYBOOKS", "MANAGE_ORGANIZATIONS"
+        "EXECUTE_PLAYBOOKS"
     ],
     "SOC_MANAGER": [
         "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
@@ -169,32 +170,24 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS"
     ],
     "AUDITOR": [
-        "VIEW_AUDIT", "VIEW_PROVENANCE", "VIEW_LOGS", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS"
+        "VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE", "VIEW_LOGS", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS"
     ],
     "EMPLOYEE": [
         "VIEW_LOGS"
     ],
 }
 
+for _role, _permissions in ROLE_PERMISSIONS.items():
+    if _role not in {"AUDITOR", "EMPLOYEE"}:
+        _permissions.extend(["REVIEW_ALERTS", "SOAR_REQUEST_ACTION"])
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db),
 ) -> UserModel:
     if not credentials:
-        if settings.is_production:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication credentials not provided. Bearer token required in production.",
-            )
-        # Development only fallback: first user
-        fallback = db.query(UserModel).first()
-        if fallback:
-            return fallback
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication credentials not provided",
-        )
-    
+        raise HTTPException(401, "Authentication required")
     token = credentials.credentials
     if is_token_revoked(token):
         raise HTTPException(
@@ -214,13 +207,6 @@ def get_current_user(
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has expired. Please re-authenticate.")
     except Exception:
-        # Development only fallback for test harness; strictly forbidden in production
-        if not settings.is_production and token.startswith("mock_jwt_"):
-            parts = token.split("_")
-            if len(parts) >= 3:
-                user = db.query(UserModel).filter(UserModel.id == parts[2]).first()
-                if user:
-                    return user
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
 
     user = db.query(UserModel).filter(UserModel.id == user_id).first()
@@ -231,20 +217,17 @@ def get_current_user(
 
     # Authoritative session revocation check in database
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    revoked_sess = db.query(SessionModel).filter(
-        SessionModel.token_hash == token_hash,
-        SessionModel.is_revoked == True,
-    ).first()
-    if revoked_sess:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session has been revoked by an administrator or device logout. Please re-authenticate.",
-        )
+    active = db.query(SessionModel).filter_by(
+        id=payload.get("sid"), user_id=user.id, org_id=user.org_id,
+        token_hash=token_hash, is_revoked=False,
+    ).filter(SessionModel.expires_at > datetime.datetime.now(datetime.timezone.utc)).first()
+    if not active or payload.get("token_type") != "access":
+        raise HTTPException(401, "Session revoked or rotated. Please sign in again.")
 
     # Invalidate session if password was changed after token was issued
     token_iat = payload.get("iat")
     if user.password_changed_at and token_iat:
-        if token_iat < (user.password_changed_at.timestamp() - 2):
+        if token_iat < (user.password_changed_at.replace(tzinfo=datetime.timezone.utc).timestamp() - 2):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Session invalidated due to password change. Please log in again.",
@@ -253,19 +236,35 @@ def get_current_user(
     return user
 
 ROLE_ALIASES: Dict[str, str] = {
+    "SOC_ANALYST_L1": "L1_ANALYST", "SOC_ANALYST_L2": "L2_ANALYST",
+    "SOC_ANALYST_L3": "L3_ANALYST", "SOC_LEAD": "SOC_MANAGER", "READ_ONLY": "AUDITOR",
+    "PLATFORM_ADMINISTRATOR": "SUPER_ADMIN",
+    "PLATFORMADMINISTRATOR": "SUPER_ADMIN",
     "SUPERADMIN": "SUPER_ADMIN",
     "SUPER_ADMIN": "SUPER_ADMIN",
     "ORGADMIN": "ORG_ADMIN",
     "ORG_ADMIN": "ORG_ADMIN",
+    "SECURITYADMINISTRATOR": "SECURITY_ADMINISTRATOR",
+    "SECURITY_ADMINISTRATOR": "SECURITY_ADMINISTRATOR",
     "SOCMANAGER": "SOC_MANAGER",
     "SOC_MANAGER": "SOC_MANAGER",
+    "DETECTIONENGINEER": "DETECTION_ENGINEER",
+    "DETECTION_ENGINEER": "DETECTION_ENGINEER",
+    "THREATHUNTER": "THREAT_HUNTER",
+    "THREAT_HUNTER": "THREAT_HUNTER",
+    "INCIDENTRESPONDER": "INCIDENT_RESPONDER",
+    "INCIDENT_RESPONDER": "INCIDENT_RESPONDER",
+    "INCIDENT_RESPONSE_MANAGER": "INCIDENT_RESPONDER",
+    "INCIDENTRESPONSEMANAGER": "INCIDENT_RESPONDER",
     "L3ANALYST": "L3_ANALYST",
     "L3_ANALYST": "L3_ANALYST",
     "L2ANALYST": "L2_ANALYST",
     "L2_ANALYST": "L2_ANALYST",
     "L1ANALYST": "L1_ANALYST",
     "L1_ANALYST": "L1_ANALYST",
+    "READONLY": "AUDITOR",
     "READONLYAUDITOR": "AUDITOR",
+    "COMPLIANCEAUDITOR": "AUDITOR",
     "AUDITOR": "AUDITOR",
 }
 
@@ -275,22 +274,137 @@ def canonical_role(role: str) -> str:
     return ROLE_ALIASES.get(clean, (role or "").strip().upper())
 
 
-def require_permission(permission: str):
-    """Enforces server-side granular RBAC permissions."""
-    def permission_checker(current_user: UserModel = Depends(get_current_user)):
-        user_dict = current_user.to_dict()
-        user_perms = user_dict.get("permissions", [])
-        norm_role = canonical_role(current_user.role)
-        role_allowed_perms = ROLE_PERMISSIONS.get(norm_role, [])
-        all_perms = set(user_perms + role_allowed_perms)
+ALL_PERMISSIONS = frozenset(p for perms in ROLE_PERMISSIONS.values() for p in perms)
+ADMIN_ROLES = {"SUPER_ADMIN", "ORG_ADMIN", "SECURITY_ADMINISTRATOR"}
+ADMIN_ONLY = {"MANAGE_USERS", "MANAGE_ORGANIZATIONS"}
 
-        if norm_role == "SUPER_ADMIN" or permission in all_perms:
+
+def policy(user):
+    # Legacy lists mix role defaults with extra grants. Keep known extras, never delegate IAM.
+    role = canonical_role(user.role)
+    try:
+        data = json.loads(user.permissions or "[]")
+        if isinstance(data, list):
+            data = {"grant": sorted((set(data) & ALL_PERMISSIONS) - set(ROLE_PERMISSIONS.get(role, [])) - ADMIN_ONLY)}
+        grant, deny = data.get("grant", []), data.get("deny", [])
+        if not isinstance(grant, list) or not isinstance(deny, list):
+            raise ValueError
+        if (set(grant) | set(deny)) - ALL_PERMISSIONS:
+            raise ValueError
+        return dict(role=role, status=user.status, grant=sorted(set(grant)), deny=sorted(set(deny)),
+                    revision=data.get("revision", "initial"))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(403, "Invalid access policy. Contact an administrator.")
+
+
+def _active_temporary_permissions(user) -> set[str]:
+    user_id = getattr(user, "id", None)
+    org_id = getattr(user, "org_id", None)
+    if not user_id:
+        return set()
+    try:
+        from backend.database.session import SessionLocal
+        from backend.database.models import TemporaryAccessGrantModel
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(TemporaryAccessGrantModel)
+                .filter(
+                    TemporaryAccessGrantModel.user_id == user_id,
+                    TemporaryAccessGrantModel.org_id == org_id,
+                    TemporaryAccessGrantModel.revoked_at.is_(None),
+                )
+                .all()
+            )
+            granted: set[str] = set()
+            for r in rows:
+                exp = r.expires_at
+                if exp is None:
+                    continue
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=datetime.timezone.utc)
+                if exp > now and r.permission_code in ALL_PERMISSIONS:
+                    granted.add(r.permission_code)
+            return granted
+        finally:
+            db.close()
+    except Exception:
+        return set()
+
+
+def effective_permissions(user):
+    state = policy(user)
+    role = state["role"]
+    if role not in ROLE_PERMISSIONS or state["status"] != "ACTIVE":
+        return set()
+    temp_grants = _active_temporary_permissions(user)
+    allowed = (set(ROLE_PERMISSIONS[role]) | set(state["grant"]) | temp_grants) - set(state["deny"])
+    if role not in ADMIN_ROLES:
+        allowed -= ADMIN_ONLY
+    if role in {"AUDITOR", "EMPLOYEE"}:
+        allowed -= set(WRITE_PERMISSIONS) | {"SOAR_REQUEST_ACTION","REVIEW_ALERTS"}
+    if role != "SUPER_ADMIN":
+        allowed.discard("MANAGE_ORGANIZATIONS")
+    return allowed
+
+
+def require_permission(permission: str):
+    def permission_checker(current_user: UserModel = Depends(get_current_user)):
+        if permission in effective_permissions(current_user):
             return current_user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Forbidden: Insufficient privileges. Required permission '{permission}' not granted.",
         )
     return permission_checker
+
+
+def require_any_permission(*permissions: str):
+    """Grants access when the caller holds AT LEAST ONE of the permissions."""
+    def any_permission_checker(current_user: UserModel = Depends(get_current_user)):
+        if effective_permissions(current_user).intersection(permissions):
+            return current_user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Forbidden: Insufficient privileges. One of {sorted(permissions)} is required.",
+        )
+    return any_permission_checker
+
+
+WRITE_PERMISSIONS = (
+    "INVESTIGATE_INCIDENTS", "MANAGE_RULES", "APPROVE_RULES", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "MANAGE_SETTINGS",
+    "MANAGE_POLICIES", "MANAGE_ORGANIZATIONS", "MANAGE_USERS", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
+    "EXECUTE_PLAYBOOKS", "ASSIGN_INCIDENTS", "THREAT_HUNTING",
+)
+# POST endpoints that only *read* (query/analysis) and therefore stay available to read-only roles such as AUDITOR.
+_READ_ONLY_POST_SUFFIXES = ("/mitre/map", "/ueba/analyze")
+
+
+def require_write_access(request: Request, current_user: UserModel = Depends(get_current_user)):
+    """Segregation of duties: read-only roles (AUDITOR, L1, EMPLOYEE) can never create/modify/delete security data."""
+    path = request.url.path
+    perms = effective_permissions(current_user)
+    if "/investigations" in path:
+        needed = "GENERATE_REPORTS" if "/inventory-reports" in path else "INVESTIGATE_INCIDENTS"
+        if needed not in perms:
+            raise HTTPException(403, f"Requires {needed}")
+    if request.method in ("GET", "HEAD", "OPTIONS") or path.endswith(_READ_ONLY_POST_SUFFIXES):
+        return current_user
+    if canonical_role(current_user.role) in {"AUDITOR", "EMPLOYEE"}:
+        raise HTTPException(403, "Read-only role")
+    for prefix, permission in (("/assets", "INVESTIGATE_INCIDENTS"), ("/vulnerabilities", "INVESTIGATE_INCIDENTS"),
+                               ("/mitre/mappings", "MANAGE_RULES"), ("/evidence", "INVESTIGATE_INCIDENTS"),
+                               ("/detections/feedback", "REVIEW_ALERTS")):
+        if path.startswith(settings.API_V1_STR + prefix) and permission not in perms:
+            raise HTTPException(403, f"Requires {permission}")
+    if perms.intersection(WRITE_PERMISSIONS + ("VIEW_ALERTS",)):
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Forbidden: this role is read-only and cannot modify security data.",
+    )
 
 
 def require_role(allowed_roles: List[str]):
@@ -310,7 +424,7 @@ def get_current_tenant_id(
     current_user: UserModel = Depends(get_current_user),
 ) -> str:
     """Extracts tenant organization ID. Super admins can inspect other orgs via X-Tenant-ID header."""
-    if current_user.role == "SUPER_ADMIN":
+    if "MANAGE_ORGANIZATIONS" in effective_permissions(current_user):
         header_tenant = request.headers.get("X-Tenant-ID") or request.headers.get("x-tenant-id")
         if header_tenant:
             return header_tenant

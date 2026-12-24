@@ -55,9 +55,10 @@ export interface CollaboratorUser {
   role: string;
   department?: string;
   status: string;
+  presenceStatus?: 'ONLINE' | 'BUSY' | 'AWAY' | 'OFFLINE' | string;
 }
 
-export type ChannelType = 'DIRECT' | 'TEAM' | 'INVESTIGATION';
+export type ChannelType = 'DIRECT' | 'TEAM' | 'INVESTIGATION' | 'DEPARTMENT' | 'ANNOUNCEMENT';
 
 export type SharedArtifactType =
   | 'INVESTIGATION_REPORT'
@@ -78,6 +79,16 @@ export interface ChatMessage {
   sharedArtifactType?: SharedArtifactType | null;
   sharedArtifactId?: string | null;
   sharedArtifactPayload?: Record<string, any>;
+  replyToMessageId?: string | null;
+  mentions?: string[];
+  clientMessageId?: string | null;
+  attachment?: {
+    name?: string | null;
+    mimeType?: string | null;
+    sizeBytes?: number | null;
+    sha256?: string | null;
+    status?: 'VERIFIED' | 'QUARANTINED' | string | null;
+  } | null;
   createdAt?: string | null;
 }
 
@@ -96,6 +107,8 @@ export interface ChatChannel {
   channelType: ChannelType;
   investigationId?: string | null;
   incidentId?: string | null;
+  department?: string | null;
+  announcementOnly?: boolean;
   createdBy: string;
   isPrivate: boolean;
   createdAt?: string | null;
@@ -238,6 +251,8 @@ export const collaborationApi = {
     member_user_ids?: string[];
     investigation_id?: string;
     incident_id?: string;
+    department?: string;
+    announcement_only?: boolean;
     is_private?: boolean;
   }): Promise<ChatChannel> {
     if (USE_MOCK_API) {
@@ -249,13 +264,20 @@ export const collaborationApi = {
 
   async getMessages(
     channelId: string,
-    params?: { limit?: number; offset?: number }
+    params?: { limit?: number; offset?: number; since?: string }
   ): Promise<{ channel: ChatChannel; messages: ChatMessage[]; total: number; hasMore: boolean }> {
     if (USE_MOCK_API) {
       throw new Error('Messages unavailable in demo mode.');
     }
     const res = await apiClient.get(`/collaboration/channels/${encodeURIComponent(channelId)}/messages`, {
       params,
+    });
+    return res.data;
+  },
+
+  async searchMessages(q: string, channelId?: string): Promise<{ query: string; results: ChatMessage[]; total: number }> {
+    const res = await apiClient.get('/collaboration/messages/search', {
+      params: { q, channel_id: channelId || undefined },
     });
     return res.data;
   },
@@ -268,12 +290,44 @@ export const collaborationApi = {
       shared_artifact_type?: SharedArtifactType;
       shared_artifact_id?: string;
       shared_artifact_payload?: Record<string, any>;
+      reply_to_message_id?: string;
+      mentions?: string[];
+      client_message_id?: string;
     }
   ): Promise<ChatMessage> {
     const res = await apiClient.post<ChatMessage>(
       `/collaboration/channels/${encodeURIComponent(channelId)}/messages`,
       payload
     );
+    return res.data;
+  },
+
+  async uploadAttachment(channelId: string, formData: FormData): Promise<ChatMessage> {
+    const res = await apiClient.post<ChatMessage>(
+      `/collaboration/channels/${encodeURIComponent(channelId)}/attachments`,
+      formData,
+      { headers: { 'Content-Type': 'multipart/form-data' } }
+    );
+    return res.data;
+  },
+
+  async getPresence(): Promise<Array<{ userId: string; status: string; lastSeenAt?: string }>> {
+    const res = await apiClient.get('/collaboration/presence');
+    return res.data;
+  },
+
+  async updatePresence(status: 'ONLINE' | 'BUSY' | 'AWAY' | 'OFFLINE'): Promise<any> {
+    const res = await apiClient.put('/collaboration/presence', { status });
+    return res.data;
+  },
+
+  async getNotificationPreferences(): Promise<{ chatMentions: boolean; directMessages: boolean; warRoomAlerts: boolean; emailDigest: boolean }> {
+    const res = await apiClient.get('/collaboration/notification-preferences');
+    return res.data;
+  },
+
+  async updateNotificationPreferences(payload: Partial<{ chatMentions: boolean; directMessages: boolean; warRoomAlerts: boolean; emailDigest: boolean }>): Promise<any> {
+    const res = await apiClient.put('/collaboration/notification-preferences', payload);
     return res.data;
   },
 

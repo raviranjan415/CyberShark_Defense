@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
-from backend.api.deps import create_access_token
+
 from backend.config import settings
 from backend.database.models import AuditEntryModel, IncidentModel, UserModel
 from backend.database.session import SessionLocal
@@ -24,7 +24,7 @@ def _token_for_user_id(user_id: str) -> str:
     try:
         user = db.query(UserModel).filter(UserModel.id == user_id).first()
         assert user is not None, f"Seed user {user_id} missing"
-        return create_access_token({"sub": user.id, "role": user.role, "org_id": user.org_id})
+        return client.post("/api/v1/auth/login", json={"identifier": user.id, "password": "@Lpucap1970"}).json()["accessToken"]
     finally:
         db.close()
 

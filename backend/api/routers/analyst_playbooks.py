@@ -180,7 +180,7 @@ def update_playbook_checklist(
         "notes": req.notes,
         "evidenceIds": req.evidenceIds or [],
         "updatedBy": current_user.name,
-        "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     log_audit_event(
         db=db,

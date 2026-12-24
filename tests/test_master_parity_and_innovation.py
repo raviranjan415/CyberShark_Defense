@@ -34,14 +34,16 @@ def test_api_keys_hec_and_syslog_ingestion():
     assert hec_resp.status_code == 200, hec_resp.text
     assert hec_resp.json()["ingested"] == 1
 
-    # 3. Ingest RFC 5424 & RFC 3164 Syslog lines
+    # 3. Ingest RFC 5424 & RFC 3164 Syslog lines (timestamps are generated, never hard-coded)
+    import datetime as _dt
+    _now = _dt.datetime.now(_dt.timezone.utc)
     syslog_resp = client.post(
         "/api/v1/ingest/syslog",
         headers={"X-API-Key": raw_key},
         json={
             "lines": [
-                f"<34>1 2026-11-25T10:00:00Z fw-edge-01 sshd 1234 ID47 - Failed password for {unique_tag}",
-                f"<13>Nov 25 10:00:01 web-02 nginx: GET /admin {unique_tag}",
+                f"<34>1 {_now:%Y-%m-%dT%H:%M:%SZ} fw-edge-01 sshd 1234 ID47 - Failed password for {unique_tag}",
+                f"<13>{_now:%b} {_now.day:>2} {_now:%H:%M:%S} web-02 nginx: GET /admin {unique_tag}",
             ]
         },
     )

@@ -16,6 +16,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw "agent/windows/install.ps1 requires Windows."
 }

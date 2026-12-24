@@ -34,6 +34,12 @@ import {
   Search,
   AlertCircle,
   X,
+  Upload,
+  Download,
+  Reply,
+  Building2,
+  Megaphone,
+  Bell,
 } from 'lucide-react';
 
 const triggerBlobDownload = (blob: Blob, filename: string) => {
@@ -79,11 +85,18 @@ export const CollaborationPage: React.FC = () => {
   const [dmModalOpen, setDmModalOpen] = useState(false);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
   const [newTeamName, setNewTeamName] = useState('');
-  const [newTeamType, setNewTeamType] = useState<'TEAM' | 'INVESTIGATION'>('TEAM');
+  const [newTeamType, setNewTeamType] = useState<'TEAM' | 'INVESTIGATION' | 'DEPARTMENT' | 'ANNOUNCEMENT'>('TEAM');
+  const [newTeamDepartment, setNewTeamDepartment] = useState('');
   const [newTeamInvestigationId, setNewTeamInvestigationId] = useState('');
   const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
   const [creatingChannel, setCreatingChannel] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [presenceStatus, setPresenceStatus] = useState<'ONLINE' | 'BUSY' | 'AWAY' | 'OFFLINE'>('ONLINE');
+  const [chatMentionsEnabled, setChatMentionsEnabled] = useState(true);
+  const [replyToMsg, setReplyToMsg] = useState<ChatMessage | null>(null);
+  const [msgSearchQuery, setMsgSearchQuery] = useState('');
+  const [msgSearchResults, setMsgSearchResults] = useState<ChatMessage[] | null>(null);
+  const [uploadingAtt, setUploadingAtt] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -260,10 +273,13 @@ export const CollaborationPage: React.FC = () => {
         shared_artifact_type: attachOpen ? attachType : undefined,
         shared_artifact_id: attachOpen ? attachId.trim() || attachCsqlQuery.trim() || 'query' : undefined,
         shared_artifact_payload: sharedPayload,
+        reply_to_message_id: replyToMsg?.id,
+        client_message_id: `C-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       });
 
       setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
       setMessageBody('');
+      setReplyToMsg(null);
       if (attachOpen) {
         setAttachOpen(false);
         setAttachId('');
@@ -297,7 +313,7 @@ export const CollaborationPage: React.FC = () => {
   };
 
   const handleCreateTeamOrWarRoom = async () => {
-    if (!newTeamName.trim() && newTeamType === 'TEAM') return;
+    if (!newTeamName.trim() && (newTeamType === 'TEAM' || newTeamType === 'DEPARTMENT')) return;
     setCreatingChannel(true);
     setErrorMsg(null);
     try {
@@ -305,12 +321,15 @@ export const CollaborationPage: React.FC = () => {
         channel_type: newTeamType,
         name:
           newTeamName.trim() ||
-          (newTeamInvestigationId ? `${newTeamInvestigationId} War Room` : 'SOC Team Channel'),
+          (newTeamInvestigationId ? `${newTeamInvestigationId} War Room` : undefined),
         investigation_id: newTeamType === 'INVESTIGATION' ? newTeamInvestigationId || undefined : undefined,
+        department: newTeamType === 'DEPARTMENT' ? newTeamDepartment.trim() || 'SOC Operations' : undefined,
+        announcement_only: newTeamType === 'ANNOUNCEMENT',
         member_user_ids: selectedMemberIds,
       });
       setTeamModalOpen(false);
       setNewTeamName('');
+      setNewTeamDepartment('');
       setSelectedMemberIds([]);
       setNewTeamInvestigationId('');
       await loadChannelsAndUsers();
@@ -319,6 +338,51 @@ export const CollaborationPage: React.FC = () => {
       setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Failed to create channel'));
     } finally {
       setCreatingChannel(false);
+    }
+  };
+
+  const handleSearchMessages = async () => {
+    if (!msgSearchQuery.trim()) {
+      setMsgSearchResults(null);
+      return;
+    }
+    try {
+      const res = await collaborationApi.searchMessages(msgSearchQuery.trim());
+      setMsgSearchResults(res.results || []);
+    } catch (e: any) {
+      setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Message search failed'));
+    }
+  };
+
+  const handleUploadAttachment = async (fileObj: File) => {
+    if (!activeChannelId) return;
+    setUploadingAtt(true);
+    setErrorMsg(null);
+    try {
+      const form = new FormData();
+      form.append('file', fileObj);
+      form.append('body', messageBody.trim() || `Uploaded ${fileObj.name}`);
+      form.append('client_message_id', `ATT-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+      if (replyToMsg?.id) form.append('reply_to_message_id', replyToMsg.id);
+      const sent = await collaborationApi.uploadAttachment(activeChannelId, form);
+      setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
+      setMessageBody('');
+      setReplyToMsg(null);
+    } catch (e: any) {
+      setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Attachment upload failed'));
+    } finally {
+      setUploadingAtt(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (msgId: string, filename: string) => {
+    try {
+      const res = await apiClient.get(`/collaboration/attachments/${encodeURIComponent(msgId)}/download`, {
+        responseType: 'blob',
+      });
+      triggerBlobDownload(res.data as Blob, filename);
+    } catch (e: any) {
+      setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Attachment download blocked'));
     }
   };
 
@@ -358,6 +422,8 @@ export const CollaborationPage: React.FC = () => {
 
   const directChannels = filteredChannels.filter((c) => c.channelType === 'DIRECT');
   const teamChannels = filteredChannels.filter((c) => c.channelType === 'TEAM');
+  const departmentChannels = filteredChannels.filter((c) => c.channelType === 'DEPARTMENT');
+  const announcementChannels = filteredChannels.filter((c) => c.channelType === 'ANNOUNCEMENT');
   const warRoomChannels = filteredChannels.filter((c) => c.channelType === 'INVESTIGATION');
   const peerUsers = users.filter((u) => u.id !== user?.id);
 
@@ -385,6 +451,33 @@ export const CollaborationPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={presenceStatus}
+            onChange={(e) => {
+              const st = e.target.value as any;
+              setPresenceStatus(st);
+              collaborationApi.updatePresence(st).catch(() => null);
+            }}
+            className="px-2 py-1.5 bg-[#121b2f] border border-[#1e2d47] rounded text-xs text-emerald-300"
+            title="Presence Status"
+          >
+            <option value="ONLINE">● ONLINE</option>
+            <option value="BUSY">● BUSY</option>
+            <option value="AWAY">● AWAY</option>
+            <option value="OFFLINE">○ OFFLINE</option>
+          </select>
+          <button
+            onClick={() => {
+              const next = !chatMentionsEnabled;
+              setChatMentionsEnabled(next);
+              collaborationApi.updateNotificationPreferences({ chatMentions: next }).catch(() => null);
+            }}
+            className="px-2 py-1.5 bg-[#121b2f] border border-[#1e2d47] rounded text-xs text-slate-300 flex items-center gap-1"
+            title="Toggle @mention alert notifications"
+          >
+            <Bell className={`w-3.5 h-3.5 ${chatMentionsEnabled ? 'text-cyan-400' : 'text-slate-500'}`} />
+            <span>{chatMentionsEnabled ? 'Mentions On' : 'Muted'}</span>
+          </button>
           <button
             onClick={() => setPollingPaused((p) => !p)}
             className="px-2.5 py-1.5 bg-[#121b2f] hover:bg-[#192642] border border-[#1e2d47] rounded text-xs text-slate-300 flex items-center gap-1.5"
@@ -449,6 +542,38 @@ export const CollaborationPage: React.FC = () => {
             />
           </div>
 
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={msgSearchQuery}
+              onChange={(e) => setMsgSearchQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleSearchMessages()}
+              placeholder="Search org message history..."
+              className="flex-1 bg-[#060a12] border border-[#1e2d47] rounded px-2.5 py-1 text-[11px] text-slate-200"
+            />
+            <button onClick={handleSearchMessages} className="px-2 py-1 bg-[#121b2f] border border-[#1e2d47] rounded text-[11px] text-cyan-300">
+              Find
+            </button>
+          </div>
+
+          {msgSearchResults !== null && (
+            <div className="p-2 rounded bg-[#070b14] border border-cyan-800/60 space-y-1 max-h-36 overflow-y-auto">
+              <div className="flex justify-between text-[10px] text-cyan-300 font-bold">
+                <span>Search Hits ({msgSearchResults.length})</span>
+                <button onClick={() => setMsgSearchResults(null)}>Clear</button>
+              </div>
+              {msgSearchResults.map((hit) => (
+                <button
+                  key={hit.id}
+                  onClick={() => { handleSelectChannel(hit.channelId); setMsgSearchResults(null); }}
+                  className="w-full text-left p-1 rounded hover:bg-[#121b2f] text-[10px] text-slate-300 truncate block"
+                >
+                  [{hit.senderName}] {hit.body}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="flex-1 overflow-y-auto space-y-4 no-scrollbar">
             {loadingChannels ? (
               <div className="p-4 text-center text-xs text-slate-500">Loading SOC channels...</div>
@@ -492,6 +617,41 @@ export const CollaborationPage: React.FC = () => {
                     ))
                   )}
                 </div>
+
+                {/* Announcements & Department Channels */}
+                {(announcementChannels.length > 0 || departmentChannels.length > 0) && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] font-bold text-slate-400 uppercase px-1">
+                      <span className="flex items-center gap-1">
+                        <Megaphone className="w-3 h-3 text-purple-400" />
+                        Announcements &amp; Depts ({announcementChannels.length + departmentChannels.length})
+                      </span>
+                    </div>
+                    {[...announcementChannels, ...departmentChannels].map((ch) => (
+                      <button
+                        key={ch.id}
+                        onClick={() => handleSelectChannel(ch.id)}
+                        className={`w-full text-left p-2 rounded border transition-all ${
+                          activeChannelId === ch.id
+                            ? 'bg-[#121b2f] border-purple-500/80 text-white'
+                            : 'bg-[#070b14] border-[#16223b] text-slate-300 hover:bg-[#0e1626]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold truncate inline-flex items-center gap-1">
+                            {ch.channelType === 'ANNOUNCEMENT' ? <Megaphone className="w-3 h-3 text-purple-400" /> : <Building2 className="w-3 h-3 text-indigo-400" />}
+                            {getChannelDisplayName(ch)}
+                          </span>
+                          {ch.unreadCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[9px] font-bold">
+                              {ch.unreadCount}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Investigation War Rooms */}
                 <div className="space-y-1">
@@ -666,14 +826,58 @@ export const CollaborationPage: React.FC = () => {
                             </span>
                             {isSelf && <span className="text-emerald-400 font-bold">(You)</span>}
                           </div>
-                          <span className="text-slate-500">
-                            {msg.createdAt ? new Date(msg.createdAt).toLocaleString() : ''}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => setReplyToMsg(msg)}
+                              className="text-slate-400 hover:text-cyan-300 inline-flex items-center gap-0.5"
+                              title="Reply to message"
+                            >
+                              <Reply className="w-3 h-3" /> Reply
+                            </button>
+                            <span className="text-slate-500">
+                              {msg.createdAt ? new Date(msg.createdAt).toLocaleString() : ''}
+                            </span>
+                          </div>
                         </div>
+
+                        {msg.replyToMessageId && (
+                          <div className="px-2 py-1 rounded bg-[#0c1220] border-l-2 border-l-cyan-500 text-[10px] text-slate-400">
+                            Replying to thread message {msg.replyToMessageId}
+                          </div>
+                        )}
 
                         <div className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
                           {msg.body}
                         </div>
+
+                        {msg.mentions && msg.mentions.length > 0 && (
+                          <div className="text-[10px] text-cyan-300">
+                            Mentions: {msg.mentions.join(', ')}
+                          </div>
+                        )}
+
+                        {msg.attachment?.name && (
+                          <div className="p-2 rounded bg-[#0c1220] border border-[#1e2d47] flex items-center justify-between gap-2 text-[11px]">
+                            <div>
+                              <span className="font-bold text-slate-200">{msg.attachment.name}</span>{' '}
+                              <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                                msg.attachment.status === 'QUARANTINED'
+                                  ? 'bg-red-950 text-red-300 border border-red-800'
+                                  : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                              }`}>
+                                {msg.attachment.status}
+                              </span>
+                            </div>
+                            {msg.attachment.status !== 'QUARANTINED' && (
+                              <button
+                                onClick={() => handleDownloadAttachment(msg.id, msg.attachment!.name!)}
+                                className="px-2 py-0.5 rounded bg-[#121b2f] border border-[#1e2d47] text-cyan-300 inline-flex items-center gap-1"
+                              >
+                                <Download className="w-3 h-3" /> Download
+                              </button>
+                            )}
+                          </div>
+                        )}
 
                         {/* Rich Internal Shared Artifact Card */}
                         {isShared && msg.sharedArtifactType && (
@@ -927,7 +1131,26 @@ export const CollaborationPage: React.FC = () => {
               )}
 
               {/* Message Composer */}
+              {replyToMsg && (
+                <div className="px-3 pt-2 flex items-center justify-between text-[10px] text-cyan-300 bg-[#080d17] border-t border-[#182235]">
+                  <span className="truncate">Replying to {replyToMsg.senderName}: {replyToMsg.body.slice(0, 60)}</span>
+                  <button onClick={() => setReplyToMsg(null)} className="text-slate-400 hover:text-white">×</button>
+                </div>
+              )}
               <div className="p-3 border-t border-[#182235] flex items-end gap-2">
+                <label className="p-2 rounded border bg-[#121b2f] border-[#1e2d47] text-slate-300 hover:text-cyan-300 cursor-pointer" title="Upload sanitized file attachment">
+                  <Upload className={`w-4 h-4 ${uploadingAtt ? 'animate-pulse text-cyan-400' : ''}`} />
+                  <input
+                    type="file"
+                    className="hidden"
+                    disabled={USE_MOCK_API || uploadingAtt}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleUploadAttachment(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
                 <button
                   onClick={() => setAttachOpen((v) => !v)}
                   disabled={USE_MOCK_API}
@@ -1017,11 +1240,13 @@ export const CollaborationPage: React.FC = () => {
               <label className="text-[10px] text-slate-400 block mb-1">Channel Type</label>
               <select
                 value={newTeamType}
-                onChange={(e) => setNewTeamType(e.target.value as 'TEAM' | 'INVESTIGATION')}
+                onChange={(e) => setNewTeamType(e.target.value as any)}
                 className="w-full bg-[#060a12] border border-[#1e2d47] rounded p-2 text-slate-100"
               >
                 <option value="TEAM">Team Channel</option>
                 <option value="INVESTIGATION">Investigation War Room</option>
+                <option value="DEPARTMENT">Department Channel</option>
+                <option value="ANNOUNCEMENT">Announcement Broadcast</option>
               </select>
             </div>
             <div>
@@ -1037,6 +1262,19 @@ export const CollaborationPage: React.FC = () => {
               />
             </div>
           </div>
+
+          {newTeamType === 'DEPARTMENT' && (
+            <div>
+              <label className="text-[10px] text-slate-400 block mb-1">Department Name</label>
+              <input
+                type="text"
+                value={newTeamDepartment}
+                onChange={(e) => setNewTeamDepartment(e.target.value)}
+                placeholder="e.g. Incident Response"
+                className="w-full bg-[#060a12] border border-[#1e2d47] rounded p-2 text-slate-100"
+              />
+            </div>
+          )}
 
           {newTeamType === 'INVESTIGATION' && (
             <div>
@@ -1096,7 +1334,7 @@ export const CollaborationPage: React.FC = () => {
             </button>
             <button
               onClick={handleCreateTeamOrWarRoom}
-              disabled={creatingChannel || (newTeamType === 'TEAM' && !newTeamName.trim())}
+              disabled={creatingChannel || ((newTeamType === 'TEAM' || newTeamType === 'DEPARTMENT') && !newTeamName.trim())}
               className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold disabled:opacity-50"
             >
               {creatingChannel ? 'Creating...' : 'Create Channel'}

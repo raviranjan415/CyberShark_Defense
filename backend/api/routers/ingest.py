@@ -88,6 +88,7 @@ def _authenticate_ingest_caller(
         else:
             from fastapi.security import HTTPAuthorizationCredentials
             user = get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db)
+            require_permission("MANAGE_CONNECTORS")(user)
             return getattr(user, "org_id", "ORG-CYBERSHARK") or "ORG-CYBERSHARK"
 
     if not raw_key:
@@ -162,6 +163,7 @@ def ingest_canonical_events(
     upload_batch_id: Optional[str] = None,
     target_index_prefix: str = "cybershark-logs",
     db: Optional[Session] = None,
+    strict_forwarder: bool = False,
 ) -> Dict[str, Any]:
     """
     Canonical SIEM ingestion pipeline shared by Upload, Syslog, HEC, Connectors, and Forwarders:
@@ -187,6 +189,8 @@ def ingest_canonical_events(
     dlq_docs: List[Dict[str, Any]] = []
     rejected_count = 0
     duplicate_count = 0
+    duplicate_ids = []
+    rejected_ids = []
     errors: List[str] = []
 
     for raw_ev in raw_events:
@@ -208,23 +212,34 @@ def ingest_canonical_events(
             asset_criticality_map=asset_crit_map,
         )
 
+        if strict_forwarder and isinstance(raw_ev, dict):
+            doc["sourceEventId"] = raw_ev.get("sourceEventId")
+            doc["deliveryDigest"] = raw_ev.get("deliveryDigest")
+            doc["telemetryKind"] = raw_ev.get("telemetryKind")
+            doc["journalUnit"] = raw_ev.get("journalUnit")
+            doc["logPath"] = raw_ev.get("logPath")
+            doc["collectorSourceType"] = doc.get("source_type")
+            doc["source_type"] = doc["sourceType"] = "ENDPOINT_FORWARDER"
+            doc["agent_id"] = doc["forwarderId"] = default_agent_id
         if not doc.get("parsed_ok"):
             reason = doc.get("parse_error") or "Invalid schema or parse error"
             dlq_rec = event_store.quarantine_event(raw_ev, reason, org_id=org_id, dlq_id=doc["event_id"])
             dlq_docs.append({**doc, **dlq_rec})
             rejected_count += 1
+            rejected_ids.append(doc["event_id"])
             errors.append(reason)
             continue
 
         ev_id = doc.get("event_id")
         if ev_id and (
             event_store.get_event_by_id(str(ev_id)) is not None
-            or redis_service.is_duplicate_event(org_id, str(ev_id))
+            or (not strict_forwarder and redis_service.is_duplicate_event(org_id, str(ev_id)))
         ):
             duplicate_count += 1
+            duplicate_ids.append(ev_id)
             continue
 
-        if settings.DEDUP_WINDOW_SECONDS > 0 and redis_service.is_duplicate_content_hash(
+        if not strict_forwarder and settings.DEDUP_WINDOW_SECONDS > 0 and redis_service.is_duplicate_content_hash(
             org_id, doc.get("dedup_hash", ""), ttl_seconds=settings.DEDUP_WINDOW_SECONDS
         ):
             doc["dedup_flagged"] = True
@@ -256,6 +271,8 @@ def ingest_canonical_events(
                     if op_err.get("_id"):
                         failed_ids.add(op_err["_id"])
                     errors.append(str(op_err.get("error", err)))
+                if strict_forwarder and (_indexed_ok + len(failed_ids) != len(accepted_docs)):
+                    raise RuntimeError("Indexer returned an incomplete item acknowledgement")
                 failed_count = len(failed_ids)
                 docs_to_store = [d for d in accepted_docs if d["event_id"] not in failed_ids]
             except Exception as exc:
@@ -267,11 +284,13 @@ def ingest_canonical_events(
         else:
             docs_to_store = accepted_docs
 
-        for doc in docs_to_store:
-            if settings.REDIS_ENABLED:
+        if settings.REDIS_ENABLED:
+            for doc in docs_to_store:
                 redis_service.publish_stream_event(redis_service.STREAM_EVENTS, doc)
-            saved = event_store.add_event(doc)
-            detection_engine.process_event(saved)
+        stored_docs = event_store.add_events_batch(docs_to_store) if len(docs_to_store) > 1 else [event_store.add_event(docs_to_store[0])]
+        for saved in stored_docs:
+            if not strict_forwarder:
+                detection_engine.process_event(saved)
             accepted_ids.append(saved["id"])
 
     return {
@@ -281,6 +300,8 @@ def ingest_canonical_events(
         "duplicate": duplicate_count,
         "failed": failed_count,
         "acceptedIds": accepted_ids,
+        "duplicateIds": duplicate_ids,
+        "rejectedIds": rejected_ids,
         "persistedDocs": docs_to_store,
         "errors": errors[:20],
     }

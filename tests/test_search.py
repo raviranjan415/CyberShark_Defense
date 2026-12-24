@@ -79,7 +79,7 @@ def test_event_aggregations_and_stats():
         "eventType": "sql injection attempt",
     })
 
-    stats = event_store.get_aggregations(time_window_hours=24)
+    stats = event_store.get_aggregations(time_window_hours=24, top_n=10000)
     assert "total_events" in stats
     assert stats["total_events"] >= 2
     assert "by_severity" in stats

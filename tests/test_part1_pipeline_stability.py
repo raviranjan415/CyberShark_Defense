@@ -269,4 +269,7 @@ def test_part1_forwarder_decoupled_heartbeat_sqlite_buffer_and_reconnect_flush(t
 
     srch = client.post("/api/v1/logs/search", headers=hdrs, json={"query": outage_ev_1["id"]})
     assert srch.status_code == 200
-    assert any(e["id"] == outage_ev_1["id"] for e in srch.json()["events"])
+    from backend.engine.forwarder_delivery import scoped_id
+    expected = scoped_id("ORG-CYBERSHARK", cfg.forwarder_id, outage_ev_1["id"])
+    assert any(e["id"] == expected and e["sourceEventId"] == outage_ev_1["id"]
+               and e["forwarderId"] == cfg.forwarder_id for e in srch.json()["events"])

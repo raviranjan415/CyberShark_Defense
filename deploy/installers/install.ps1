@@ -39,6 +39,9 @@ param(
     [string]$ExpectedSigner,
 
     [Parameter(Mandatory = $false)]
+    [string]$WheelhouseDir,
+
+    [Parameter(Mandatory = $false)]
     [switch]$SystemService,
 
     [Parameter(Mandatory = $false)]
@@ -49,6 +52,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
 # 1. Validate Windows OS & Architecture
@@ -283,7 +287,12 @@ try {
     $impCheck = Invoke-NativeSafe -FilePath $venvPython -ArgumentList @("-c", "import httpx, psutil, pydantic; print(f'httpx={httpx.__version__} psutil={psutil.__version__} pydantic={pydantic.__version__}')")
     if ($impCheck.ExitCode -ne 0) {
         Write-Stage "Installing pinned forwarder dependencies from requirements.txt into isolated venv..."
-        $pipInstall = Invoke-NativeSafe -FilePath $venvPython -ArgumentList @("-m", "pip", "install", "--no-input", "--disable-pip-version-check", "--timeout", "60", "-r", $reqFile)
+        $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check", "--timeout", "60")
+        if ($WheelhouseDir -and (Test-Path $WheelhouseDir)) {
+            $pipArgs += @("--no-index", "--find-links", $WheelhouseDir)
+        }
+        $pipArgs += @("-r", $reqFile)
+        $pipInstall = Invoke-NativeSafe -FilePath $venvPython -ArgumentList $pipArgs
         if ($pipInstall.ExitCode -ne 0) {
             throw "Dependency installation failed.`nPython: $venvPython ($($pyInfo.Version))`npip: $($pipCheck.Output)`nError: $($pipInstall.Output)`nRemediation: Verify internet/PyPI or internal wheelhouse connectivity and TLS certificates."
         }

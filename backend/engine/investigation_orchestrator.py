@@ -146,7 +146,7 @@ class EvidenceAwareInvestigationOrchestrator:
 
         return {
             "planId": f"PLAN-{uuid.uuid4().hex[:8].upper()}",
-            "generatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+            "generatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "orgId": org_id,
             "targetId": incident.id if incident else alert.id,
             "targetType": "INCIDENT" if incident else "ALERT",
@@ -289,7 +289,7 @@ class EvidenceAwareInvestigationOrchestrator:
             if incident:
                 timeline = json.loads(incident.timeline or "[]")
                 timeline.append({
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
                     "actor": f"InvestigationOrchestrator ({actor.name})",
                     "action": "AUTONOMOUS_INVESTIGATION_COMPLETED",
                     "details": f"Run {run_id}: {len(plan['availableEvidence'])} verified evidence items, {len(plan['missingEvidence'])} telemetry gaps identified, {len(ti_matches)} TI matches.",

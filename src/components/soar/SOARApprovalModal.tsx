@@ -212,7 +212,7 @@ export const SOARApprovalModal: React.FC<SOARApprovalModalProps> = ({
               <div>
                 Expected Rollback:{' '}
                 <span className="text-indigo-300">
-                  {dryRunPreview?.expectedRollback || action.expectedRollback || 'Reversible via SOAR Rollback gate'}
+                  {typeof dryRunPreview?.expectedRollback === 'object' ? JSON.stringify(dryRunPreview.expectedRollback) : dryRunPreview?.expectedRollback || action.expectedRollback || 'Check the endpoint rollback plan'}
                 </span>
               </div>
               {dryRunPreview && (
@@ -242,12 +242,12 @@ export const SOARApprovalModal: React.FC<SOARApprovalModalProps> = ({
           </div>
         </div>
 
-        {/* Post-Execution Audit Verification Status */}
+        {action.approvalStatus === 'DISPATCH_FAILED' && <p role="alert" className="p-3 text-rose-300">Dispatch failed or unconfirmed. Check endpoint state before retrying.</p>}
         {isExecuted && (
           <div className="bg-emerald-950/30 border border-emerald-800/80 rounded-lg p-3.5 space-y-2">
             <div className="flex items-center gap-2 text-emerald-300 font-semibold">
               <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-              <span>Response Action Executed & Verified ({action.approvalStatus})</span>
+              <span>Action recorded · Verify endpoint state ({action.approvalStatus})</span>
             </div>
             {action.engine_connected === false && (
               <div className="p-2 bg-amber-950/60 border border-amber-800/80 rounded font-mono text-[11px] text-amber-200 flex items-center gap-2">
@@ -299,7 +299,7 @@ export const SOARApprovalModal: React.FC<SOARApprovalModalProps> = ({
         )}
 
         {/* Action Buttons */}
-        {!isExecuted && !isRejected && !isRolledBack && (
+        {action.approvalStatus === 'PENDING_APPROVAL' && (
           <div className="border-t border-[#182235] pt-4 flex flex-wrap items-center justify-between gap-3">
             {!canApprove ? (
               <div className="flex items-center gap-1.5 text-amber-400 text-[11px]">

@@ -1,5 +1,7 @@
+import CollectionHealth from './CollectionHealth';
 import React, { useState, useEffect } from 'react';
 import { apiClient } from '../../services/api/client';
+import { useAuthStore } from '../../store/authStore';
 import {
   engineApi,
   EngineOverviewResponse,
@@ -50,6 +52,43 @@ const STATUS_BADGE_STYLES: Record<string, string> = {
 };
 
 export const ForwardersManagementPage: React.FC = () => {
+  const [rotated,setRotated] = useState<{id:string; secret:string} | null>(null);
+  useEffect(()=>{
+    if (!rotated) return;
+    const timer=window.setTimeout(()=>setRotated(null),90000);
+    return ()=>window.clearTimeout(timer);
+  },[rotated]);
+  const { hasPermission } = useAuthStore();
+  const [diagnosticId,setDiagnosticId] = useState('');
+  const [reconcileData, setReconcileData] = useState<any | null>(null);
+  const [reconcileError, setReconcileError] = useState('');
+  useEffect(() => {
+    if (!diagnosticId) {
+      setReconcileData(null);
+      setReconcileError('');
+      return;
+    }
+    let cancelled = false;
+    engineApi
+      .reconcileForwarder(diagnosticId)
+      .then((res) => {
+        if (!cancelled) {
+          setReconcileData(res);
+          setReconcileError('');
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setReconcileData(null);
+          setReconcileError(String(err?.response?.data?.detail || err?.message || 'Reconciliation unavailable'));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [diagnosticId]);
+  const [quarantine,setQuarantine] = useState<any[] | null>(null);
+  const [quarantineError,setQuarantineError] = useState('');
   const [forwarders, setForwarders] = useState<any[]>([]);
   const [summary, setSummary] = useState<ForwarderSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -119,8 +158,8 @@ export const ForwardersManagementPage: React.FC = () => {
     }
   };
 
-  const fetchForwarders = async () => {
-    setLoading(true);
+  const fetchForwarders = async (silent: boolean | React.MouseEvent = false) => {
+    if(silent!==true) setLoading(true);
     try {
       const [listRes, summaryRes] = await Promise.all([
         apiClient.get('/forwarders'),
@@ -140,6 +179,8 @@ export const ForwardersManagementPage: React.FC = () => {
 
   useEffect(() => {
     fetchForwarders();
+    const timer=window.setInterval(()=>{if(!document.hidden) fetchForwarders(true);},30000);
+    return ()=>window.clearInterval(timer);
   }, []);
 
   const handleEngineRestart = async (agentId: string) => {
@@ -229,10 +270,23 @@ export const ForwardersManagementPage: React.FC = () => {
     }
   };
 
+  const handlePause = async (id: string, paused: boolean) => {
+    const action=paused?'Resume':'Suspend';
+    if (!window.confirm(action+' log delivery for '+id+'? Existing records will be preserved.')) return;
+    try {
+      await apiClient.post('/forwarders/'+id+(paused?'/unsuspend':'/suspend'));
+      setActionMsg(paused?'Access restored. Waiting for the next heartbeat.':'Delivery suspended. Existing records retained.');
+      await fetchForwarders();
+    } catch {
+      setActionMsg('Could not change delivery status for '+id+'. Refresh to check current access.');
+    }
+  };
+
   const handleRotateToken = async (fwdId: string) => {
+    if (!window.confirm('Rotate credentials for '+fwdId+'? The existing credential will stop working immediately. Be ready to update the device.')) return;
     try {
       const res = await apiClient.post(`/forwarders/${fwdId}/rotate-token`);
-      setActionMsg(`Rotated token for ${fwdId}. New secret prefix: ${String(res.data?.secretToken || '').slice(0, 14)}...`);
+      setRotated({id:fwdId,secret:res.data.secretToken});
       await fetchForwarders();
     } catch (e) {
       setActionMsg(`Failed to rotate token for ${fwdId}`);
@@ -252,6 +306,68 @@ export const ForwardersManagementPage: React.FC = () => {
 
   return (
     <div className="p-4 space-y-3 max-w-[1700px] mx-auto text-slate-200 font-mono text-xs">
+      {rotated && <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <section role="dialog" aria-modal="true" className="max-w-lg rounded-lg p-5 bg-[#0c1422] border border-slate-700 space-y-4">
+          <h2 className="font-bold">New device credential · {rotated.id}</h2>
+          <p>Save this credential securely. This window closes in 90 seconds. Stop the agent, replace secret_token in its protected forwarder_state.json and restart it.</p>
+          <input readOnly aria-label="New device secret" className="p-2 w-full bg-slate-900" value={rotated.secret} onFocus={e=>e.target.select()}/>
+          <button className="text-cyan-300" onClick={()=>setRotated(null)}>Close and clear</button>
+        </section></div>}
+      {diagnosticId && (() => {
+        const f = forwarders.find(x=>x.id===diagnosticId);
+        if (!f) return null;
+        return <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <section className="bg-[#0c1422] border border-slate-700 rounded-xl p-5 w-full max-w-3xl max-h-[85vh] overflow-auto space-y-4">
+            <div className="flex justify-between items-center"><h2 className="text-lg font-bold">{f.hostname} · Source diagnostics</h2><button className="text-cyan-300" onClick={()=>setDiagnosticId('')}>Close</button></div>
+            <p>Server-confirmed {f.eventsDelivered ?? 0} · queued {f.pendingEvents ?? 0} · failure/quarantine {f.eventsFailed ?? 0}</p>
+            <h3 className="font-bold text-slate-300">Sources observed since agent start</h3>
+            {Object.entries(f.collectorStatus?.sourceStats || {}).map(([name,stat]:[string,any]) => <div key={name} className="flex justify-between border-b border-slate-800 py-2 gap-2"><span>{name}</span><span>{stat.count} collected · {stat.last ? new Date(stat.last).toLocaleString() : '—'}</span></div>)}
+            {!Object.keys(f.collectorStatus?.sourceStats || {}).length && <p className="text-amber-300">No source events reported yet. Verify collector access and source configuration.</p>}
+            <details><summary className="cursor-pointer text-cyan-300">Detailed collector health</summary><pre className="whitespace-pre-wrap break-all text-slate-400 max-h-64 overflow-auto">{JSON.stringify(f.collectorStatus || {},null,2)}</pre></details>
+            {hasPermission('MANAGE_FORWARDERS') && hasPermission('VIEW_EVENTS') && <button className="rounded border border-cyan-800 px-3 py-2 text-cyan-200" onClick={async()=>{
+              try {setQuarantineError(''); setQuarantine((await apiClient.get('/forwarders/'+diagnosticId+'/delivery-quarantine')).data)}
+              catch {setQuarantineError('Could not load quarantine. Check access and server.')}
+            }}>Load durable quarantine</button>}
+            {quarantineError && <p className="text-amber-300">{quarantineError}</p>}
+            {quarantine && <div className="space-y-2">{quarantine.length===0 && <p>No quarantined v2 events.</p>}{quarantine.map(r=><details key={r.eventId} className="border border-slate-800 rounded p-2"><summary className="cursor-pointer">{r.sourceId} · {r.reason}</summary><pre className="whitespace-pre-wrap break-all max-h-48 overflow-auto">{JSON.stringify(r.payload,null,2)}</pre></details>)}</div>}
+            <div className="border-t border-slate-800 pt-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-slate-200">Pipeline Timestamps &amp; Counter Reconciliation</h3>
+                {reconcileData?.healthState && (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-950 border border-cyan-800 text-cyan-300">
+                    State: {reconcileData.healthState}
+                  </span>
+                )}
+              </div>
+              {reconcileError && <p className="text-amber-300 text-[11px]">{reconcileError}</p>}
+              {reconcileData && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                    {Object.entries(reconcileData.timestamps || {}).map(([k, v]) => (
+                      <div key={k} className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                        <span className="text-slate-500 block truncate">{k}</span>
+                        <span className="text-slate-200 font-bold">
+                          {v ? new Date(String(v)).toLocaleString() : 'Never'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-[10px]">
+                    {Object.entries(reconcileData.counters || {}).map(([ck, cv]) => (
+                      <div key={ck} className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                        <span className="text-slate-500 block truncate">{ck}</span>
+                        <span className={`font-bold ${ck === 'missingEvents' && Number(cv) > 0 ? 'text-red-400' : 'text-emerald-300'}`}>
+                          {String(cv ?? 0)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      })()}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#182235] pb-3">
         <div>
@@ -265,7 +381,7 @@ export const ForwardersManagementPage: React.FC = () => {
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Monitor genuine enrolled endpoint forwarders, 8-state lifecycle health, buffer queues, and credential revocation.
+            Check log coverage, delivery queues and device access.
           </p>
         </div>
 
@@ -306,7 +422,7 @@ export const ForwardersManagementPage: React.FC = () => {
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
             <span>
-              <strong>CyberShark Engine Offline:</strong> {engineOverview.engine_error || 'Live agent control plane unreachable'}. Gateway-enrolled forwarders remain accessible below.
+              <strong>External engine offline.</strong> {engineOverview.engine_error?.includes('not configured') ? 'Configure the optional integration to manage external agents.' : engineOverview.engine_error} The gateway can still receive logs.
             </span>
           </div>
           <button onClick={() => fetchEngineOverview()} className="underline text-amber-300 hover:text-white shrink-0">
@@ -339,11 +455,11 @@ export const ForwardersManagementPage: React.FC = () => {
         </div>
         <div className="bg-[#0c1220] border border-[#1e2d47] p-3 rounded-lg">
           <span className="text-[10px] text-slate-500 block">CONNECTED DEVICES</span>
-          <span className="text-2xl font-bold text-emerald-400 mt-1 block">
+          <span className="text-2xl font-bold text-cyan-300 mt-1 block">
             {summary?.connectedDevices ?? 0}
           </span>
           <span className="text-[10px] text-slate-500 mt-0.5 block">
-            Telemetry-Active: {summary?.telemetryActiveDevices ?? 0}
+            Recent delivery incl. snapshots · {summary?.telemetryActiveDevices ?? 0}
           </span>
         </div>
         <div className="bg-[#0c1220] border border-[#1e2d47] p-3 rounded-lg">
@@ -366,6 +482,7 @@ export const ForwardersManagementPage: React.FC = () => {
         </div>
       </div>
 
+      {hasPermission('MANAGE_FORWARDERS') && <CollectionHealth />}
       {/* Fleet Table */}
       <div className="bg-[#0c1220] border border-[#182235] rounded-lg overflow-hidden">
         <div className="p-3 border-b border-[#182235] flex items-center justify-between">
@@ -405,6 +522,7 @@ export const ForwardersManagementPage: React.FC = () => {
                       <td className="py-2.5 px-3">
                         <div className="font-bold text-slate-200">{f.hostname}</div>
                         <div className="text-[10px] text-cyan-400">{f.id}</div>
+                        <button className="text-[11px] text-cyan-300 underline" onClick={()=>{setDiagnosticId(f.id);setQuarantine(null);setQuarantineError('')}}>Source diagnostics</button>
                       </td>
                       <td className="py-2.5 px-3 text-slate-300">{f.osType}</td>
                       <td className="py-2.5 px-3 text-slate-400">{f.ipAddress}</td>
@@ -442,7 +560,7 @@ export const ForwardersManagementPage: React.FC = () => {
                         {f.lastHeartbeat ? new Date(f.lastHeartbeat).toLocaleString() : 'Never'}
                       </td>
                       <td className="py-2.5 px-3 text-right">
-                        {!isRevoked ? (
+                        {!f.id.startsWith('FWD-') ? <span>External agent</span> : !isRevoked ? (
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               onClick={() => handleTestConnection(f.id)}
@@ -453,12 +571,17 @@ export const ForwardersManagementPage: React.FC = () => {
                               <span>Test</span>
                             </button>
                             <button
+                              disabled={statusStr==='SUSPENDED'}
                               onClick={() => handleRotateToken(f.id)}
                               title="Rotate secret token"
                               className="px-2 py-1 bg-[#121b2f] hover:bg-[#1a2742] border border-[#1e2d47] rounded text-slate-300 transition-colors inline-flex items-center gap-1"
                             >
                               <KeyRound className="w-3 h-3 text-amber-400" />
                               <span>Rotate</span>
+                            </button>
+                            <button className="px-2 py-1 rounded border border-slate-700 text-cyan-200"
+                              onClick={()=>handlePause(f.id,statusStr==='SUSPENDED')}>
+                              {statusStr==='SUSPENDED'?'Resume':'Suspend'}
                             </button>
                             <button
                               onClick={() => handleRevoke(f.id)}
@@ -917,7 +1040,7 @@ export const ForwardersManagementPage: React.FC = () => {
               </div>
               <div>
                 <span className="text-[10px] text-slate-500 block">VERSION</span>
-                <span className="text-cyan-300">v{enrollData.version || '2.0.0'}</span>
+                <span className="text-cyan-300">v{enrollData.version || '2.2.0'}</span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-500 block">TOKEN EXPIRY</span>

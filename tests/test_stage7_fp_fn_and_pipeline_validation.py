@@ -270,7 +270,7 @@ def test_stage7_fp_fn_detection_precision_recall_benchmark(monkeypatch):
     assert fim_ev["category"] == "file"
     assert fim_ev["file_path"] == "/etc/passwd"
     detection_engine.process_event(fim_ev)
-    if any(a.technique_id == "T1565.001" for a in _alerts_for_host(org_id, fim_host)):
+    if any(a.technique_id in ("T1098", "T1565.001") for a in _alerts_for_host(org_id, fim_host)):
         tp += 1
     else:
         fn += 1

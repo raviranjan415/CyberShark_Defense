@@ -495,7 +495,7 @@ def test_workflow_b_multi_tier_analyst_escalation(l1_token, l2_token, l3_token):
 # ==============================================================================
 # WORKFLOW C: AUTONOMOUS SOAR WITH 12-STEP EVIDENCE-BEFORE-ACTION
 # ==============================================================================
-def test_workflow_c_autonomous_soar_evidence_before_action(l3_token, l1_token):
+def test_workflow_c_autonomous_soar_evidence_before_action(mock_accepted_response, l3_token, l1_token):
     headers_l3 = {"Authorization": f"Bearer {l3_token}"}
     headers_l1 = {"Authorization": f"Bearer {l1_token}"}
 

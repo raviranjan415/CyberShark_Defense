@@ -72,7 +72,7 @@ apiClient.interceptors.request.use(
       config.headers.Authorization = `Bearer ${token}`;
     }
     const tenantId = sessionStorage.getItem('cybershark_tenant_id');
-    if (tenantId && config.headers) {
+    if (tenantId && config.headers && /^\/users(?:\/|$)/.test(config.url || '')) {
       config.headers['X-Tenant-ID'] = tenantId;
     }
     return config;

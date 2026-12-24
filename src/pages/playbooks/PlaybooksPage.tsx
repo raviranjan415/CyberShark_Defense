@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { soarApi, SoarDryRunPreview } from '../../services/api/soar';
 import { incidentsApi } from '../../services/api/incidents';
+import { useAuthStore } from '../../store/authStore';
+import { SoarPlaybookDesignerPanel } from '../../components/phase2/SoarPlaybookDesignerPanel';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner } from '../../components/ui/LoadingStates';
 import { BookOpen, PlayCircle, RotateCcw, CheckCircle2, ChevronDown, ChevronUp, Terminal, Zap } from 'lucide-react';
@@ -17,6 +19,7 @@ const SUPPORTED_ACTIVE_RESPONSES = [
 
 export const PlaybooksPage: React.FC = () => {
   const queryClient = useQueryClient();
+  const { hasPermission } = useAuthStore();
   const [expandedId, setExpandedId] = useState<string | null>('PB-002');
   const [actionType, setActionType] = useState<string>('BLOCK_IP');
   const [targetEntity, setTargetEntity] = useState<string>('198.51.100.24');
@@ -226,6 +229,12 @@ export const PlaybooksPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Phase 2 SOAR Emergency Kill-Switch, Visual DAG Designer & Outcome Verifier */}
+      <SoarPlaybookDesignerPanel
+        canApprove={hasPermission('SOAR_APPROVE_ACTION')}
+        canManagePolicies={hasPermission('MANAGE_POLICIES')}
+      />
 
       {/* Playbooks List */}
       <div className="space-y-3">

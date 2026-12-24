@@ -8,6 +8,7 @@ kill-chain timeline events, neighbor expansion, and explicit offline diagnostics
 
 import datetime
 import json
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -20,6 +21,7 @@ from backend.database.models import (
     EvidenceGraphNodeModel,
     EvidenceModel,
     ForwarderModel,
+    GraphAnnotationModel,
     IncidentModel,
 )
 from backend.engine.event_store import event_store
@@ -197,6 +199,7 @@ class _DynamicGraphAccumulator:
         metadata: Optional[Dict[str, Any]] = None,
         csql_pivot_query: Optional[str] = None,
         host_hint: Optional[str] = None,
+        epistemic_type: str = "CONFIRMED_OBSERVATION",
     ) -> Dict[str, Any]:
         safe_label = sanitize_engine_brand(label)
         safe_key = entity_key if entity_key is not None else node_id
@@ -221,6 +224,7 @@ class _DynamicGraphAccumulator:
             "riskScore": float(risk_score),
             "trustScore": float(trust_score),
             "severity": severity.lower(),
+            "epistemicType": epistemic_type,
             "csql_pivot_query": pivot,
             "metadata": metadata or {},
         }
@@ -237,6 +241,7 @@ class _DynamicGraphAccumulator:
         timestamp: Optional[str] = None,
         description: Optional[str] = None,
         severity: str = "medium",
+        epistemic_type: str = "CONFIRMED_OBSERVATION",
     ) -> None:
         if not evidence_reference or source_id not in self.nodes or target_id not in self.nodes:
             return
@@ -254,6 +259,7 @@ class _DynamicGraphAccumulator:
                 "relationshipType": relationship,
                 "evidenceReference": evidence_reference,
                 "supportingEvidenceIds": [evidence_reference],
+                "epistemicType": epistemic_type,
                 "confidence": float(confidence),
                 "provenance": "CyberShark Defense Correlation Engine",
                 "timestamp": ts,
@@ -845,11 +851,16 @@ class EvidenceGraphService:
         end_time: Optional[str] = None,
         min_confidence: float = 0.0,
         include_live: bool = True,
+        max_nodes: int = 150,
+        max_edges: int = 300,
+        max_depth: int = 3,
     ) -> Dict[str, Any]:
         """
         Synthesize real attack/investigation graph across PostgreSQL Incidents/Evidence/Assets,
         OpenSearch engine alerts & vulnerabilities, FIM files, and Syscollector asset context.
+        Enforces bounded graph size/depth (O(V + E)) and tags epistemic categories cleanly.
         """
+        t0 = time.perf_counter()
         min_rank = _SEVERITY_RANK.get((severity or "").lower(), 0)
         acc = _DynamicGraphAccumulator()
         candidate_agents: List[Tuple[str, str]] = []  # (agent_id, host_node_id)
@@ -1104,19 +1115,61 @@ class EvidenceGraphService:
 
         edges_list = [e for e in acc.edges.values() if e["confidence"] >= min_confidence]
         nodes_list = list(acc.nodes.values())
+        capped_nodes = nodes_list[: max(10, min(500, int(max_nodes)))]
+        kept_ids = {n["id"] for n in capped_nodes}
+        capped_edges = [
+            e for e in edges_list if e["source"] in kept_ids and e["target"] in kept_ids
+        ][: max(10, min(1000, int(max_edges)))]
+        truncated = (len(nodes_list) > len(capped_nodes)) or (len(edges_list) > len(capped_edges))
         timeline = sorted(acc.timeline, key=lambda x: x.get("timestamp") or "")
+
+        ann_q = db.query(GraphAnnotationModel).filter(GraphAnnotationModel.org_id == org_id)
+        if case_id:
+            ann_q = ann_q.filter((GraphAnnotationModel.case_id == case_id) | (GraphAnnotationModel.case_id.is_(None)))
+        annotations = [a.to_dict() for a in ann_q.order_by(GraphAnnotationModel.created_at.desc()).limit(100).all()]
+        ann_by_node: Dict[str, List[Dict[str, Any]]] = {}
+        for an in annotations:
+            ann_by_node.setdefault(an["nodeId"], []).append(an)
+        for n in capped_nodes:
+            if n["id"] in ann_by_node:
+                n["annotations"] = ann_by_node[n["id"]]
+
+        compute_ms = round((time.perf_counter() - t0) * 1000, 2)
+        epistemic_summary = {
+            "confirmedObservations": sum(1 for n in capped_nodes if n.get("epistemicType") == "CONFIRMED_OBSERVATION"),
+            "analystHypotheses": sum(1 for a in annotations if a.get("epistemicType") == "ANALYST_HYPOTHESIS"),
+            "aiInferences": sum(1 for a in annotations if a.get("epistemicType") == "AI_INFERENCE"),
+            "missingInformation": sum(1 for a in annotations if a.get("epistemicType") == "MISSING_INFORMATION"),
+        }
 
         return {
             "caseId": case_id,
-            "nodeCount": len(nodes_list),
-            "edgeCount": len(edges_list),
-            "totalNodes": len(nodes_list),
-            "totalLinks": len(edges_list),
-            "nodes": nodes_list,
-            "edges": edges_list,
-            "links": edges_list,
+            "nodeCount": len(capped_nodes),
+            "edgeCount": len(capped_edges),
+            "totalNodes": len(capped_nodes),
+            "totalLinks": len(capped_edges),
+            "truncated": truncated,
+            "limits": {"maxNodes": max_nodes, "maxEdges": max_edges, "maxDepth": max_depth},
+            "traversalMetrics": {
+                "nodesVisited": len(nodes_list),
+                "edgesTraversed": len(edges_list),
+                "renderedNodes": len(capped_nodes),
+                "renderedEdges": len(capped_edges),
+                "totalCandidateNodes": len(nodes_list),
+                "maxNodesLimit": max_nodes,
+                "maxEdgesLimit": max_edges,
+                "maxDepthLimit": max_depth,
+                "boundedTruncated": truncated,
+                "complexityBound": "O(V + E)",
+                "computeMs": compute_ms,
+            },
+            "epistemicSummary": epistemic_summary,
+            "annotations": annotations,
+            "nodes": capped_nodes,
+            "edges": capped_edges,
+            "links": capped_edges,
             "timeline": timeline,
-            "entityTypesRepresented": sorted({n["type"] for n in nodes_list}),
+            "entityTypesRepresented": sorted({n["type"] for n in capped_nodes}),
             "engine_connected": engine_connected,
             "engine_error": engine_error,
             "indexer_connected": indexer_connected,

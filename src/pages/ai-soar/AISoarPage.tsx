@@ -58,7 +58,7 @@ export const AISoarPage: React.FC = () => {
   const pendingActions = actions.filter((a) => a.approvalStatus === 'PENDING_APPROVAL');
   const executedActions = actions.filter(
     (a) =>
-      a.approvalStatus === 'APPROVED' ||
+      a.approvalStatus === 'DISPATCH_FAILED' || a.approvalStatus === 'APPROVED' ||
       a.approvalStatus === 'VERIFIED' ||
       a.approvalStatus === 'EXECUTED' ||
       a.approvalStatus === 'ROLLED_BACK'
@@ -369,7 +369,7 @@ export const AISoarPage: React.FC = () => {
       {/* Executed & Verified History */}
       <div className="space-y-3 pt-2">
         <h2 className="text-xs font-semibold text-slate-300 uppercase tracking-wider font-mono">
-          RECENT EXECUTED ACTIONS & AUDIT VERIFICATION
+          RECENT RESPONSE OUTCOMES
         </h2>
 
         <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg divide-y divide-[#182235]">

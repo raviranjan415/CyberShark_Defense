@@ -37,12 +37,27 @@ export const connectorsApi = {
     return response.data;
   },
 
-  async getDashboardMetrics(): Promise<DashboardMetrics> {
+  async getCatalog(): Promise<{ adapters: Array<{ id: string; type: string; name: string; category: string; protocol: string; parser: string; requiresCredentials: boolean; native: boolean; availability: string; statusDetail: string; description: string }>; totalAdapters: number }> {
+    const response = await apiClient.get('/connectors/catalog');
+    return response.data;
+  },
+
+  async getConnectorHealth(connId: string): Promise<any> {
+    const response = await apiClient.get(`/connectors/${encodeURIComponent(connId)}/health`);
+    return response.data;
+  },
+
+  async getDashboardMetrics(): Promise<DashboardMetrics & { socPerformance?: Record<string, any> }> {
     if (USE_MOCK_API) {
       await new Promise((r) => setTimeout(r, 150));
       return { ...mockStateStore.metrics };
     }
-    const response = await apiClient.get<DashboardMetrics>('/dashboard/metrics');
+    const response = await apiClient.get<DashboardMetrics & { socPerformance?: Record<string, any> }>('/dashboard/metrics');
+    return response.data;
+  },
+
+  async getSocPerformance(): Promise<Record<string, any>> {
+    const response = await apiClient.get('/dashboard/soc-performance');
     return response.data;
   },
 

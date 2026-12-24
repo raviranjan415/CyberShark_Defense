@@ -1,0 +1,282 @@
+{
+  "generatedAt": "2026-12-24T18:53:22.794708Z",
+  "host": {
+    "cpuLogical": 12,
+    "ramTotalGb": 15.31,
+    "python": "3.13.17"
+  },
+  "complexityScaling": {
+    "1000": {
+      "events": 1000,
+      "ingestSeconds": 0.0324,
+      "ingestEps": 30871.8,
+      "queryAvgMs": 0.0084,
+      "queryP95Ms": 0.012,
+      "rssBeforeMb": 95.51,
+      "rssAfterMb": 98.56,
+      "rssDeltaMb": 3.05,
+      "csqlParse100QueriesMs": 5.549
+    },
+    "10000": {
+      "events": 10000,
+      "ingestSeconds": 0.2977,
+      "ingestEps": 33586.2,
+      "queryAvgMs": 0.0559,
+      "queryP95Ms": 0.096,
+      "rssBeforeMb": 101.87,
+      "rssAfterMb": 130.46,
+      "rssDeltaMb": 28.59,
+      "csqlParse100QueriesMs": 5.479
+    },
+    "100000": {
+      "events": 100000,
+      "ingestSeconds": 3.5187,
+      "ingestEps": 28419.6,
+      "queryAvgMs": 1.2468,
+      "queryP95Ms": 2.331,
+      "rssBeforeMb": 154.48,
+      "rssAfterMb": 375.06,
+      "rssDeltaMb": 220.59,
+      "csqlParse100QueriesMs": 5.474
+    },
+    "1000000_rolling_bounded": {
+      "totalProcessedEvents": 1000000,
+      "activeRingCapacity": 20000,
+      "activeEventsAfter": 20000,
+      "hostIndexBuckets": 100,
+      "elapsedSeconds": 56.34,
+      "sustainedBatchEps": 17750.9,
+      "rssStartMb": 210.74,
+      "rssSamplesMb": [
+        249.06,
+        250.65,
+        251.8
+      ],
+      "rssNetGrowthMb": 41.06
+    }
+  },
+  "loadAndEps": {
+    "stages": {
+      "1": {
+        "concurrentUsers": 1,
+        "totalRequests": 4,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "rps": 12.67,
+        "avgMs": 75.19,
+        "p50Ms": 38.734,
+        "p95Ms": 189.251,
+        "p99Ms": 206.806,
+        "serverRssBeforeMb": 4.05,
+        "serverRssAfterMb": 4.05,
+        "serverCpuUserDeltaSec": 0.0
+      },
+      "10": {
+        "concurrentUsers": 10,
+        "totalRequests": 40,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "rps": 19.79,
+        "avgMs": 490.32,
+        "p50Ms": 452.96,
+        "p95Ms": 1043.925,
+        "p99Ms": 1132.721,
+        "serverRssBeforeMb": 4.05,
+        "serverRssAfterMb": 4.05,
+        "serverCpuUserDeltaSec": 0.0
+      },
+      "50": {
+        "concurrentUsers": 50,
+        "totalRequests": 200,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "rps": 21.35,
+        "avgMs": 2190.1,
+        "p50Ms": 2053.955,
+        "p95Ms": 4938.591,
+        "p99Ms": 5194.426,
+        "serverRssBeforeMb": 4.05,
+        "serverRssAfterMb": 4.05,
+        "serverCpuUserDeltaSec": 0.0
+      },
+      "100": {
+        "concurrentUsers": 100,
+        "totalRequests": 400,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "rps": 21.15,
+        "avgMs": 2547.83,
+        "p50Ms": 2502.748,
+        "p95Ms": 4884.047,
+        "p99Ms": 5399.274,
+        "serverRssBeforeMb": 4.05,
+        "serverRssAfterMb": 4.04,
+        "serverCpuUserDeltaSec": 0.0
+      },
+      "250": {
+        "concurrentUsers": 250,
+        "totalRequests": 1000,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "rps": 21.53,
+        "avgMs": 2851.9,
+        "p50Ms": 2701.483,
+        "p95Ms": 4692.593,
+        "p99Ms": 5089.019,
+        "serverRssBeforeMb": 4.04,
+        "serverRssAfterMb": 4.04,
+        "serverCpuUserDeltaSec": 0.0
+      }
+    },
+    "epsTests": {
+      "10_eps": {
+        "targetCount": 10,
+        "persistedCount": 10,
+        "eventLoss": 0,
+        "totalElapsedMs": 53.0,
+        "achievedEps": 188.7,
+        "ingestLatencyAvgMs": 41.12,
+        "ingestToSearchMs": 11.64,
+        "rawPayloadBytes": 2812,
+        "gzipWireBytes": 460,
+        "compressionRatio": 0.1636
+      },
+      "100_eps": {
+        "targetCount": 100,
+        "persistedCount": 100,
+        "eventLoss": 0,
+        "totalElapsedMs": 99.25,
+        "achievedEps": 1007.5,
+        "ingestLatencyAvgMs": 90.3,
+        "ingestToSearchMs": 8.32,
+        "rawPayloadBytes": 28033,
+        "gzipWireBytes": 2015,
+        "compressionRatio": 0.0719
+      },
+      "500_eps": {
+        "targetCount": 500,
+        "persistedCount": 500,
+        "eventLoss": 0,
+        "totalElapsedMs": 440.66,
+        "achievedEps": 1134.7,
+        "ingestLatencyAvgMs": 428.13,
+        "ingestToSearchMs": 9.11,
+        "rawPayloadBytes": 140833,
+        "gzipWireBytes": 8662,
+        "compressionRatio": 0.0615
+      },
+      "1000_eps": {
+        "targetCount": 1000,
+        "persistedCount": 1000,
+        "eventLoss": 0,
+        "totalElapsedMs": 1018.09,
+        "achievedEps": 982.2,
+        "ingestLatencyAvgMs": 496.78,
+        "ingestToSearchMs": 8.78,
+        "rawPayloadBytes": 283668,
+        "gzipWireBytes": 17257,
+        "compressionRatio": 0.0608
+      }
+    },
+    "untestedHighStages": [
+      "1000",
+      "2000"
+    ]
+  },
+  "aiModesComparison": {
+    "holdoutSize": 40,
+    "modeA_deterministic": {
+      "counts": {
+        "TRUE_POSITIVE": 20,
+        "FALSE_POSITIVE": 0,
+        "TRUE_NEGATIVE": 20,
+        "FALSE_NEGATIVE": 0,
+        "INSUFFICIENT_EVIDENCE": 0,
+        "REQUIRES_HUMAN_REVIEW": 0
+      },
+      "metrics": {
+        "counts": {
+          "truePositive": 20,
+          "falsePositive": 0,
+          "trueNegative": 20,
+          "falseNegative": 0,
+          "insufficientEvidence": 0,
+          "requiresHumanReview": 0
+        },
+        "precision": 1.0,
+        "recall": 1.0,
+        "specificity": 1.0,
+        "falsePositiveRate": 0.0,
+        "falseNegativeRate": 0.0,
+        "f1Score": 1.0,
+        "accuracy": 1.0
+      },
+      "criticalRecall": 1.0,
+      "abstentionRate": 0.0,
+      "latencyMsTotal": 14.18,
+      "costUsdLocalGrounded": 0.0
+    },
+    "modeB_singleModelLocal": {
+      "counts": {
+        "TRUE_POSITIVE": 20,
+        "FALSE_POSITIVE": 0,
+        "TRUE_NEGATIVE": 20,
+        "FALSE_NEGATIVE": 0,
+        "INSUFFICIENT_EVIDENCE": 0,
+        "REQUIRES_HUMAN_REVIEW": 0
+      },
+      "metrics": {
+        "counts": {
+          "truePositive": 20,
+          "falsePositive": 0,
+          "trueNegative": 20,
+          "falseNegative": 0,
+          "insufficientEvidence": 0,
+          "requiresHumanReview": 0
+        },
+        "precision": 1.0,
+        "recall": 1.0,
+        "specificity": 1.0,
+        "falsePositiveRate": 0.0,
+        "falseNegativeRate": 0.0,
+        "f1Score": 1.0,
+        "accuracy": 1.0
+      },
+      "criticalRecall": 1.0,
+      "abstentionRate": 0.0,
+      "latencyMsTotal": 14.81,
+      "costUsdLocalGrounded": 0.0
+    },
+    "modeC_dualReviewSelective": {
+      "counts": {
+        "TRUE_POSITIVE": 20,
+        "FALSE_POSITIVE": 0,
+        "TRUE_NEGATIVE": 20,
+        "FALSE_NEGATIVE": 0,
+        "INSUFFICIENT_EVIDENCE": 0,
+        "REQUIRES_HUMAN_REVIEW": 0
+      },
+      "metrics": {
+        "counts": {
+          "truePositive": 20,
+          "falsePositive": 0,
+          "trueNegative": 20,
+          "falseNegative": 0,
+          "insufficientEvidence": 0,
+          "requiresHumanReview": 0
+        },
+        "precision": 1.0,
+        "recall": 1.0,
+        "specificity": 1.0,
+        "falsePositiveRate": 0.0,
+        "falseNegativeRate": 0.0,
+        "f1Score": 1.0,
+        "accuracy": 1.0
+      },
+      "criticalRecall": 1.0,
+      "abstentionRate": 0.0,
+      "latencyMsTotal": 15.84,
+      "costUsdLocalGrounded": 0.0
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "buffer_get_batch_after": {
+    "returned_count": 1,
+    "ms": 0.198,
+    "peak_alloc_kb": 26.12
+  },
+  "event_store_eviction_after": {
+    "active_events": 2000,
+    "total_token_refs": 12000,
+    "total_host_refs": 2000
+  },
+  "event_store_query_20k_after": {
+    "avg_query_ms": 0.053,
+    "peak_alloc_kb": 67.88
+  },
+  "network_batch_100_after": {
+    "raw_bytes": 33490,
+    "gzip_wire_bytes": 1030,
+    "bytes_per_event_gzip": 10.3,
+    "reduction_pct": 96.9
+  }
+}

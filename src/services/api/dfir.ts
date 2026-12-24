@@ -21,6 +21,7 @@ export interface AttackGraphNode {
   riskScore?: number;
   trustScore?: number;
   severity?: string;
+  epistemicType?: 'CONFIRMED_OBSERVATION' | 'ANALYST_HYPOTHESIS' | 'AI_INFERENCE' | 'MISSING_INFORMATION' | string;
   csql_pivot_query?: string;
   metadata?: Record<string, unknown>;
 }
@@ -61,6 +62,16 @@ export interface AttackGraphResponse {
   links: AttackGraphEdge[];
   timeline: AttackGraphTimelineEvent[];
   entityTypesRepresented: string[];
+  traversalMetrics?: {
+    totalCandidateNodes: number;
+    renderedNodes: number;
+    renderedEdges: number;
+    maxNodesLimit: number;
+    maxEdgesLimit: number;
+    maxDepthLimit: number;
+    boundedTruncated: boolean;
+  };
+  annotations?: Array<{ id: string; nodeId: string; epistemicType: string; content: string; author: string; createdAt: string }>;
   engine_connected: boolean;
   engine_error?: string | null;
   indexer_connected: boolean;
@@ -304,6 +315,9 @@ export const dfirApi = {
     endTime?: string;
     minConfidence?: number;
     includeLive?: boolean;
+    maxNodes?: number;
+    maxEdges?: number;
+    maxDepth?: number;
   }): Promise<AttackGraphResponse> {
     const res = await apiClient.get<AttackGraphResponse>('/dfir/graph', { params });
     return res.data;

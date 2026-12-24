@@ -382,7 +382,7 @@ def test_part2_scenario5_sequence_correlation_grouping_and_incident_lifecycle():
     hdrs = _admin_headers()
     tag = uuid.uuid4().hex[:6].upper()
     target_user = f"victim_{tag.lower()}"
-    attacker_ip = f"198.51.100.{int(tag[:2], 16) % 200 + 20}"
+    attacker_ip = f"198.51.100.{int(tag[:2], 16) % 100 + 100}"  # never collides with the seeded incident IP (.24)
     host = f"DC-AUTH-{tag}"
 
     # 5 failed logins (4625) + 1 successful login (4624) for SAME user and src_ip -> threshold + sequence grouped

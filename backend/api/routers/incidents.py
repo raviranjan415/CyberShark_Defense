@@ -56,6 +56,30 @@ class StatusUpdateRequest(BaseModel):
 
 class AssignIncidentRequest(BaseModel):
     assignedAnalyst: str
+    assignedTeam: Optional[str] = None
+
+
+class PriorityUpdateRequest(BaseModel):
+    priority: str  # P1, P2, P3, P4
+    reason: Optional[str] = ""
+
+
+class ReopenIncidentRequest(BaseModel):
+    reason: str
+
+
+class MergeIncidentsRequest(BaseModel):
+    sourceIncidentIds: List[str]
+    reason: str = "Correlated duplicate investigations merged"
+
+
+class ChecklistItemRequest(BaseModel):
+    title: str
+    completed: bool = False
+
+
+class AttachEvidenceRequest(BaseModel):
+    evidenceId: str
 
 
 class AddWorknoteRequest(BaseModel):
@@ -268,9 +292,21 @@ def assign_incident(
     verify_tenant_access(incident.org_id, tenant_id)
 
     now = datetime.datetime.now(datetime.timezone.utc)
+    prev_analyst = incident.assigned_analyst or "Unassigned"
     incident.assigned_analyst = req.assignedAnalyst.strip()
+    if req.assignedTeam:
+        incident.assigned_team = req.assignedTeam.strip()
     if incident.status == "NEW":
-        incident.status = "TRIAGING"
+        incident.status = "ASSIGNED"
+    oh = json.loads(getattr(incident, "ownership_history_json", "[]") or "[]")
+    oh.append({
+        "from": prev_analyst,
+        "to": incident.assigned_analyst,
+        "team": getattr(incident, "assigned_team", None),
+        "changedBy": current_user.name or current_user.email,
+        "timestamp": now.isoformat(),
+    })
+    incident.ownership_history_json = json.dumps(oh)
     timeline = json.loads(incident.timeline or "[]")
     timeline.append({"timestamp": now.isoformat(), "event": f"Assigned to {incident.assigned_analyst}", "actor": current_user.name})
     incident.timeline = json.dumps(timeline)
@@ -285,8 +321,173 @@ def assign_incident(
         entity_type="INCIDENT",
         entity_id=incident_id,
         org_id=tenant_id,
-        metadata={"assignedAnalyst": incident.assigned_analyst},
+        metadata={"assignedAnalyst": incident.assigned_analyst, "assignedTeam": getattr(incident, "assigned_team", None)},
     )
+    return _serialize_incident(db, incident)
+
+
+@router.patch("/{incident_id}/priority")
+def update_incident_priority(
+    incident_id: str,
+    req: PriorityUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
+    prio = (req.priority or "P2").strip().upper()
+    if prio not in ("P1", "P2", "P3", "P4"):
+        raise HTTPException(400, "Priority must be P1, P2, P3, or P4")
+    prev = incident.priority
+    incident.priority = prio
+    now = datetime.datetime.now(datetime.timezone.utc)
+    tl = json.loads(incident.timeline or "[]")
+    tl.append({"timestamp": now.isoformat(), "event": f"Priority changed {prev} -> {prio}", "actor": current_user.name, "notes": req.reason or ""})
+    incident.timeline = json.dumps(tl)
+    incident.updated_at = now
+    db.commit()
+    db.refresh(incident)
+    log_audit_event(db, current_user.name or current_user.email, current_user.role, "INCIDENT_PRIORITY_UPDATED", "INCIDENT", incident_id, org_id=tenant_id, metadata={"from": prev, "to": prio})
+    return _serialize_incident(db, incident)
+
+
+@router.post("/{incident_id}/reopen")
+def reopen_incident(
+    incident_id: str,
+    req: ReopenIncidentRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    if not req.reason or len(req.reason.strip()) < 4:
+        raise HTTPException(400, "Reopen reason must be at least 4 characters")
+    try:
+        updated = incident_lifecycle_engine.transition_status(
+            db, incident_id=incident_id, org_id=tenant_id, new_status="REOPENED",
+            actor=current_user.name or current_user.email, actor_role=current_user.role, notes=req.reason.strip(),
+        )
+        return _serialize_incident(db, updated)
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+
+
+@router.post("/{incident_id}/merge")
+def merge_incidents_route(
+    incident_id: str,
+    req: MergeIncidentsRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        merged = incident_lifecycle_engine.merge_incidents(
+            db, org_id=tenant_id, target_incident_id=incident_id,
+            source_incident_ids=req.sourceIncidentIds,
+            actor=current_user.name or current_user.email, actor_role=current_user.role, reason=req.reason,
+        )
+        return _serialize_incident(db, merged)
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+
+
+@router.get("/{incident_id}/comments")
+@router.post("/{incident_id}/comments")
+def incident_comments(
+    incident_id: str,
+    req: Optional[AddWorknoteRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
+    comments = json.loads(getattr(incident, "comments_json", "[]") or "[]")
+    if req is None:
+        return comments
+    now = datetime.datetime.now(datetime.timezone.utc)
+    entry = {
+        "id": f"CMT-{uuid.uuid4().hex[:6].upper()}",
+        "author": current_user.name or current_user.email,
+        "authorRole": current_user.role,
+        "body": req.note.strip(),
+        "createdAt": now.isoformat(),
+    }
+    comments.append(entry)
+    incident.comments_json = json.dumps(comments)
+    incident.updated_at = now
+    db.commit()
+    log_audit_event(db, current_user.name or current_user.email, current_user.role, "INCIDENT_COMMENT_ADDED", "INCIDENT", incident_id, org_id=tenant_id, metadata={"commentId": entry["id"]})
+    return entry
+
+
+@router.get("/{incident_id}/checklist")
+@router.post("/{incident_id}/checklist")
+def incident_checklist(
+    incident_id: str,
+    req: Optional[ChecklistItemRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
+    items = json.loads(getattr(incident, "checklist_json", "[]") or "[]")
+    if req is None:
+        completed = sum(1 for i in items if i.get("completed"))
+        return {"incidentId": incident_id, "items": items, "completedCount": completed, "totalCount": len(items)}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    existing = next((i for i in items if i.get("title") == req.title.strip()), None)
+    if existing:
+        existing["completed"] = bool(req.completed)
+        existing["updatedBy"] = current_user.name or current_user.email
+        existing["updatedAt"] = now.isoformat()
+    else:
+        items.append({
+            "id": f"CHK-{uuid.uuid4().hex[:6].upper()}",
+            "title": req.title.strip(),
+            "completed": bool(req.completed),
+            "updatedBy": current_user.name or current_user.email,
+            "updatedAt": now.isoformat(),
+        })
+    incident.checklist_json = json.dumps(items)
+    incident.updated_at = now
+    db.commit()
+    log_audit_event(db, current_user.name or current_user.email, current_user.role, "INCIDENT_CHECKLIST_UPDATED", "INCIDENT", incident_id, org_id=tenant_id, metadata={"title": req.title, "completed": req.completed})
+    completed = sum(1 for i in items if i.get("completed"))
+    return {"incidentId": incident_id, "items": items, "completedCount": completed, "totalCount": len(items)}
+
+
+@router.post("/{incident_id}/evidence")
+def attach_evidence_to_incident(
+    incident_id: str,
+    req: AttachEvidenceRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    verify_tenant_access(incident.org_id, tenant_id)
+    ev_ids = json.loads(incident.evidence_ids or "[]")
+    if req.evidenceId not in ev_ids:
+        ev_ids.append(req.evidenceId)
+        incident.evidence_ids = json.dumps(ev_ids)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        tl = json.loads(incident.timeline or "[]")
+        tl.append({"timestamp": now.isoformat(), "event": f"Attached evidence {req.evidenceId}", "actor": current_user.name or current_user.email})
+        incident.timeline = json.dumps(tl)
+        incident.updated_at = now
+        db.commit()
+        db.refresh(incident)
+        log_audit_event(db, current_user.name or current_user.email, current_user.role, "INCIDENT_EVIDENCE_ATTACHED", "INCIDENT", incident_id, org_id=tenant_id, metadata={"evidenceId": req.evidenceId})
     return _serialize_incident(db, incident)
 
 

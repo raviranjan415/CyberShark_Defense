@@ -1,0 +1,23 @@
+feature,phase,status,moduleLocation,evidenceOrBlocker
+Event Ingestion & Normalization,Phase 1,VERIFIED,backend/api/routers/ingest.py,tests/test_part1_pipeline_stability.py
+Windows & Linux Forwarder Installers & Buffering,Phase 1 REPAIRED,VERIFIED,"cybershark_forwarder/buffer.py, deploy/installers/install.ps1",tests/test_first_production_milestone.py
+Source Coverage & Silent Gap Monitoring,Phase 1,VERIFIED,backend/api/routers/collection_health.py,tests/test_e2e_acceptance.py
+"Authentication, JWT Rotation & Lockout",Phase 1,VERIFIED,backend/api/routers/auth.py,tests/test_rbac_and_lockout.py
+Multi-Tenant Isolation (org_id),Phase 1,VERIFIED,backend/api/deps.py,tests/test_csql_multitenancy.py
+Live Engine / Indexer Integration,Phase 1,BLOCKED,"backend/infrastructure/wazuh_client.py, opensearch.py",Blocked locally: external :55000/:9200 offline (documented in runbook)
+Multi-Model AI Provider Manager & Fallback,Phase 2,VERIFIED,"backend/engine/ai_providers.py, backend/api/routers/ai.py",tests/test_phase2_ai_and_csql.py
+AI Data Privacy & Secret Redaction,Phase 2,VERIFIED,backend/engine/ai_providers.py,tests/test_phase2_ai_and_csql.py
+Alert Fatigue 6-Category & Split Evaluation,Phase 2,VERIFIED,"backend/engine/ai_evaluation.py, backend/api/routers/ai.py",tests/test_phase2_ai_and_csql.py
+AI Performance & Drift Dashboard,Phase 2,VERIFIED,src/components/phase2/AIPerformanceAndProvidersPanel.tsx,tests/test_phase2_ai_and_csql.py + tsc/vite
+"CSQL v2 Grammar, 3-Mode Equivalence & Cursor",Phase 2,VERIFIED,"backend/engine/csql_engine.py, backend/api/routers/search.py",tests/test_phase2_ai_and_csql.py
+"9-State Incident Lifecycle, Merge, Reopen & Checklist",Phase 2,VERIFIED,"backend/engine/incident_lifecycle.py, backend/api/routers/incidents.py",tests/test_phase2_ir_dfir_graph_reports.py
+DFIR Streaming Vault Upload & Expiring Links,Phase 2,VERIFIED,"backend/dfir/evidence_service.py, backend/api/routers/evidence.py",tests/test_phase2_ir_dfir_graph_reports.py
+Bounded O(V+E) Evidence Graph & Epistemic Annotations,Phase 2,VERIFIED,"backend/dfir/graph_service.py, EvidenceGraphPage.tsx",tests/test_phase2_ir_dfir_graph_reports.py
+"18 Report Templates, 5 Formats (PDF/CSV/JSON/HTML/DOCX), Review & Async",Phase 2,VERIFIED,"backend/api/routers/reports.py, ReportsPage.tsx",tests/test_phase2_ir_dfir_graph_reports.py
+"Enhanced Internal SOC Chat, Attachments, Search & Presence",Phase 2,VERIFIED,"backend/api/routers/collaboration.py, CollaborationPage.tsx",tests/test_phase2_chat_soar_mcp_connectors.py
+12 Canonical RBAC Roles & Temporary Expiring Access,Phase 2,VERIFIED,"backend/api/deps.py, backend/api/routers/users.py, TemporaryAccessModal.tsx",tests/test_phase2_chat_soar_mcp_connectors.py
+"Visual DAG SOAR Builder, Emergency Stop, Binding Hash & Verify",Phase 2,VERIFIED,"backend/engine/soar_engine.py, backend/api/routers/soar.py, PlaybooksPage.tsx",tests/test_phase2_chat_soar_mcp_connectors.py
+"MCP Server (18 Read-Only Tools, OutputSchema & RPM Limit)",Phase 2,VERIFIED,cybershark_mcp/server.py,tests/test_phase2_chat_soar_mcp_connectors.py
+"16-Adapter Connector Catalog, Circuit Breaker & SOC Metrics",Phase 2,VERIFIED,"backend/api/routers/connectors.py, DataSourcesPage.tsx, DashboardPage.tsx",tests/test_phase2_chat_soar_mcp_connectors.py
+"Cloud Connectors (AWS S3/CloudTrail, M365, Azure EH, GCP PubSub)",Phase 2,BLOCKED,backend/api/routers/connectors.py,External cloud SDKs/tenant credentials not configured in local sandbox
+External Paid LLM API Live Network Verification,Phase 2,BLOCKED,backend/engine/ai_providers.py,Offline sandbox blocks internet egress; fallback verified via tests

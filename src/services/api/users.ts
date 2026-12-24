@@ -85,4 +85,22 @@ export const usersApi = {
     const response = await apiClient.get<any[]>('/permissions');
     return response.data;
   },
+
+  async listTemporaryAccess(userId: string): Promise<any[]> {
+    const response = await apiClient.get<any[]>(`/users/${encodeURIComponent(userId)}/temporary-access`);
+    return response.data;
+  },
+
+  async grantTemporaryAccess(
+    userId: string,
+    payload: { permissionCode: string; reason: string; expiresInMinutes: number }
+  ): Promise<any> {
+    const response = await apiClient.post(`/users/${encodeURIComponent(userId)}/temporary-access`, payload);
+    return response.data;
+  },
+
+  async revokeTemporaryAccess(userId: string, grantId: string): Promise<any> {
+    const response = await apiClient.post(`/users/${encodeURIComponent(userId)}/temporary-access/${encodeURIComponent(grantId)}/revoke`, {});
+    return response.data;
+  },
 };

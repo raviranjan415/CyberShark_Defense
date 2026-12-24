@@ -4,12 +4,16 @@ Delegates directly to CyberShark Forwarder lifecycle & live CyberShark Engine AP
 """
 
 from typing import Optional
+
 from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy.orm import Session
 
-from backend.database.session import get_db
-from backend.database.models import UserModel
-from backend.api.deps import get_current_user, get_current_tenant_id, require_permission
+from backend.api.deps import (
+    get_current_tenant_id,
+    get_current_user,
+    require_any_permission,
+    require_permission,
+)
 from backend.api.routers.forwarders import (
     EnrollmentRequest,
     HeartbeatRequest,
@@ -19,18 +23,25 @@ from backend.api.routers.forwarders import (
     get_engine_forwarders_overview,
     get_forwarders_summary,
     get_onboarding_commands,
-    heartbeat as forwarder_heartbeat,
     list_forwarder_groups,
     list_forwarders,
     remove_forwarder_group,
     restart_forwarder_agent,
     revoke_forwarder,
 )
+from backend.api.routers.forwarders import heartbeat as forwarder_heartbeat
+from backend.database.models import UserModel
+from backend.database.session import get_db
 
 router = APIRouter(prefix="/agents", tags=["Endpoint Agents"])
 
 
-@router.get("")
+@router.get(
+    "",
+    dependencies=[
+        Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE"))
+    ],
+)
 async def list_agents(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
@@ -38,7 +49,12 @@ async def list_agents(
     return await list_forwarders(db=db, tenant_id=tenant_id)
 
 
-@router.get("/summary")
+@router.get(
+    "/summary",
+    dependencies=[
+        Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE"))
+    ],
+)
 async def agents_summary(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
@@ -46,7 +62,12 @@ async def agents_summary(
     return await get_forwarders_summary(db=db, tenant_id=tenant_id)
 
 
-@router.get("/overview")
+@router.get(
+    "/overview",
+    dependencies=[
+        Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE"))
+    ],
+)
 async def agents_live_overview(
     status_filter: Optional[str] = None,
     group: Optional[str] = None,
@@ -63,9 +84,17 @@ async def agents_live_overview(
     )
 
 
-@router.get("/groups")
-async def agents_groups(current_user: UserModel = Depends(get_current_user)):
-    return await list_forwarder_groups(current_user=current_user)
+@router.get(
+    "/groups",
+    dependencies=[
+        Depends(require_any_permission("VIEW_ALERTS", "VIEW_AUDIT", "VIEW_PROVENANCE"))
+    ],
+)
+async def agents_groups(
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    return await list_forwarder_groups(current_user=current_user, tenant_id=tenant_id)
 
 
 @router.get("/onboarding/commands")
@@ -110,15 +139,20 @@ def revoke_agent(
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return revoke_forwarder(forwarder_id=agent_id, db=db, current_user=current_user, tenant_id=tenant_id)
+    return revoke_forwarder(
+        forwarder_id=agent_id, db=db, current_user=current_user, tenant_id=tenant_id
+    )
 
 
 @router.post("/{agent_id}/restart")
 async def restart_agent(
     agent_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return await restart_forwarder_agent(forwarder_id=agent_id, current_user=current_user)
+    return await restart_forwarder_agent(
+        forwarder_id=agent_id, current_user=current_user, tenant_id=tenant_id
+    )
 
 
 @router.delete("/{agent_id}")
@@ -128,7 +162,9 @@ async def delete_agent(
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return await delete_forwarder_agent(forwarder_id=agent_id, db=db, current_user=current_user, tenant_id=tenant_id)
+    return await delete_forwarder_agent(
+        forwarder_id=agent_id, db=db, current_user=current_user, tenant_id=tenant_id
+    )
 
 
 @router.put("/{agent_id}/group/{group_id}")
@@ -136,8 +172,14 @@ async def assign_agent_group(
     agent_id: str,
     group_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return await assign_forwarder_group(forwarder_id=agent_id, group_id=group_id, current_user=current_user)
+    return await assign_forwarder_group(
+        forwarder_id=agent_id,
+        group_id=group_id,
+        current_user=current_user,
+        tenant_id=tenant_id,
+    )
 
 
 @router.delete("/{agent_id}/group/{group_id}")
@@ -145,5 +187,11 @@ async def remove_agent_group(
     agent_id: str,
     group_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
-    return await remove_forwarder_group(forwarder_id=agent_id, group_id=group_id, current_user=current_user)
+    return await remove_forwarder_group(
+        forwarder_id=agent_id,
+        group_id=group_id,
+        current_user=current_user,
+        tenant_id=tenant_id,
+    )

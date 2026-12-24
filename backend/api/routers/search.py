@@ -23,12 +23,17 @@ from backend.database.models import (
 )
 from backend.database.session import get_db
 from backend.engine.audit_logger import log_audit_event
-from backend.engine.csql_engine import csql_engine
+from backend.engine.csql_engine import (
+    ACTIVE_CANCELLED_QUERIES,
+    GRAMMAR_VERSION,
+    csql_engine,
+)
+from backend.engine.event_store import event_store
 from backend.engine.nl_search import NaturalLanguageSearchEngine
 
 router = APIRouter(prefix="/search", tags=["Search & Reporting"])
 nl_engine = NaturalLanguageSearchEngine()
-CANCELLED_QUERIES: set = set()
+CANCELLED_QUERIES = ACTIVE_CANCELLED_QUERIES
 
 # 16 real, runnable MITRE ATT&CK CSQL Threat Hunting Hypotheses
 THREAT_HUNT_CATALOG: List[Dict[str, str]] = [
@@ -186,22 +191,99 @@ def run_threat_hunt(
     }
 
 
+@router.get("/autocomplete")
+def autocomplete_search(
+    prefix: str = Query(default=""),
+    field: Optional[str] = Query(default=None),
+    current_user: UserModel = Depends(require_permission("SEARCH")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Context-aware CSQL v2 autocomplete for fields, operators, functions, and indexed tenant values."""
+    p = (prefix or "").strip().lower()
+    if field:
+        fld = field.strip().lower()
+        idx_map = {
+            "host": "host",
+            "host.name": "host",
+            "user": "user",
+            "user.name": "user",
+            "src_ip": "source_ip",
+            "source.ip": "source_ip",
+            "dst_ip": "destination_ip",
+            "destination.ip": "destination_ip",
+            "severity": "severity",
+            "event_type": "event_type",
+            "event.category": "source_type",
+        }
+        values: List[str] = []
+        if fld in ("severity",):
+            values = ["critical", "high", "medium", "low", "info"]
+        elif fld in ("outcome", "event.outcome"):
+            values = ["success", "failure"]
+        elif fld in ("category", "event.category"):
+            values = ["authentication", "process", "network", "dns", "web", "iam", "persistence", "defense_evasion"]
+        elif fld in idx_map:
+            with event_store.lock:
+                raw_keys = list(event_store._indexes.get(idx_map[fld], {}).keys())
+            values = sorted({str(k) for k in raw_keys if k and (not p or p in str(k).lower())})[:25]
+        return {"field": field, "suggestions": values, "grammarVersion": GRAMMAR_VERSION}
+
+    canonical_fields = [
+        "host", "host.name", "user", "user.name", "severity", "category", "event.category",
+        "outcome", "event.outcome", "src_ip", "source.ip", "dst_ip", "destination.ip",
+        "process", "process.name", "file", "file.path", "rule_id", "rule", "mitre", "tactic", "batch_id",
+    ]
+    commands = ["FROM events WHERE", "search", "where", "stats", "timechart", "top", "rare", "sort", "head", "tail", "dedup", "eval", "rename", "fields"]
+    operators = ["=", "!=", "IN", "contains", "regex", "cidrmatch", "exists", "missing", "AND", "OR", "NOT", "GROUP BY", "COUNT()"]
+    matched_fields = [f for f in canonical_fields if not p or p in f.lower()]
+    matched_cmds = [c for c in commands if not p or p in c.lower()]
+    matched_ops = [o for o in operators if not p or p in o.lower()]
+    return {
+        "grammarVersion": GRAMMAR_VERSION,
+        "fields": matched_fields,
+        "commands": matched_cmds,
+        "operators": matched_ops,
+        "suggestions": (
+            [{"label": x, "kind": "field"} for x in matched_fields[:8]]
+            + [{"label": x, "kind": "command"} for x in matched_cmds[:4]]
+            + [{"label": x, "kind": "operator"} for x in matched_ops[:4]]
+        ),
+    }
+
+
+class CancelQueryRequest(BaseModel):
+    queryId: Optional[str] = None
+
+
 @router.post("/cancel")
 def cancel_search(
-    queryId: str = Query(..., description="Client-assigned query execution ID"),
+    queryId: Optional[str] = Query(default=None, description="Client-assigned query execution ID"),
+    req: Optional[CancelQueryRequest] = None,
     current_user: UserModel = Depends(require_permission("SEARCH")),
 ):
-    CANCELLED_QUERIES.add(queryId)
-    return {"cancelled": True, "queryId": queryId}
+    qid = (queryId or (req.queryId if req else None) or "").strip()
+    if not qid:
+        raise HTTPException(status_code=422, detail="queryId is required")
+    CANCELLED_QUERIES.add(qid)
+    ACTIVE_CANCELLED_QUERIES.add(qid)
+    return {"cancelled": True, "queryId": qid}
 
 
 class SearchQueryRequest(BaseModel):
     mode: str = "CSQL"
-    query: str
+    query: str = "*"
     timeRange: str = "Last 24 Hours"
     startTime: Optional[str] = None
     endTime: Optional[str] = None
     filters: Optional[Dict[str, Any]] = None
+    groupBy: Optional[str] = None
+    aggFunction: str = "count"
+    aggField: Optional[str] = None
+    sortBy: Optional[str] = None
+    limit: Optional[int] = None
+    cursor: Optional[str] = None
+    pageSize: Optional[int] = None
+    queryId: Optional[str] = None
 
 
 class SavedSearchCreateRequest(BaseModel):
@@ -267,6 +349,61 @@ def execute_search_get(
     )
 
 
+@router.post("/translate")
+@router.post("/preview-plan")
+def translate_search_to_plan(
+    req: SearchQueryRequest,
+    current_user: UserModel = Depends(require_permission("SEARCH")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Compile CSQL, Visual Builder, or Natural Language into one identical validated internal query plan."""
+    mode = req.mode.upper()
+    if mode in ("NATURAL_LANGUAGE", "NL", "NATURAL"):
+        plan = nl_engine.translate_to_csql(req.query, org_id=tenant_id)
+        parsed = csql_engine.parse(plan["generatedCsql"])
+        return {
+            "mode": "NATURAL_LANGUAGE",
+            "grammarVersion": GRAMMAR_VERSION,
+            "generatedCsql": plan["generatedCsql"],
+            "canonicalCsql": parsed.get("canonicalCsql", plan["generatedCsql"]),
+            "valid": bool(parsed.get("valid")),
+            "assumptions": plan.get("assumptions", []),
+            "explanation": plan.get("explanation"),
+            "ast": parsed,
+        }
+    if mode in ("VISUAL", "BUILDER"):
+        csql_str = csql_engine.compile_visual_filters(
+            req.filters,
+            group_by=req.groupBy,
+            agg_function=req.aggFunction,
+            agg_field=req.aggField,
+            sort_by=req.sortBy,
+            limit=req.limit,
+            extra_query=req.query if (req.query and req.query != "*") else None,
+        )
+        parsed = csql_engine.parse(csql_str)
+        return {
+            "mode": "VISUAL",
+            "grammarVersion": GRAMMAR_VERSION,
+            "generatedCsql": csql_str,
+            "canonicalCsql": parsed.get("canonicalCsql", csql_str),
+            "valid": bool(parsed.get("valid")),
+            "assumptions": [f"Compiled visual predicates for org_id='{tenant_id}'"],
+            "ast": parsed,
+        }
+    parsed = csql_engine.parse(req.query)
+    return {
+        "mode": "CSQL",
+        "grammarVersion": GRAMMAR_VERSION,
+        "generatedCsql": req.query,
+        "canonicalCsql": parsed.get("canonicalCsql", req.query),
+        "valid": bool(parsed.get("valid")),
+        "error": parsed.get("error"),
+        "assumptions": [f"Direct CSQL/FROM query compiled for org_id='{tenant_id}'"],
+        "ast": parsed,
+    }
+
+
 @router.post("")
 @router.post("/query")
 @router.post("/execute")
@@ -302,16 +439,19 @@ def execute_search(
         ]
         return {
             "success": True,
+            "grammarVersion": GRAMMAR_VERSION,
             "mode": "NATURAL_LANGUAGE",
             "query": req.query,
             "generatedCsql": res.get("generatedCsql"),
             "csqlValid": res.get("csqlValid", True),
+            "assumptions": res.get("assumptions", []),
             "explanation": res.get("explanation"),
             "count": len(filtered_events),
             "total": len(filtered_events),
             "total_hits": res.get("totalCount", len(filtered_events)),
             "took_ms": res.get("execution_time_ms", 5.0),
             "results": filtered_events,
+            "normalizedEvents": filtered_events,
             "aggregatedResults": res.get("aggregatedResults"),
             "histogram": res.get("histogram", []),
             "timeline": res.get("histogram", []),
@@ -320,12 +460,13 @@ def execute_search(
             "compiled_dsl": res.get("compiledDsl"),
             "indexer_connected": res.get("indexer_connected", False),
             "indexer_error": res.get("indexer_error"),
+            "ast": res.get("ast"),
             "explain": {
                 "originalQuery": req.query,
                 "generatedCsql": res.get("generatedCsql"),
                 "compiledDsl": res.get("compiledDsl"),
                 "interpretedIntent": res.get("interpreted_intent", "Natural Language Investigation"),
-                "generatedQueryPlan": res.get("query_plan", {}),
+                "generatedQueryPlan": res.get("ast") or res.get("query_plan", {}),
                 "dataSourcesSearched": ["cybershark-logs-*", "cybershark-uploads-*", "CyberShark Engine Alerts"],
                 "timeRange": {"label": req.timeRange},
                 "filtersApplied": res.get("query_plan", {}).get("filters", {}),
@@ -339,25 +480,38 @@ def execute_search(
         }
 
     elif mode in ("VISUAL", "BUILDER"):
-        query_parts = []
-        if req.filters:
-            for k, v in req.filters.items():
-                if v:
-                    query_parts.append(f'{k}="{v}"')
-        csql_str = "search " + " ".join(query_parts) if query_parts else (req.query or "search *")
+        csql_str = csql_engine.compile_visual_filters(
+            req.filters,
+            group_by=req.groupBy,
+            agg_function=req.aggFunction,
+            agg_field=req.aggField,
+            sort_by=req.sortBy,
+            limit=req.limit,
+            extra_query=req.query if (req.query and req.query != "*") else None,
+        )
         exec_res = csql_engine.execute(
             csql_str, org_id=tenant_id, time_range=req.timeRange,
             start_time_epoch=start_ep, end_time_epoch=end_ep,
+            cursor=req.cursor, page_size=req.pageSize, query_id=req.queryId,
         )
+        if not exec_res["success"]:
+            status_code = 499 if exec_res.get("cancelled") else (408 if exec_res.get("timedOut") else 400)
+            raise HTTPException(status_code=status_code, detail=exec_res.get("error", "Visual query error"))
         return {
             "success": exec_res["success"],
+            "grammarVersion": GRAMMAR_VERSION,
             "mode": "VISUAL",
             "query": csql_str,
+            "canonicalCsql": exec_res.get("canonicalCsql", csql_str),
             "count": exec_res["count"],
             "total": exec_res["total"],
             "total_hits": exec_res.get("total_hits", exec_res["total"]),
+            "cursor": exec_res.get("cursor"),
+            "nextCursor": exec_res.get("nextCursor"),
+            "hasMore": exec_res.get("hasMore", False),
             "took_ms": exec_res["took_ms"],
             "results": exec_res["results"],
+            "normalizedEvents": exec_res["results"],
             "histogram": exec_res["histogram"],
             "timeline": exec_res.get("timeline", exec_res["histogram"]),
             "facets": exec_res["facets"],
@@ -373,9 +527,11 @@ def execute_search(
         exec_res = csql_engine.execute(
             req.query, org_id=tenant_id, time_range=req.timeRange,
             start_time_epoch=start_ep, end_time_epoch=end_ep,
+            cursor=req.cursor, page_size=req.pageSize, query_id=req.queryId,
         )
         if not exec_res["success"]:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exec_res.get("error", "CSQL syntax error"))
+            status_code = 499 if exec_res.get("cancelled") else (408 if exec_res.get("timedOut") else 400)
+            raise HTTPException(status_code=status_code, detail=exec_res.get("error", "CSQL syntax error"))
         try:
             db.add(SearchHistoryModel(
                 id=f"SH-{uuid.uuid4().hex[:8].upper()}",
@@ -401,13 +557,19 @@ def execute_search(
             db.rollback()
         return {
             "success": True,
+            "grammarVersion": GRAMMAR_VERSION,
             "mode": "CSQL",
             "query": req.query,
+            "canonicalCsql": exec_res.get("canonicalCsql", req.query),
             "count": exec_res["count"],
             "total": exec_res["total"],
             "total_hits": exec_res.get("total_hits", exec_res["total"]),
+            "cursor": exec_res.get("cursor"),
+            "nextCursor": exec_res.get("nextCursor"),
+            "hasMore": exec_res.get("hasMore", False),
             "took_ms": exec_res["took_ms"],
             "results": exec_res["results"],
+            "normalizedEvents": exec_res["results"],
             "histogram": exec_res["histogram"],
             "timeline": exec_res.get("timeline", exec_res["histogram"]),
             "facets": exec_res["facets"],

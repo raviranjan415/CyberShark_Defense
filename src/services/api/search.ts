@@ -23,6 +23,14 @@ export interface SearchQueryRequest {
   startTime?: string;
   endTime?: string;
   filters?: Record<string, unknown>;
+  groupBy?: string;
+  aggFunction?: string;
+  aggField?: string;
+  sortBy?: string;
+  limit?: number;
+  cursor?: string | null;
+  pageSize?: number;
+  queryId?: string;
 }
 
 export interface TimelineBucket {
@@ -42,15 +50,22 @@ export interface FacetBucket {
 
 export interface SearchQueryResponse {
   success: boolean;
+  grammarVersion?: string;
   mode?: string;
   query: string;
+  queryId?: string;
   generatedCsql?: string;
+  canonicalCsql?: string;
   csqlValid?: boolean;
+  assumptions?: string[];
   explanation?: string;
   count: number;
   total: number;
   total_hits?: number;
   took_ms?: number;
+  cursor?: string | null;
+  nextCursor?: string | null;
+  hasMore?: boolean;
   results: Array<Record<string, any>>;
   aggregatedResults?: Array<Record<string, any>>;
   histogram?: TimelineBucket[];
@@ -133,6 +148,31 @@ export interface QueryHistoryItem {
 export const searchApi = {
   async getFields(): Promise<SearchFieldsResponse> {
     const response = await apiClient.get<SearchFieldsResponse>('/search/fields');
+    return response.data;
+  },
+
+  async getAutocomplete(prefix = ''): Promise<{ prefix: string; fields: string[]; operators: string[]; keywords: string[]; templates: string[]; suggestions: Array<{ label: string; kind: string }> }> {
+    const response = await apiClient.get('/search/autocomplete', { params: { prefix } });
+    return response.data;
+  },
+
+  async previewPlan(payload: SearchQueryRequest): Promise<{
+    mode: string;
+    grammarVersion: string;
+    generatedCsql: string;
+    canonicalCsql: string;
+    valid: boolean;
+    error?: string | null;
+    assumptions: string[];
+    explanation?: string;
+    ast: Record<string, any>;
+  }> {
+    const response = await apiClient.post('/search/preview-plan', payload);
+    return response.data;
+  },
+
+  async cancelQuery(queryId: string): Promise<{ cancelled: boolean; queryId: string }> {
+    const response = await apiClient.post('/search/cancel', { queryId });
     return response.data;
   },
 

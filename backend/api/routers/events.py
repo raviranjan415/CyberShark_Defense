@@ -88,7 +88,7 @@ def get_event_stats(
 @router.post("/ingest")
 def ingest_single_event(
     ev: dict,
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_permission("MANAGE_CONNECTORS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     from backend.api.routers.ingest import ingest_canonical_events
@@ -102,6 +102,8 @@ def ingest_single_event(
     if res["rejected"] > 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=(res["errors"] or ["Schema validation failed"])[0])
     saved = res["persistedDocs"][0] if res["persistedDocs"] else event_store.get_event_by_id(ev.get("id", ""))
+    if saved and (saved.get("orgId") or saved.get("org_id")) != tenant_id:
+        raise HTTPException(409, "Event ID unavailable")
     return {"status": "success", "event": saved}
 
 @router.get("/{event_id}")

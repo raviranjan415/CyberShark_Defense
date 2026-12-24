@@ -2,30 +2,69 @@ import datetime
 import hashlib
 import io
 import json
-import os
 import pathlib
+import re
 import secrets
 import socket
 import urllib.parse
 import uuid
 import zipfile
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, status, Header, Response
+from functools import wraps
+from typing import Any, Dict, List, Optional
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from backend.config import settings, detect_lan_ipv4_candidates, detect_primary_lan_ip, is_private_lan_host
+
+from backend.api.deps import (
+    get_current_tenant_id,
+    get_current_user,
+    require_any_permission,
+    require_permission,
+    verify_tenant_access,
+)
+from backend.config import (
+    detect_lan_ipv4_candidates,
+    detect_primary_lan_ip,
+    is_private_lan_host,
+    settings,
+)
+from backend.database.models import (
+    AssetModel,
+    EnrollmentTokenModel,
+    ForwarderModel,
+    UserModel,
+)
 from backend.database.session import get_db
-from backend.database.models import AssetModel, ForwarderModel, UserModel, AuditEntryModel, EnrollmentTokenModel
-from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, verify_tenant_access
+from backend.engine.audit_logger import log_audit_event
 from backend.engine.event_store import event_store
-from backend.engine.detection_engine import detection_engine
-from backend.infrastructure.wazuh_client import WazuhAPIError, wazuh_client
+from backend.infrastructure.wazuh_client import wazuh_client
 from backend.inventory.base import sanitize_engine_brand
 
 router = APIRouter(prefix="/forwarders", tags=["Forwarders & Telemetry Ingestion"])
 
-# Ephemeral + DB-tracked dynamic enrollment tokens
-GENERATED_ENROLLMENT_TOKENS: set = set()
+
+def serialize_device_write(fn):
+    """Order credential and lifecycle transitions alongside deliveries on one receiver."""
+
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        from backend.engine.forwarder_delivery import delivery_lock
+
+        with delivery_lock:
+            return fn(*args, **kwargs)
+
+    return guarded
 
 
 def _format_utc_iso(dt: Optional[datetime.datetime]) -> str:
@@ -41,9 +80,12 @@ class EnrollmentRequest(BaseModel):
     ipAddress: str
     osType: str
     version: str = "1.0.0"
+    instanceId: Optional[str] = Field(None, pattern=r"^[a-f0-9]{32}$")
+
 
 class HeartbeatRequest(BaseModel):
     forwarderId: str
+    agentVersion: Optional[str] = Field(None, max_length=32)
     eventsCollected: Optional[int] = None
     eventsDelivered: Optional[int] = None
     eventsFailed: int = 0
@@ -64,38 +106,68 @@ class HeartbeatRequest(BaseModel):
     events_buffered: Optional[int] = None
     last_error: Optional[str] = None
     collector_status: Optional[Dict[str, Any]] = None
+    lastCollectedAt: Optional[str] = None
+    wireBytesSent: Optional[int] = None
+    rawBytesSent: Optional[int] = None
 
 
 class GenerateTokenRequest(BaseModel):
     targetScope: Optional[str] = None  # "local" | "lan" | "custom"
     serverUrl: Optional[str] = None
     installerBaseUrl: Optional[str] = None
-    expiresInHours: int = 24
+    expiresInHours: int = Field(default=24, ge=1, le=168)
+
 
 class IngestionBatchRequest(BaseModel):
     batchId: str = Field(default_factory=lambda: f"BATCH-{uuid.uuid4().hex[:6]}")
-    timestamp: str = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z")
+    timestamp: str = Field(
+        default_factory=lambda: (
+            datetime.datetime.now(datetime.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    )
     events: List[Dict[str, Any]]
+    deliveryProtocol: int = 1
+
 
 @router.post("/enroll")
+@serialize_device_write
 def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
     now = datetime.datetime.now(datetime.timezone.utc)
     token_hash = hashlib.sha256(req.enrollmentToken.encode("utf-8")).hexdigest()
-    tok_row = db.query(EnrollmentTokenModel).filter(EnrollmentTokenModel.token_hash == token_hash).first()
+    tok_row = (
+        db.query(EnrollmentTokenModel)
+        .filter(EnrollmentTokenModel.token_hash == token_hash)
+        .first()
+    )
 
     org_id = "ORG-CYBERSHARK"
     if tok_row is not None:
         if tok_row.revoked_at is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Enrollment token has been revoked")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Enrollment token has been revoked",
+            )
         if tok_row.used_at is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Enrollment token has already been used")
-        exp = tok_row.expires_at if tok_row.expires_at.tzinfo else tok_row.expires_at.replace(tzinfo=datetime.timezone.utc)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Enrollment token has already been used",
+            )
+        exp = (
+            tok_row.expires_at
+            if tok_row.expires_at.tzinfo
+            else tok_row.expires_at.replace(tzinfo=datetime.timezone.utc)
+        )
         if exp <= now:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Enrollment token has expired")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Enrollment token has expired",
+            )
         org_id = tok_row.org_id
-    elif req.enrollmentToken in GENERATED_ENROLLMENT_TOKENS:
-        GENERATED_ENROLLMENT_TOKENS.discard(req.enrollmentToken)
-    elif req.enrollmentToken == settings.ENROLLMENT_TOKEN:
+    elif settings.ALLOW_LEGACY_ENROLLMENT and secrets.compare_digest(
+        req.enrollmentToken, settings.ENROLLMENT_TOKEN
+    ):
         pass
     else:
         raise HTTPException(
@@ -103,22 +175,42 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
             detail="Invalid or expired enrollment token",
         )
 
-    # Controlled re-enrollment: reuse existing identity for (org_id, hostname) when a fresh valid token is presented
-    existing_fwd = (
-        db.query(ForwarderModel)
-        .filter(ForwarderModel.org_id == org_id, ForwarderModel.hostname == req.hostname)
-        .first()
-    )
+    # New installs use a persistent random installation identity. Legacy clients
+    # may re-enroll a legacy hostname but cannot take over a v2 installation by name.
+    candidates = db.query(ForwarderModel).filter(ForwarderModel.org_id == org_id)
+    if req.instanceId:
+        existing_fwd = candidates.filter_by(instance_id=req.instanceId).first()
+    else:
+        existing_fwd = candidates.filter_by(
+            hostname=req.hostname, instance_id=None
+        ).first()
     is_reenroll = existing_fwd is not None
-    forwarder_id = existing_fwd.id if existing_fwd else f"FWD-{uuid.uuid4().hex[:8].upper()}"
+    forwarder_id = (
+        existing_fwd.id if existing_fwd else f"FWD-{uuid.uuid4().hex[:8].upper()}"
+    )
     secret_token = f"FWD_SEC_{secrets.token_hex(24)}"
     secret_hash = hashlib.sha256(secret_token.encode("utf-8")).hexdigest()
 
     if tok_row is not None:
-        tok_row.used_at = now
-        tok_row.used_by_forwarder_id = forwarder_id
+        consumed = (
+            db.query(EnrollmentTokenModel)
+            .filter(
+                EnrollmentTokenModel.id == tok_row.id,
+                EnrollmentTokenModel.used_at.is_(None),
+                EnrollmentTokenModel.revoked_at.is_(None),
+                EnrollmentTokenModel.expires_at > now,
+            )
+            .update(
+                {"used_at": now, "used_by_forwarder_id": forwarder_id},
+                synchronize_session=False,
+            )
+        )
+        if consumed != 1:
+            db.rollback()
+            raise HTTPException(403, "Enrollment token no longer valid")
 
     if existing_fwd is not None:
+        existing_fwd.hostname = req.hostname
         existing_fwd.ip_address = req.ipAddress
         existing_fwd.os_type = req.osType
         existing_fwd.version = req.version
@@ -136,6 +228,7 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
             id=forwarder_id,
             org_id=org_id,
             hostname=req.hostname,
+            instance_id=req.instanceId,
             ip_address=req.ipAddress,
             os_type=req.osType,
             version=req.version,
@@ -147,26 +240,18 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
         )
         db.add(fwd)
 
-    db.add(
-        AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
-            org_id=org_id,
-            actor=req.hostname,
-            actor_role="FORWARDER",
-            action="FORWARDER_RE_ENROLLED" if is_reenroll else "FORWARDER_ENROLLED",
-            entity_type="FORWARDER",
-            entity_id=forwarder_id,
-            hash_sha256=hashlib.sha256(f"ENROLL:{forwarder_id}:{req.hostname}:{now.isoformat()}".encode("utf-8")).hexdigest(),
-            status="VERIFIED",
-            metadata_json=json.dumps({"ipAddress": req.ipAddress, "osType": req.osType, "version": req.version, "reEnrolled": is_reenroll}),
-        )
-    )
-
     # Sync enrolled endpoint into Asset Inventory automatically
-    asset = db.query(AssetModel).filter(
-        AssetModel.org_id == org_id,
-        AssetModel.hostname == req.hostname,
-    ).first()
+    asset = None
+    if fwd.assigned_asset_id:
+        asset = (
+            db.query(AssetModel)
+            .filter_by(org_id=org_id, id=fwd.assigned_asset_id)
+            .first()
+        )
+    if asset is None and not req.instanceId:
+        asset = (
+            db.query(AssetModel).filter_by(org_id=org_id, hostname=req.hostname).first()
+        )
     if asset is None:
         asset_type = "SERVER" if "server" in req.osType.lower() else "WORKSTATION"
         asset = AssetModel(
@@ -189,8 +274,22 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
         asset.status = "ONLINE"
         asset.last_seen = now
     fwd.assigned_asset_id = asset.id
-
-    db.commit()
+    log_audit_event(
+        db,
+        forwarder_id,
+        "FORWARDER",
+        "FORWARDER_RE_ENROLLED" if is_reenroll else "FORWARDER_ENROLLED",
+        "FORWARDER",
+        forwarder_id,
+        org_id=org_id,
+        metadata={
+            "hostname": req.hostname,
+            "ipAddress": req.ipAddress,
+            "osType": req.osType,
+            "version": req.version,
+            "reEnrolled": is_reenroll,
+        },
+    )
 
     return {
         "success": True,
@@ -206,37 +305,54 @@ def enroll_forwarder(req: EnrollmentRequest, db: Session = Depends(get_db)):
         },
     }
 
+
 @router.post("/heartbeat")
+@serialize_device_write
 def heartbeat(
     req: HeartbeatRequest,
     db: Session = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
     if not authorization:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Forwarder or analyst Bearer token required")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Forwarder Bearer token required",
+        )
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == req.forwarderId).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not enrolled")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not enrolled"
+        )
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked"
+        )
     if fwd.status == "SUSPENDED":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended"
+        )
     raw_token = authorization.replace("Bearer ", "").strip()
     computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
-        # Also allow authenticated admin/operator JWT for management heartbeat tests
-        from fastapi.security import HTTPAuthorizationCredentials
-        try:
-            get_current_user(HTTPAuthorizationCredentials(scheme="Bearer", credentials=raw_token), db)
-        except Exception:
+    if not fwd.auth_token_hash or not secrets.compare_digest(
+        computed_hash, fwd.auth_token_hash
+    ):
+        if fwd.status == "ENROLLED":
             fwd.status = "AUTHENTICATION_FAILED"
             fwd.last_error = "Invalid forwarder authentication token"
             db.commit()
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
+        raise HTTPException(401, "Invalid device credential")
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    collected_val = req.eventsCollected if req.eventsCollected is not None else (req.events_collected or 0)
-    buffered_val = req.pendingEvents if req.pendingEvents is not None else (req.events_buffered or 0)
+    collected_val = (
+        req.eventsCollected
+        if req.eventsCollected is not None
+        else (req.events_collected or 0)
+    )
+    buffered_val = (
+        req.pendingEvents
+        if req.pendingEvents is not None
+        else (req.events_buffered or 0)
+    )
     diag_status = req.collectorStatus or req.collector_status or req.channelStatus
     explicit_err = req.lastError or req.last_error
 
@@ -247,6 +363,14 @@ def heartbeat(
     fwd.buffer_utilization = req.bufferUtilization
     fwd.last_heartbeat = now
     fwd.last_authenticated_at = now
+    if req.lastCollectedAt:
+        try:
+            col_dt = datetime.datetime.fromisoformat(str(req.lastCollectedAt).replace("Z", "+00:00"))
+            fwd.last_collected_at = col_dt
+        except Exception:
+            pass
+    if req.agentVersion and computed_hash == fwd.auth_token_hash:
+        fwd.version = req.agentVersion
     if diag_status and isinstance(diag_status, dict):
         try:
             fwd.collector_status_json = json.dumps(diag_status)
@@ -258,15 +382,25 @@ def heartbeat(
                 fwd.monitored_sources = json.dumps(available_sources[:64])
             except Exception:
                 pass
-    if (req.eventsFailed > 0 and (fwd.events_delivered or 0) == 0) or req.bufferUtilization >= 90.0:
+    if (
+        req.eventsFailed > 0 and (fwd.events_delivered or 0) == 0
+    ) or req.bufferUtilization >= 90.0:
         fwd.status = "UNHEALTHY"
-        fwd.last_error = explicit_err or "High buffer utilization or event delivery failures"
+        fwd.last_error = (
+            explicit_err or "High buffer utilization or event delivery failures"
+        )
     else:
         # Preserve TELEMETRY_ACTIVE if recent indexed event exists, otherwise CONNECTED
         last_ev = fwd.last_event_indexed_at or fwd.last_event_time
         if last_ev:
-            ev_dt = last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
-            if (now - ev_dt).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
+            ev_dt = (
+                last_ev
+                if last_ev.tzinfo
+                else last_ev.replace(tzinfo=datetime.timezone.utc)
+            )
+            if (
+                now - ev_dt
+            ).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
                 fwd.status = "TELEMETRY_ACTIVE"
             else:
                 fwd.status = "CONNECTED"
@@ -281,22 +415,35 @@ def heartbeat(
             fwd.last_error = None
     db.commit()
 
-    return {"status": "acknowledged", "serverStatus": fwd.status, "timestamp": _format_utc_iso(now)}
+    return {
+        "status": "acknowledged",
+        "serverStatus": fwd.status,
+        "timestamp": _format_utc_iso(now),
+    }
+
 
 @router.post("/{forwarder_id}/events")
+@serialize_device_write
 def ingest_events(
     forwarder_id: str,
     payload: IngestionBatchRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown forwarder ID")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Unknown forwarder ID"
+        )
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked"
+        )
     if fwd.status == "SUSPENDED":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder is suspended"
+        )
 
     # Mandatory cryptographic token validation
     if not authorization:
@@ -306,10 +453,13 @@ def ingest_events(
         )
     raw_token = authorization.replace("Bearer ", "").strip()
     computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
-        fwd.status = "AUTHENTICATION_FAILED"
-        fwd.last_error = "Invalid forwarder authentication token"
-        db.commit()
+    if not fwd.auth_token_hash or not secrets.compare_digest(
+        computed_hash, fwd.auth_token_hash
+    ):
+        if fwd.status == "ENROLLED":
+            fwd.status = "AUTHENTICATION_FAILED"
+            fwd.last_error = "Invalid forwarder authentication token"
+            db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid forwarder authentication token",
@@ -320,6 +470,64 @@ def ingest_events(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"Batch size {len(payload.events)} exceeds limit of {settings.MAX_BATCH_SIZE}",
         )
+
+    if payload.deliveryProtocol not in (1, 2):
+        raise HTTPException(422, "Unsupported forwarder delivery protocol")
+    if (
+        len(json.dumps(payload.events, ensure_ascii=True).encode())
+        > settings.MAX_EVENT_PAYLOAD_BYTES
+    ):
+        raise HTTPException(413, "Batch exceeds configured payload limit")
+    if payload.deliveryProtocol == 2:
+        from backend.engine.forwarder_delivery import deliver, delivery_lock
+
+        with delivery_lock:
+            # Re-read credentials after waiting for the serialized delivery window.
+            db.refresh(fwd)
+            if fwd.revoked_at or fwd.status in ("REVOKED", "SUSPENDED"):
+                raise HTTPException(403, "Forwarder access revoked or suspended")
+            if fwd.auth_token_hash != computed_hash:
+                raise HTTPException(401, "Forwarder credential rotated")
+            outcomes, processed, rejected = deliver(db, fwd, payload.events)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            fwd.events_delivered = (fwd.events_delivered or 0) + processed
+            fwd.events_failed = (fwd.events_failed or 0) + rejected
+            fwd.last_heartbeat = fwd.last_authenticated_at = now
+            if processed or rejected:
+                fwd.last_accepted_at = now
+                fwd.last_batch_at = now
+            if processed:
+                fwd.last_event_time = fwd.last_event_indexed_at = now
+                fwd.last_collected_at = fwd.last_collected_at or now
+                fwd.status = "TELEMETRY_ACTIVE"
+            if any(r["status"] == "RETRY" for r in outcomes):
+                fwd.last_error = (
+                    "Partial delivery; unacknowledged events retained by forwarder"
+                )
+            elif rejected:
+                fwd.last_error = "Malformed events durably quarantined"
+            else:
+                fwd.last_error = None
+            db.commit()
+            if processed:
+                from backend.engine.detection_delivery import evaluate_batch
+
+                background_tasks.add_task(
+                    evaluate_batch,
+                    [r["eventId"] for r in outcomes if r["status"] == "INDEXED"],
+                )
+            return {
+                "status": "success",
+                "deliveryProtocol": 2,
+                "batchId": payload.batchId,
+                "received": len(outcomes),
+                "persisted": processed,
+                "quarantined": rejected,
+                "acceptedIds": [
+                    r["eventId"] for r in outcomes if r["status"] == "INDEXED"
+                ],
+                "receipts": outcomes,
+            }
 
     # Process and index each event through the canonical unified SIEM pipeline
     from backend.api.routers.ingest import ingest_canonical_events
@@ -345,15 +553,27 @@ def ingest_events(
     fwd.events_failed = (fwd.events_failed or 0) + quarantined_count
     fwd.last_heartbeat = now
     fwd.last_authenticated_at = now
+    if processed_count > 0 or quarantined_count > 0:
+        fwd.last_accepted_at = now
+        fwd.last_batch_at = now
     if processed_count > 0:
         fwd.last_event_time = now
         fwd.last_event_indexed_at = now
+        fwd.last_collected_at = fwd.last_collected_at or now
         fwd.status = "TELEMETRY_ACTIVE"
         fwd.last_error = None
-    elif fwd.status in ("ENROLLED", "CONNECTING", "DISCONNECTED", "ACTIVE", "AUTHENTICATION_FAILED"):
+    elif fwd.status in (
+        "ENROLLED",
+        "CONNECTING",
+        "DISCONNECTED",
+        "ACTIVE",
+        "AUTHENTICATION_FAILED",
+    ):
         fwd.status = "CONNECTED"
         fwd.last_error = None
     db.commit()
+    if res["failed"]:
+        raise HTTPException(503, "Some events failed indexing. Retry the batch.")
 
     return {
         "status": "success",
@@ -364,9 +584,17 @@ def ingest_events(
         "timestamp": _format_utc_iso(now),
     }
 
+
 _INSTALLER_DIR = pathlib.Path(__file__).resolve().parents[3] / "deploy" / "installers"
-_FORWARDER_PKG_DIR = pathlib.Path(__file__).resolve().parents[3] / "cybershark_forwarder"
-_PLACEHOLDER_HOSTS = {"get.cybershark.defense", "example.com", "example.invalid", "invalid.local"}
+_FORWARDER_PKG_DIR = (
+    pathlib.Path(__file__).resolve().parents[3] / "cybershark_forwarder"
+)
+_PLACEHOLDER_HOSTS = {
+    "get.cybershark.defense",
+    "example.com",
+    "example.invalid",
+    "invalid.local",
+}
 
 
 def build_forwarder_package_zip() -> tuple[bytes, str]:
@@ -398,38 +626,74 @@ def verify_installer_configuration(
     primary_lan_ip = detect_primary_lan_ip(lan_candidates)
     port = settings.BACKEND_PORT
     profile = settings.DEPLOYMENT_PROFILE.lower()
-    scheme_default = "https" if profile in ("staging", "production") else "http"
+    scheme_default = urllib.parse.urlparse(settings.PUBLIC_SERVER_URL).scheme or (
+        "https" if profile in ("staging", "production") else "http"
+    )
 
     local_server_url = f"{scheme_default}://127.0.0.1:{port}"
-    recommended_lan_url = f"{scheme_default}://{primary_lan_ip}:{port}" if primary_lan_ip else None
+    recommended_lan_url = (
+        f"{scheme_default}://{primary_lan_ip}:{port}" if primary_lan_ip else None
+    )
 
-    req_base = str(request.base_url).rstrip("/") if request is not None else settings.resolved_server_url
+    req_base = (
+        str(request.base_url).rstrip("/")
+        if request is not None
+        else settings.resolved_server_url
+    )
     normalized_scope = (target_scope or "").strip().lower()
 
     if server_url_override and server_url_override.strip():
         server_url = server_url_override.strip().rstrip("/")
         resolved_scope = normalized_scope or "custom"
-    elif normalized_scope == "lan" and recommended_lan_url:
-        server_url = recommended_lan_url
+    elif normalized_scope == "lan" and (
+        settings.PUBLIC_SERVER_URL or recommended_lan_url
+    ):
+        server_url = settings.PUBLIC_SERVER_URL or recommended_lan_url
         resolved_scope = "lan"
     elif normalized_scope == "local":
         server_url = local_server_url
         resolved_scope = "local"
     else:
         server_url = (settings.PUBLIC_SERVER_URL.strip() or req_base).rstrip("/")
-        resolved_scope = "lan" if primary_lan_ip and primary_lan_ip in server_url else "local"
+        resolved_scope = (
+            "lan" if primary_lan_ip and primary_lan_ip in server_url else "local"
+        )
 
     # Never emit wildcard bind address 0.0.0.0 / :: to remote installers
+    def check_base_url(value):
+        # These strings are interpolated into installer commands. Accept URL-safe origins and simple base paths only.
+        if not re.fullmatch(
+            r"https?://(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~-]+)*",
+            value,
+        ):
+            raise HTTPException(
+                422,
+                "Use a valid HTTP or HTTPS server URL without credentials, query or fragment",
+            )
+        try:
+            target = urllib.parse.urlsplit(value)
+            if target.port == 0:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, "Invalid hostname or port")
+
+    check_base_url(server_url)
     parsed_srv = urllib.parse.urlparse(server_url)
     if parsed_srv.hostname in ("0.0.0.0", "::", ""):
         replacement_host = primary_lan_ip or "127.0.0.1"
         srv_port = parsed_srv.port or port
-        server_url = f"{parsed_srv.scheme or scheme_default}://{replacement_host}:{srv_port}"
+        server_url = (
+            f"{parsed_srv.scheme or scheme_default}://{replacement_host}:{srv_port}"
+        )
 
     if installer_base_override and installer_base_override.strip():
         installer_base = installer_base_override.strip().rstrip("/")
     elif server_url_override or normalized_scope in ("lan", "local"):
-        installer_base = (settings.INSTALLER_BASE_URL.strip() if settings.INSTALLER_BASE_URL.strip() and not normalized_scope else server_url).rstrip("/")
+        installer_base = (
+            settings.INSTALLER_BASE_URL.strip()
+            if settings.INSTALLER_BASE_URL.strip() and not normalized_scope
+            else server_url
+        ).rstrip("/")
     else:
         installer_base = (settings.INSTALLER_BASE_URL.strip() or server_url).rstrip("/")
 
@@ -437,6 +701,7 @@ def verify_installer_configuration(
     lan_guidance: List[str] = []
     status_val = "INSTALLER_AVAILABLE"
 
+    check_base_url(installer_base)
     parsed = urllib.parse.urlparse(installer_base)
     host = parsed.hostname or ""
     if not parsed.scheme or not host:
@@ -447,17 +712,46 @@ def verify_installer_configuration(
         diagnostics.append(f"Placeholder domain '{host}' is not allowed.")
     elif profile in ("staging", "production") and parsed.scheme.lower() != "https":
         status_val = "INVALID_CONFIGURATION"
-        diagnostics.append(f"Deployment profile '{profile}' requires HTTPS for installerBaseUrl.")
-    elif profile == "lan" and parsed.scheme.lower() != "https" and not is_private_lan_host(host):
+        diagnostics.append(
+            f"Deployment profile '{profile}' requires HTTPS for installerBaseUrl."
+        )
+    elif (
+        profile == "lan"
+        and parsed.scheme.lower() != "https"
+        and not is_private_lan_host(host)
+    ):
         status_val = "INVALID_CONFIGURATION"
-        diagnostics.append("LAN deployment over non-RFC1918 addresses requires HTTPS for installerBaseUrl.")
-    elif profile in ("staging", "production") and host.lower() in ("localhost", "127.0.0.1"):
+        diagnostics.append(
+            "LAN deployment over non-RFC1918 addresses requires HTTPS for installerBaseUrl."
+        )
+    elif profile in ("staging", "production") and host.lower() in (
+        "localhost",
+        "127.0.0.1",
+    ):
         status_val = "INVALID_CONFIGURATION"
-        diagnostics.append(f"Deployment profile '{profile}' requires a real hostname, not loopback '{host}'.")
+        diagnostics.append(
+            f"Deployment profile '{profile}' requires a real hostname, not loopback '{host}'."
+        )
 
-    if status_val == "INSTALLER_AVAILABLE" and host not in ("testserver", "localhost", "127.0.0.1"):
+    if parsed_srv.scheme != "https" and (
+        profile in ("production", "staging")
+        or (
+            parsed_srv.hostname not in ("127.0.0.1", "::1", "localhost", "testserver")
+            and not is_private_lan_host(parsed_srv.hostname)
+        )
+    ):
+        status_val = "INVALID_CONFIGURATION"
+        diagnostics.append("Use HTTPS for the receiver outside an isolated local lab.")
+
+    if status_val == "INSTALLER_AVAILABLE" and host not in (
+        "testserver",
+        "localhost",
+        "127.0.0.1",
+    ):
         try:
-            socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+            socket.getaddrinfo(
+                host, parsed.port or (443 if parsed.scheme == "https" else 80)
+            )
         except socket.gaierror as exc:
             status_val = "SERVER_UNREACHABLE"
             diagnostics.append(f"DNS resolution failed for '{host}': {exc}")
@@ -516,7 +810,13 @@ def verify_installer_configuration(
     }
 
 
-def _issue_enrollment_token(db: Session, org_id: str, actor: str, expires_in_hours: int = 24) -> tuple[str, EnrollmentTokenModel]:
+def _issue_enrollment_token(
+    db: Session,
+    org_id: str,
+    actor: str,
+    expires_in_hours: int = 24,
+    actor_role: str = "ADMIN",
+) -> tuple[str, EnrollmentTokenModel]:
     raw_token = f"CSDS-ENROLL-{secrets.token_hex(12).upper()}"
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -529,21 +829,16 @@ def _issue_enrollment_token(db: Session, org_id: str, actor: str, expires_in_hou
         expires_at=now + datetime.timedelta(hours=expires_in_hours),
     )
     db.add(tok)
-    db.add(
-        AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
-            org_id=org_id,
-            actor=actor,
-            actor_role="ADMIN",
-            action="FORWARDER_TOKEN_ISSUED",
-            entity_type="ENROLLMENT_TOKEN",
-            entity_id=tok.id,
-            hash_sha256=hashlib.sha256(f"ISSUE:{tok.id}:{now.isoformat()}".encode("utf-8")).hexdigest(),
-            status="VERIFIED",
-            metadata_json=json.dumps({"tokenPrefix": tok.token_prefix, "expiresAt": tok.expires_at.isoformat()}),
-        )
+    log_audit_event(
+        db,
+        actor,
+        actor_role,
+        "FORWARDER_TOKEN_ISSUED",
+        "ENROLLMENT_TOKEN",
+        tok.id,
+        org_id=org_id,
+        metadata={"expiresAt": tok.expires_at.isoformat()},
     )
-    db.commit()
     return raw_token, tok
 
 
@@ -554,7 +849,9 @@ def get_installer_status(
     serverUrl: Optional[str] = None,
     current_user: UserModel = Depends(get_current_user),
 ):
-    return verify_installer_configuration(request, target_scope=targetScope, server_url_override=serverUrl)
+    return verify_installer_configuration(
+        request, target_scope=targetScope, server_url_override=serverUrl
+    )
 
 
 @router.get("/tokens")
@@ -563,38 +860,45 @@ def list_enrollment_tokens(
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    rows = db.query(EnrollmentTokenModel).filter(EnrollmentTokenModel.org_id == tenant_id).order_by(EnrollmentTokenModel.created_at.desc()).limit(50).all()
+    rows = (
+        db.query(EnrollmentTokenModel)
+        .filter(EnrollmentTokenModel.org_id == tenant_id)
+        .order_by(EnrollmentTokenModel.created_at.desc())
+        .limit(50)
+        .all()
+    )
     return [r.to_dict() for r in rows]
 
 
 @router.post("/tokens/{token_id}/revoke")
+@serialize_device_write
 def revoke_enrollment_token(
     token_id: str,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    tok = db.query(EnrollmentTokenModel).filter(EnrollmentTokenModel.id == token_id).first()
+    tok = (
+        db.query(EnrollmentTokenModel)
+        .filter(EnrollmentTokenModel.id == token_id)
+        .first()
+    )
     if not tok:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Enrollment token not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Enrollment token not found"
+        )
     verify_tenant_access(tok.org_id, tenant_id)
     now = datetime.datetime.now(datetime.timezone.utc)
     tok.revoked_at = now
-    db.add(
-        AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
-            org_id=tok.org_id,
-            actor=current_user.email,
-            actor_role="ADMIN",
-            action="FORWARDER_TOKEN_REVOKED",
-            entity_type="ENROLLMENT_TOKEN",
-            entity_id=tok.id,
-            hash_sha256=hashlib.sha256(f"REVOKE_TOK:{tok.id}:{now.isoformat()}".encode("utf-8")).hexdigest(),
-            status="VERIFIED",
-            metadata_json=json.dumps({"tokenPrefix": tok.token_prefix}),
-        )
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "FORWARDER_TOKEN_REVOKED",
+        "ENROLLMENT_TOKEN",
+        tok.id,
+        org_id=tok.org_id,
     )
-    db.commit()
     return {"status": "revoked", "tokenId": token_id}
 
 
@@ -610,26 +914,41 @@ def generate_enrollment_token(
 ):
     """Generates a single-use, org-bound enrollment token and verified OS installer commands."""
     expires_hours = req.expiresInHours if req else 24
-    raw_token, tok = _issue_enrollment_token(db, tenant_id, current_user.email, expires_in_hours=expires_hours)
     inst = verify_installer_configuration(
         request,
         target_scope=(req.targetScope if req and req.targetScope else targetScope),
         server_url_override=(req.serverUrl if req and req.serverUrl else serverUrl),
         installer_base_override=(req.installerBaseUrl if req else None),
     )
+    raw_token, tok = _issue_enrollment_token(
+        db,
+        tenant_id,
+        current_user.email,
+        actor_role=current_user.role,
+        expires_in_hours=expires_hours,
+    )
     available = inst["installerStatus"] == "INSTALLER_AVAILABLE"
 
     win_cmd = (
-        f"$s = Join-Path $env:TEMP 'cybershark-install.ps1'; "
-        f"Invoke-WebRequest -Uri '{inst['windowsInstallerUrl']}' -OutFile $s -UseBasicParsing; "
-        f"& $s -Server '{inst['serverUrl']}' -InstallerBaseUrl '{inst['installerBaseUrl']}' -Token '{raw_token}'"
-    ) if available else None
+        (
+            f"$ProgressPreference = 'SilentlyContinue'; "
+            f"$s = Join-Path $env:TEMP 'cybershark-install.ps1'; "
+            f"Invoke-WebRequest -Uri '{inst['windowsInstallerUrl']}' -OutFile $s -UseBasicParsing; "
+            f"& $s -Server '{inst['serverUrl']}' -InstallerBaseUrl '{inst['installerBaseUrl']}' -Token '{raw_token}'"
+        )
+        if available
+        else None
+    )
 
     lin_cmd = (
-        f"curl -fsSL '{inst['linuxInstallerUrl']}' -o /tmp/cybershark-install.sh && "
-        f"chmod +x /tmp/cybershark-install.sh && "
-        f"sudo /tmp/cybershark-install.sh --server '{inst['serverUrl']}' --installer-url '{inst['installerBaseUrl']}' --token '{raw_token}'"
-    ) if available else None
+        (
+            f"curl -fsSL '{inst['linuxInstallerUrl']}' -o /tmp/cybershark-install.sh && "
+            f"chmod +x /tmp/cybershark-install.sh && "
+            f"sudo /tmp/cybershark-install.sh --server '{inst['serverUrl']}' --installer-url '{inst['installerBaseUrl']}' --token '{raw_token}'"
+        )
+        if available
+        else None
+    )
 
     return {
         "tokenId": tok.id,
@@ -640,28 +959,89 @@ def generate_enrollment_token(
         **inst,
     }
 
-def evaluate_forwarder_state(fwd: ForwarderModel, heartbeat_timeout_seconds: Optional[int] = None) -> str:
+
+def evaluate_forwarder_state(
+    fwd: ForwarderModel, heartbeat_timeout_seconds: Optional[int] = None
+) -> str:
     """Authoritative server-side state evaluator for the forwarder lifecycle."""
-    hb_timeout = heartbeat_timeout_seconds if heartbeat_timeout_seconds is not None else settings.AGENT_CONNECTED_TIMEOUT_SECONDS
+    hb_timeout = (
+        heartbeat_timeout_seconds
+        if heartbeat_timeout_seconds is not None
+        else settings.AGENT_CONNECTED_TIMEOUT_SECONDS
+    )
     if fwd.status == "REVOKED" or fwd.revoked_at is not None:
         fwd.status = "REVOKED"
         return "REVOKED"
-    if fwd.status in ("SUSPENDED", "AUTHENTICATION_FAILED", "UNHEALTHY"):
+    if fwd.status in ("SUSPENDED", "AUTHENTICATION_FAILED"):
         return fwd.status
     now = datetime.datetime.now(datetime.timezone.utc)
     if fwd.last_heartbeat:
-        hb_dt = fwd.last_heartbeat if fwd.last_heartbeat.tzinfo else fwd.last_heartbeat.replace(tzinfo=datetime.timezone.utc)
-        if (now - hb_dt).total_seconds() > hb_timeout and fwd.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED", "CONNECTING"):
+        hb_dt = (
+            fwd.last_heartbeat
+            if fwd.last_heartbeat.tzinfo
+            else fwd.last_heartbeat.replace(tzinfo=datetime.timezone.utc)
+        )
+        if (now - hb_dt).total_seconds() > hb_timeout and fwd.status in (
+            "CONNECTED",
+            "TELEMETRY_ACTIVE",
+            "ACTIVE",
+            "ENROLLED",
+            "CONNECTING",
+            "UNHEALTHY",
+        ):
             fwd.status = "DISCONNECTED"
             return "DISCONNECTED"
     last_ev = fwd.last_event_indexed_at or fwd.last_event_time
     if fwd.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE") and last_ev:
-        ev_dt = last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
-        if (now - ev_dt).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
+        ev_dt = (
+            last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
+        )
+        if (
+            now - ev_dt
+        ).total_seconds() <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
             fwd.status = "TELEMETRY_ACTIVE"
         else:
             fwd.status = "CONNECTED"
     return fwd.status
+
+
+def compute_canonical_health_state(db: Session, fwd: ForwarderModel) -> str:
+    """Resolve Phase 3 Section 6 canonical 10-state health classification without breaking legacy status values."""
+    from backend.database.models import SourceMonitorModel
+    from backend.engine.source_monitor import state as monitor_state
+
+    st = str(fwd.status or "").upper()
+    if st == "REVOKED" or fwd.revoked_at is not None:
+        return "REVOKED"
+    if st == "SUSPENDED":
+        return "SUSPENDED"
+    if st == "DISCONNECTED":
+        return "DISCONNECTED"
+    if st in ("UNHEALTHY", "AUTHENTICATION_FAILED") or (fwd.buffer_utilization or 0.0) >= 85.0:
+        return "DEGRADED"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    monitors = db.query(SourceMonitorModel).filter(
+        SourceMonitorModel.org_id == fwd.org_id,
+        SourceMonitorModel.forwarder_id == fwd.id,
+        SourceMonitorModel.expected_minutes > 0,
+    ).all()
+    if monitors:
+        src_states = {monitor_state(m, now) for m in monitors}
+        if "SILENT" in src_states:
+            return "SILENT"
+        if "DELAYED" in src_states:
+            return "DELAYED"
+    last_ev = fwd.last_event_indexed_at or fwd.last_event_time
+    if last_ev:
+        ev_dt = last_ev if last_ev.tzinfo else last_ev.replace(tzinfo=datetime.timezone.utc)
+        age_s = (now - ev_dt).total_seconds()
+        if age_s > settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS * 2:
+            return "STALE"
+        if age_s <= settings.AGENT_TELEMETRY_ACTIVE_THRESHOLD_SECONDS:
+            return "HEALTHY"
+    if st in ("CONNECTED", "ACTIVE", "TELEMETRY_ACTIVE"):
+        return "CONNECTED"
+    return "UNKNOWN"
 
 
 def _map_engine_agent(ag: Dict[str, Any]) -> Dict[str, Any]:
@@ -676,8 +1056,16 @@ def _map_engine_agent(ag: Dict[str, Any]) -> Dict[str, Any]:
         "pending": "ENROLLED",
         "never_connected": "NEVER_CONNECTED",
     }.get(raw_status, raw_status.upper())
-    ver = sanitize_engine_brand(ag.get("version") or "").replace("CyberShark Engine", "CyberShark Forwarder").strip()
-    groups = ag.get("group") if isinstance(ag.get("group"), list) else ([ag["group"]] if ag.get("group") else ["default"])
+    ver = (
+        sanitize_engine_brand(ag.get("version") or "")
+        .replace("CyberShark Engine", "CyberShark Forwarder")
+        .strip()
+    )
+    groups = (
+        ag.get("group")
+        if isinstance(ag.get("group"), list)
+        else ([ag["group"]] if ag.get("group") else ["default"])
+    )
     return {
         "id": str(ag.get("id") or ""),
         "forwarderId": str(ag.get("id") or ""),
@@ -695,7 +1083,10 @@ def _map_engine_agent(ag: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-@router.get("/engine/overview")
+@router.get(
+    "/engine/overview",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
 async def get_engine_forwarders_overview(
     status_filter: Optional[str] = None,
     group: Optional[str] = None,
@@ -704,9 +1095,18 @@ async def get_engine_forwarders_overview(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Live CyberShark Engine agent summary (active/disconnected/pending/never_connected) and groups."""
-    counts = {"active": 0, "disconnected": 0, "pending": 0, "never_connected": 0, "total": 0}
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
+    counts = {
+        "active": 0,
+        "disconnected": 0,
+        "pending": 0,
+        "never_connected": 0,
+        "total": 0,
+    }
     try:
-        ag_res = await wazuh_client.list_agents(status=status_filter, group=group, search=search)
+        ag_res = await wazuh_client.list_agents(
+            status=status_filter, group=group, search=search
+        )
         raw_agents = (ag_res.get("data") or {}).get("affected_items", [])
         mapped = [_map_engine_agent(a) for a in raw_agents]
         for a in mapped:
@@ -716,7 +1116,11 @@ async def get_engine_forwarders_overview(
         counts["total"] = len(mapped)
         grp_res = await wazuh_client.list_groups()
         groups = [
-            {"name": g.get("name"), "count": g.get("count", 0), "mergedSum": g.get("mergedSum")}
+            {
+                "name": g.get("name"),
+                "count": g.get("count", 0),
+                "mergedSum": g.get("mergedSum"),
+            }
             for g in (grp_res.get("data") or {}).get("affected_items", [])
         ]
         return {
@@ -738,14 +1142,25 @@ async def get_engine_forwarders_overview(
         }
 
 
-@router.get("/groups")
-async def list_forwarder_groups(current_user: UserModel = Depends(get_current_user)):
+@router.get(
+    "/groups",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
+async def list_forwarder_groups(
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.list_groups()
         groups = (res.get("data") or {}).get("affected_items", [])
         return {"engine_connected": True, "engine_error": None, "groups": groups}
     except Exception as exc:
-        return {"engine_connected": False, "engine_error": sanitize_engine_brand(exc), "groups": []}
+        return {
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+            "groups": [],
+        }
 
 
 @router.get("/onboarding/commands")
@@ -767,6 +1182,7 @@ def get_onboarding_commands(
     ps_name_flag = f"-AgentName '{agentName}' " if agentName else ""
 
     powershell_cmd = (
+        f"$ProgressPreference = 'SilentlyContinue'; "
         f"$s = Join-Path $env:TEMP 'cybershark-forwarder-setup.ps1'; "
         f"Invoke-WebRequest -Uri '{inst['windowsInstallerUrl']}' -OutFile $s -UseBasicParsing; "
         f"& $s -ManagerHost '{mgr_host}' -Server '{inst['serverUrl']}' -Group '{group}' {ps_name_flag}-Brand 'CyberShark Forwarder'"
@@ -787,29 +1203,43 @@ def get_onboarding_commands(
     }
 
 
-@router.get("/summary")
+@router.get(
+    "/summary",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
 async def get_forwarders_summary(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Authoritative single-source-of-truth fleet metrics (DB Forwarders + CyberShark Engine)."""
-    forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
-    changed = False
+    forwarders = (
+        db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
+    )
     for f in forwarders:
-        prev = f.status
-        if evaluate_forwarder_state(f) != prev:
-            changed = True
-    if changed:
-        db.commit()
+        db.expunge(f)
+        evaluate_forwarder_state(f)
 
     non_revoked = [f for f in forwarders if f.status not in ("REVOKED", "SUSPENDED")]
-    authenticated = [f for f in non_revoked if f.auth_token_hash and f.status != "AUTHENTICATION_FAILED"]
-    connected = [f for f in non_revoked if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED")]
+    authenticated = [
+        f
+        for f in non_revoked
+        if f.auth_token_hash and f.status != "AUTHENTICATION_FAILED"
+    ]
+    connected = [
+        f
+        for f in non_revoked
+        if f.status in ("CONNECTED", "TELEMETRY_ACTIVE", "ACTIVE", "ENROLLED")
+    ]
     telemetry_active = [f for f in non_revoked if f.status == "TELEMETRY_ACTIVE"]
 
-    avg_buf = round(
-        sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked), 1
-    ) if non_revoked else 0.0
+    avg_buf = (
+        round(
+            sum((f.buffer_utilization or 0.0) for f in non_revoked) / len(non_revoked),
+            1,
+        )
+        if non_revoked
+        else 0.0
+    )
 
     engine_counts = {"active": 0, "disconnected": 0, "pending": 0, "never_connected": 0}
     engine_connected = False
@@ -830,11 +1260,14 @@ async def get_forwarders_summary(
         "enrolledForwarders": len(non_revoked),
         "authenticatedDevices": len(authenticated),
         "connectedDevices": max(len(connected), engine_counts["active"]),
-        "telemetryActiveDevices": max(len(telemetry_active), engine_counts["active"]),
-        "disconnectedDevices": sum(1 for f in forwarders if f.status == "DISCONNECTED") + engine_counts["disconnected"],
+        "telemetryActiveDevices": len(telemetry_active),
+        "disconnectedDevices": sum(1 for f in forwarders if f.status == "DISCONNECTED")
+        + engine_counts["disconnected"],
         "suspendedDevices": sum(1 for f in forwarders if f.status == "SUSPENDED"),
         "unhealthyDevices": sum(1 for f in forwarders if f.status == "UNHEALTHY"),
-        "authFailedDevices": sum(1 for f in forwarders if f.status == "AUTHENTICATION_FAILED"),
+        "authFailedDevices": sum(
+            1 for f in forwarders if f.status == "AUTHENTICATION_FAILED"
+        ),
         "revokedDevices": sum(1 for f in forwarders if f.status == "REVOKED"),
         "active": engine_counts["active"],
         "disconnected": engine_counts["disconnected"],
@@ -848,19 +1281,20 @@ async def get_forwarders_summary(
     }
 
 
-@router.get("")
+@router.get(
+    "",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
 async def list_forwarders(
     db: Session = Depends(get_db),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
-    forwarders = db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
-    changed = False
+    forwarders = (
+        db.query(ForwarderModel).filter(ForwarderModel.org_id == tenant_id).all()
+    )
     for f in forwarders:
-        prev = f.status
-        if evaluate_forwarder_state(f) != prev:
-            changed = True
-    if changed:
-        db.commit()
+        db.expunge(f)
+        evaluate_forwarder_state(f)
     rows = [f.to_dict() for f in forwarders]
     if tenant_id == "ORG-CYBERSHARK" and settings.WAZUH_API_PASSWORD:
         try:
@@ -869,7 +1303,10 @@ async def list_forwarders(
             known_ids = {str(r.get("id", "")) for r in rows}
             for ag in (ag_res.get("data") or {}).get("affected_items", []):
                 mapped = _map_engine_agent(ag)
-                if mapped["id"] not in known_ids and str(mapped["hostname"]).lower() not in known_hosts:
+                if (
+                    mapped["id"] not in known_ids
+                    and str(mapped["hostname"]).lower() not in known_hosts
+                ):
                     rows.append(mapped)
         except Exception:
             pass
@@ -880,12 +1317,24 @@ async def list_forwarders(
 async def restart_forwarder_agent(
     forwarder_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.restart_agent(forwarder_id)
-        return {"restarted": True, "forwarderId": forwarder_id, "engine_connected": True, "data": res.get("data")}
+        return {
+            "restarted": True,
+            "forwarderId": forwarder_id,
+            "engine_connected": True,
+            "data": res.get("data"),
+        }
     except Exception as exc:
-        return {"restarted": False, "forwarderId": forwarder_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+        return {
+            "restarted": False,
+            "forwarderId": forwarder_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+        }
 
 
 @router.delete("/{forwarder_id}")
@@ -898,14 +1347,25 @@ async def delete_forwarder_agent(
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if fwd:
         verify_tenant_access(fwd.org_id, tenant_id)
-        db.delete(fwd)
-        db.commit()
-        return {"deleted": True, "forwarderId": forwarder_id, "source": "database"}
+        raise HTTPException(
+            409, "Revoke this enrolled forwarder to preserve its logs and audit history"
+        )
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.remove_agents([forwarder_id])
-        return {"deleted": True, "forwarderId": forwarder_id, "engine_connected": True, "data": res.get("data")}
+        return {
+            "deleted": True,
+            "forwarderId": forwarder_id,
+            "engine_connected": True,
+            "data": res.get("data"),
+        }
     except Exception as exc:
-        return {"deleted": False, "forwarderId": forwarder_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+        return {
+            "deleted": False,
+            "forwarderId": forwarder_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+        }
 
 
 @router.put("/{forwarder_id}/group/{group_id}")
@@ -913,12 +1373,26 @@ async def assign_forwarder_group(
     forwarder_id: str,
     group_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.assign_agent_to_group(forwarder_id, group_id)
-        return {"assigned": True, "forwarderId": forwarder_id, "group": group_id, "engine_connected": True, "data": res.get("data")}
+        return {
+            "assigned": True,
+            "forwarderId": forwarder_id,
+            "group": group_id,
+            "engine_connected": True,
+            "data": res.get("data"),
+        }
     except Exception as exc:
-        return {"assigned": False, "forwarderId": forwarder_id, "group": group_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+        return {
+            "assigned": False,
+            "forwarderId": forwarder_id,
+            "group": group_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+        }
 
 
 @router.delete("/{forwarder_id}/group/{group_id}")
@@ -926,12 +1400,59 @@ async def remove_forwarder_group(
     forwarder_id: str,
     group_id: str,
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
+    verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.remove_agent_from_group(forwarder_id, group_id)
-        return {"removed": True, "forwarderId": forwarder_id, "group": group_id, "engine_connected": True, "data": res.get("data")}
+        return {
+            "removed": True,
+            "forwarderId": forwarder_id,
+            "group": group_id,
+            "engine_connected": True,
+            "data": res.get("data"),
+        }
     except Exception as exc:
-        return {"removed": False, "forwarderId": forwarder_id, "group": group_id, "engine_connected": False, "engine_error": sanitize_engine_brand(exc)}
+        return {
+            "removed": False,
+            "forwarderId": forwarder_id,
+            "group": group_id,
+            "engine_connected": False,
+            "engine_error": sanitize_engine_brand(exc),
+        }
+
+
+@router.get(
+    "/{forwarder_id}/delivery-quarantine",
+    dependencies=[Depends(require_permission("VIEW_EVENTS"))],
+)
+def delivery_quarantine(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    actor: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
+    tenant: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import ForwarderReceiptModel
+
+    if not db.query(ForwarderModel).filter_by(id=forwarder_id, org_id=tenant).first():
+        raise HTTPException(404, "Forwarder not found")
+    rows = (
+        db.query(ForwarderReceiptModel)
+        .filter_by(org_id=tenant, forwarder_id=forwarder_id, disposition="QUARANTINED")
+        .order_by(ForwarderReceiptModel.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    return [
+        {
+            "eventId": r.id,
+            "sourceId": r.source_event_id,
+            "reason": r.reason,
+            "payload": json.loads(r.raw_payload),
+            "at": _format_utc_iso(r.created_at),
+        }
+        for r in rows
+    ]
 
 
 @router.get("/{forwarder_id}/self-status")
@@ -942,29 +1463,48 @@ def get_forwarder_self_status(
 ):
     """Device-authenticated verification endpoint used by installers to confirm server-side enrollment & indexing."""
     if not authorization:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing forwarder Bearer token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing forwarder Bearer token",
+        )
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
-    if fwd.status == "REVOKED" or fwd.revoked_at is not None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forwarder enrollment revoked")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
+    if fwd.status in ("REVOKED", "SUSPENDED") or fwd.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forwarder suspended or revoked",
+        )
     raw_token = authorization.replace("Bearer ", "").strip()
     computed_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    if not fwd.auth_token_hash or computed_hash != fwd.auth_token_hash:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid forwarder authentication token")
-    prev = fwd.status
-    if evaluate_forwarder_state(fwd) != prev:
-        db.commit()
+    if not fwd.auth_token_hash or not secrets.compare_digest(
+        computed_hash, fwd.auth_token_hash
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid forwarder authentication token",
+        )
+    db.expunge(fwd)
+    evaluate_forwarder_state(fwd)
     return {
         "forwarderId": fwd.id,
         "status": fwd.status,
         "lastHeartbeat": fwd.last_heartbeat.isoformat() if fwd.last_heartbeat else None,
-        "lastEventIndexedAt": (fwd.last_event_indexed_at or fwd.last_event_time).isoformat() if (fwd.last_event_indexed_at or fwd.last_event_time) else None,
+        "lastEventIndexedAt": (
+            fwd.last_event_indexed_at or fwd.last_event_time
+        ).isoformat()
+        if (fwd.last_event_indexed_at or fwd.last_event_time)
+        else None,
         "eventsDelivered": fwd.events_delivered or 0,
     }
 
 
-@router.get("/{forwarder_id}/health")
+@router.get(
+    "/{forwarder_id}/health",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
 def get_forwarder_health(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -973,14 +1513,91 @@ def get_forwarder_health(
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
-    prev = fwd.status
-    if evaluate_forwarder_state(fwd) != prev:
-        db.commit()
-    return fwd.to_dict()
+    evaluate_forwarder_state(fwd)
+    health_state = compute_canonical_health_state(db, fwd)
+    payload = fwd.to_dict()
+    payload["healthState"] = health_state
+    db.expunge(fwd)
+    return payload
 
-@router.get("/{forwarder_id}/config")
+
+@router.get(
+    "/{forwarder_id}/reconcile",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS", "VIEW_EVENTS"))],
+)
+def reconcile_forwarder_counters(
+    forwarder_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Reconcile unique-ID forwarder telemetry counters across endpoint buffer, receipts, EventStore, and detection jobs."""
+    from backend.database.models import ForwarderReceiptModel, PendingDetectionModel
+
+    fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
+    if not fwd:
+        raise HTTPException(status_code=404, detail="Forwarder not found")
+    verify_tenant_access(fwd.org_id, tenant_id)
+
+    receipts = db.query(ForwarderReceiptModel).filter(
+        ForwarderReceiptModel.org_id == tenant_id,
+        ForwarderReceiptModel.forwarder_id == forwarder_id,
+    ).all()
+    indexed_receipts = sum(1 for r in receipts if r.disposition == "INDEXED")
+    quarantined_receipts = sum(1 for r in receipts if r.disposition == "QUARANTINED")
+    pending_detection_count = db.query(PendingDetectionModel).filter(
+        PendingDetectionModel.org_id == tenant_id,
+        PendingDetectionModel.forwarder_id == forwarder_id,
+    ).count()
+    _, stored_total = event_store.query_events(org_id=tenant_id, agent_id=forwarder_id, limit=1)
+    collected = int(fwd.events_collected or 0)
+    delivered = int(fwd.events_delivered or 0)
+    pending_spool = int(fwd.pending_events or 0)
+    accepted = max(delivered, indexed_receipts + quarantined_receipts)
+    indexed = max(indexed_receipts, stored_total) if receipts else delivered
+    evaluated = max(0, indexed_receipts - pending_detection_count) if receipts else max(0, delivered - pending_detection_count)
+    # Missing events only when endpoint collected count exceeds buffered + accepted/failed server totals
+    accounted = pending_spool + accepted + int(fwd.events_failed or 0)
+    missing = max(0, collected - accounted) if collected > 0 else 0
+
+    return {
+        "forwarderId": forwarder_id,
+        "orgId": tenant_id,
+        "healthState": compute_canonical_health_state(db, fwd),
+        "timestamps": {
+            "lastAuthenticatedHeartbeat": _format_utc_iso(fwd.last_authenticated_at or fwd.last_heartbeat) if (fwd.last_authenticated_at or fwd.last_heartbeat) else None,
+            "lastCollectedEvent": _format_utc_iso(fwd.last_collected_at) if fwd.last_collected_at else None,
+            "lastAcceptedEvent": _format_utc_iso(fwd.last_accepted_at) if fwd.last_accepted_at else None,
+            "lastIndexedEvent": _format_utc_iso(fwd.last_event_indexed_at or fwd.last_event_time) if (fwd.last_event_indexed_at or fwd.last_event_time) else None,
+            "lastEvaluatedEvent": _format_utc_iso(fwd.last_evaluated_at) if fwd.last_evaluated_at else None,
+            "lastSuccessfulBatch": _format_utc_iso(fwd.last_batch_at) if fwd.last_batch_at else None,
+            "lastConfigSync": _format_utc_iso(fwd.last_config_sync_at) if fwd.last_config_sync_at else None,
+        },
+        "counters": {
+            "producedEvents": collected,
+            "collectedEvents": collected,
+            "bufferedEvents": pending_spool,
+            "transmittedEvents": delivered,
+            "acceptedEvents": accepted,
+            "indexedEvents": indexed,
+            "evaluatedEvents": evaluated,
+            "quarantinedEvents": max(quarantined_receipts, len([q for q in event_store.get_quarantined_events(org_id=tenant_id, limit=5000) if q.get("forwarderId") == forwarder_id])),
+            "rejectedEvents": int(fwd.events_failed or 0),
+            "pendingEvents": pending_spool + pending_detection_count,
+            "pendingDetectionJobs": pending_detection_count,
+            "missingEvents": missing,
+        },
+    }
+
+
+@router.get(
+    "/{forwarder_id}/config",
+    dependencies=[Depends(require_any_permission("VIEW_ALERTS", "MANAGE_FORWARDERS"))],
+)
 def get_forwarder_config(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -989,17 +1606,27 @@ def get_forwarder_config(
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
+    fwd.last_config_sync_at = datetime.datetime.now(datetime.timezone.utc)
+    db.commit()
     return {
         "forwarderId": forwarder_id,
         "configVersion": fwd.config_version,
-        "collectionChannels": ["Security", "System", "Sysmon"],
+        "lastConfigSyncAt": _format_utc_iso(fwd.last_config_sync_at),
+        "collectionChannels": (fwd.to_dict().get("collectorStatus") or {}).get(
+            "activeChannels", []
+        ),
         "batchFlushIntervalMs": 1500,
         "maxBatchSize": 100,
+        "compressionEnabled": True,
     }
 
+
 @router.post("/{forwarder_id}/revoke")
+@serialize_device_write
 def revoke_forwarder(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -1008,41 +1635,45 @@ def revoke_forwarder(
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
     now = datetime.datetime.now(datetime.timezone.utc)
     fwd.status = "REVOKED"
     fwd.revoked_at = now
     fwd.auth_token_hash = ""
     fwd.last_error = f"Revoked by {current_user.email}"
-    db.add(
-        AuditEntryModel(
-            id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
-            org_id=fwd.org_id,
-            actor=current_user.email,
-            actor_role="ADMIN",
-            action="FORWARDER_REVOKED",
-            entity_type="FORWARDER",
-            entity_id=forwarder_id,
-            hash_sha256=hashlib.sha256(f"REVOKE:{forwarder_id}:{now.isoformat()}".encode("utf-8")).hexdigest(),
-            status="VERIFIED",
-            metadata_json=json.dumps({"hostname": fwd.hostname, "revokedAt": now.isoformat()}),
-        )
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "FORWARDER_REVOKED",
+        "FORWARDER",
+        forwarder_id,
+        org_id=tenant_id,
+        metadata={"hostname": fwd.hostname, "revokedAt": now.isoformat()},
     )
-    db.commit()
 
     # Terminate any active WebSocket session for this device
     try:
         import anyio
+
         from backend.main import ws_manager
+
         anyio.from_thread.run(ws_manager.disconnect_device, forwarder_id)
     except Exception:
         pass
 
-    return {"status": "revoked", "forwarderId": forwarder_id, "revokedAt": now.isoformat()}
+    return {
+        "status": "revoked",
+        "forwarderId": forwarder_id,
+        "revokedAt": now.isoformat(),
+    }
 
 
 @router.post("/{forwarder_id}/suspend")
+@serialize_device_write
 def suspend_forwarder(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -1051,17 +1682,31 @@ def suspend_forwarder(
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
     if fwd.status == "REVOKED":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot suspend a revoked forwarder")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot suspend a revoked forwarder",
+        )
     fwd.status = "SUSPENDED"
     fwd.last_error = f"Suspended by {current_user.email}"
-    db.commit()
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "FORWARDER_SUSPENDED",
+        "FORWARDER",
+        forwarder_id,
+        org_id=tenant_id,
+    )
     return {"status": "SUSPENDED", "forwarderId": forwarder_id}
 
 
 @router.post("/{forwarder_id}/unsuspend")
+@serialize_device_write
 def unsuspend_forwarder(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -1070,22 +1715,38 @@ def unsuspend_forwarder(
 ):
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
     if fwd.status != "SUSPENDED":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Forwarder is not suspended")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Forwarder is not suspended"
+        )
     fwd.status = "DISCONNECTED"
     fwd.last_error = None
-    db.commit()
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "FORWARDER_RESUMED",
+        "FORWARDER",
+        forwarder_id,
+        org_id=tenant_id,
+    )
     return {"status": "DISCONNECTED", "forwarderId": forwarder_id}
 
 
 class OnboardingPackageRequest(BaseModel):
     osFamily: str  # windows_10_11, windows_server, ubuntu, debian, rhel, linux_other
-    collectionProfile: str = "basic"  # basic, auth, advanced_edr, server_security, custom
+    collectionProfile: str = Field(
+        default="basic", pattern=r"^(basic|auth|advanced_edr|server_security|custom)$"
+    )  # basic, auth, advanced_edr, server_security, custom
     assetGroup: str = "Default Workstations"
-    environment: str = "production"
-    expiresInHours: int = 24
+    environment: str = Field(
+        default="production", pattern=r"^(production|development|demo)$"
+    )
+    expiresInHours: int = Field(default=24, ge=1, le=168)
     targetScope: Optional[str] = None
     serverUrl: Optional[str] = None
     installerBaseUrl: Optional[str] = None
@@ -1094,23 +1755,84 @@ class OnboardingPackageRequest(BaseModel):
 @router.get("/onboarding/profiles")
 def get_onboarding_profiles(current_user: UserModel = Depends(get_current_user)):
     """Step 1 & 2 of Forwarder Onboarding Center: OS targets & collection profiles."""
-    from cybershark_forwarder.config import WINDOWS_ALL_SECURITY_CHANNELS, resolve_windows_channels_for_profile
+    from cybershark_forwarder.config import (
+        WINDOWS_ALL_SECURITY_CHANNELS,
+        resolve_windows_channels_for_profile,
+    )
 
     return {
         "supportedOperatingSystems": [
-            {"id": "windows_10_11", "label": "Windows 10 / 11", "collector": "WindowsEventLogCollector"},
-            {"id": "windows_server", "label": "Windows Server (2016/2019/2022)", "collector": "WindowsEventLogCollector"},
-            {"id": "ubuntu", "label": "Ubuntu LTS (20.04/22.04/24.04)", "collector": "LinuxSystemCollector"},
-            {"id": "debian", "label": "Debian (11/12)", "collector": "LinuxSystemCollector"},
-            {"id": "rhel", "label": "RHEL / Rocky / AlmaLinux", "collector": "LinuxSystemCollector"},
-            {"id": "linux_other", "label": "Other Linux (systemd/syslog)", "collector": "LinuxSystemCollector"},
+            {
+                "id": "windows_10_11",
+                "label": "Windows 10 / 11",
+                "collector": "WindowsEventLogCollector",
+            },
+            {
+                "id": "windows_server",
+                "label": "Windows Server (2016/2019/2022)",
+                "collector": "WindowsEventLogCollector",
+            },
+            {
+                "id": "ubuntu",
+                "label": "Ubuntu LTS (20.04/22.04/24.04)",
+                "collector": "LinuxSystemCollector",
+            },
+            {
+                "id": "debian",
+                "label": "Debian (11/12)",
+                "collector": "LinuxSystemCollector",
+            },
+            {
+                "id": "rhel",
+                "label": "RHEL / Rocky / AlmaLinux",
+                "collector": "LinuxSystemCollector",
+            },
+            {
+                "id": "linux_other",
+                "label": "Other Linux (systemd/syslog)",
+                "collector": "LinuxSystemCollector",
+            },
         ],
         "collectionProfiles": [
-            {"id": "basic", "label": "Full Standard Windows + System Monitoring (All 14 Channels)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/syslog", "/var/log/auth.log"]},
-            {"id": "auth", "label": "Authentication & RDP Monitoring", "channels": resolve_windows_channels_for_profile("auth"), "linuxLogs": ["/var/log/auth.log", "/var/log/secure"]},
-            {"id": "advanced_edr", "label": "Advanced Endpoint Telemetry (All 14 Channels + Snapshot)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/auth.log", "/var/log/audit/audit.log", "/var/log/syslog"]},
-            {"id": "server_security", "label": "Server Security Monitoring (All 14 Channels)", "channels": list(WINDOWS_ALL_SECURITY_CHANNELS), "linuxLogs": ["/var/log/auth.log", "/var/log/secure", "/var/log/audit/audit.log", "/var/log/kern.log"]},
-            {"id": "custom", "label": "Custom Collection Policy", "channels": [], "linuxLogs": []},
+            {
+                "id": "basic",
+                "label": "Full Standard Windows + System Monitoring (All 14 Channels)",
+                "channels": list(WINDOWS_ALL_SECURITY_CHANNELS),
+                "linuxLogs": ["/var/log/syslog", "/var/log/auth.log"],
+            },
+            {
+                "id": "auth",
+                "label": "Authentication & RDP Monitoring",
+                "channels": resolve_windows_channels_for_profile("auth"),
+                "linuxLogs": ["/var/log/auth.log", "/var/log/secure"],
+            },
+            {
+                "id": "advanced_edr",
+                "label": "Advanced Endpoint Telemetry (All 14 Channels + Snapshot)",
+                "channels": list(WINDOWS_ALL_SECURITY_CHANNELS),
+                "linuxLogs": [
+                    "/var/log/auth.log",
+                    "/var/log/audit/audit.log",
+                    "/var/log/syslog",
+                ],
+            },
+            {
+                "id": "server_security",
+                "label": "Server Security Monitoring (All 14 Channels)",
+                "channels": list(WINDOWS_ALL_SECURITY_CHANNELS),
+                "linuxLogs": [
+                    "/var/log/auth.log",
+                    "/var/log/secure",
+                    "/var/log/audit/audit.log",
+                    "/var/log/kern.log",
+                ],
+            },
+            {
+                "id": "custom",
+                "label": "Custom Collection Policy",
+                "channels": [],
+                "linuxLogs": [],
+            },
         ],
     }
 
@@ -1124,7 +1846,6 @@ def generate_onboarding_package(
     db: Session = Depends(get_db),
 ):
     """Step 3 & 4: Generates a scoped one-time enrollment package with verified OS-specific commands."""
-    raw_token, tok = _issue_enrollment_token(db, tenant_id, current_user.email, expires_in_hours=req.expiresInHours)
     inst = verify_installer_configuration(
         request,
         target_scope=req.targetScope,
@@ -1132,12 +1853,20 @@ def generate_onboarding_package(
         installer_base_override=req.installerBaseUrl,
     )
     is_win = req.osFamily.startswith("windows")
+    raw_token, tok = _issue_enrollment_token(
+        db,
+        tenant_id,
+        current_user.email,
+        actor_role=current_user.role,
+        expires_in_hours=req.expiresInHours,
+    )
     available = inst["installerStatus"] == "INSTALLER_AVAILABLE"
 
     install_cmd = None
     if available:
         if is_win:
             install_cmd = (
+                f"$ProgressPreference = 'SilentlyContinue'; "
                 f"$s = Join-Path $env:TEMP 'cybershark-install.ps1'; "
                 f"Invoke-WebRequest -Uri '{inst['windowsInstallerUrl']}' -OutFile $s -UseBasicParsing; "
                 f"& $s -Server '{inst['serverUrl']}' -InstallerBaseUrl '{inst['installerBaseUrl']}' "
@@ -1163,15 +1892,26 @@ def generate_onboarding_package(
         "installCommand": install_cmd,
         **inst,
         "serviceCommands": {
-            "install": "Register-ScheduledTask CyberSharkForwarder" if is_win else "sudo systemctl enable cybershark-forwarder",
-            "start": "Start-ScheduledTask CyberSharkForwarder" if is_win else "sudo systemctl start cybershark-forwarder",
-            "verify": "Get-ScheduledTask CyberSharkForwarder" if is_win else "sudo systemctl status cybershark-forwarder",
-            "uninstall": "& \"$env:TEMP\\cybershark-install.ps1\" -Uninstall" if is_win else "sudo /tmp/cybershark-install.sh --uninstall",
+            "install": "Register-ScheduledTask CyberSharkForwarder"
+            if is_win
+            else "sudo systemctl enable cybershark-forwarder",
+            "start": "Start-ScheduledTask CyberSharkForwarder"
+            if is_win
+            else "sudo systemctl start cybershark-forwarder",
+            "verify": "Get-ScheduledTask CyberSharkForwarder"
+            if is_win
+            else "sudo systemctl status cybershark-forwarder",
+            "uninstall": '& "$env:TEMP\\cybershark-install.ps1" -Uninstall'
+            if is_win
+            else "sudo /tmp/cybershark-install.sh --uninstall",
         },
     }
 
 
-@router.post("/{forwarder_id}/test-connection")
+@router.post(
+    "/{forwarder_id}/test-connection",
+    dependencies=[Depends(require_permission("MANAGE_FORWARDERS"))],
+)
 def test_forwarder_onboarding_connection(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -1181,19 +1921,39 @@ def test_forwarder_onboarding_connection(
     """Step 5 & 6: Verifies real enrollment, recent heartbeat, and actual events stored for this host."""
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
 
     now = datetime.datetime.now(datetime.timezone.utc)
     hb_ok = False
     if fwd.last_heartbeat:
-        hb_dt = fwd.last_heartbeat if fwd.last_heartbeat.tzinfo else fwd.last_heartbeat.replace(tzinfo=datetime.timezone.utc)
+        hb_dt = (
+            fwd.last_heartbeat
+            if fwd.last_heartbeat.tzinfo
+            else fwd.last_heartbeat.replace(tzinfo=datetime.timezone.utc)
+        )
         hb_ok = (now - hb_dt).total_seconds() < 120
 
-    host_events, total_host_events = event_store.query_events(host=fwd.hostname, org_id=tenant_id, limit=5)
-    connected = fwd.status in ("ACTIVE", "ENROLLED", "CONNECTED", "TELEMETRY_ACTIVE") and hb_ok
+    from backend.api.deps import effective_permissions
+
+    host_events = []
+    if "VIEW_EVENTS" in effective_permissions(current_user):
+        host_events, _ = event_store.query_events(
+            org_id=tenant_id, agent_id=fwd.id, limit=5
+        )
+    connected = (
+        fwd.status in ("ACTIVE", "ENROLLED", "CONNECTED", "TELEMETRY_ACTIVE") and hb_ok
+    )
     derived_status = fwd.status
-    if fwd.status not in ("REVOKED", "SUSPENDED", "AUTHENTICATION_FAILED", "UNHEALTHY", "TELEMETRY_ACTIVE"):
+    if fwd.status not in (
+        "REVOKED",
+        "SUSPENDED",
+        "AUTHENTICATION_FAILED",
+        "UNHEALTHY",
+        "TELEMETRY_ACTIVE",
+    ):
         derived_status = "CONNECTED" if connected else "DISCONNECTED"
     return {
         "forwarderId": fwd.id,
@@ -1205,7 +1965,7 @@ def test_forwarder_onboarding_connection(
             "enrolled": True,
             "notRevoked": fwd.status != "REVOKED",
             "heartbeatRecent": hb_ok,
-            "eventsDelivered": (fwd.events_delivered or 0) > 0 or total_host_events > 0,
+            "eventsDelivered": (fwd.events_delivered or 0) > 0,
         },
         "eventsDelivered": fwd.events_delivered or 0,
         "eventsPending": fwd.pending_events or 0,
@@ -1214,6 +1974,7 @@ def test_forwarder_onboarding_connection(
 
 
 @router.post("/{forwarder_id}/rotate-token")
+@serialize_device_write
 def rotate_forwarder_token(
     forwarder_id: str,
     db: Session = Depends(get_db),
@@ -1223,12 +1984,28 @@ def rotate_forwarder_token(
     """Rotates forwarder secretToken and invalidates the previous hash."""
     fwd = db.query(ForwarderModel).filter(ForwarderModel.id == forwarder_id).first()
     if not fwd:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Forwarder not found"
+        )
     verify_tenant_access(fwd.org_id, tenant_id)
-    new_secret = f"FWD_SEC_{uuid.uuid4().hex}"
+    if fwd.revoked_at or fwd.status in ("SUSPENDED", "REVOKED"):
+        raise HTTPException(
+            409, "Restore or re-enroll the device before rotating credentials"
+        )
+    fwd.credential_rotated_at = datetime.datetime.now(datetime.timezone.utc)
+    new_secret = f"FWD_SEC_{secrets.token_hex(32)}"
     fwd.auth_token_hash = hashlib.sha256(new_secret.encode("utf-8")).hexdigest()
-    db.commit()
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "FORWARDER_SECRET_ROTATED",
+        "FORWARDER",
+        forwarder_id,
+        org_id=tenant_id,
+    )
     return {"forwarderId": forwarder_id, "secretToken": new_secret, "rotated": True}
+
 
 @router.get("/package/cybershark-forwarder.zip")
 def download_forwarder_package():
@@ -1252,20 +2029,32 @@ def download_forwarder_package_sha256():
         _, sha = build_forwarder_package_zip()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    return Response(content=f"{sha}  cybershark-forwarder.zip\n", media_type="text/plain")
+    return Response(
+        content=f"{sha}  cybershark-forwarder.zip\n", media_type="text/plain"
+    )
 
 
 @router.get("/install/linux.sh")
 def get_linux_install_script():
     script_path = _INSTALLER_DIR / "install.sh"
     if not script_path.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linux installer script not found")
-    return Response(content=script_path.read_text(encoding="utf-8"), media_type="text/x-shellscript")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Linux installer script not found",
+        )
+    return Response(
+        content=script_path.read_text(encoding="utf-8"), media_type="text/x-shellscript"
+    )
 
 
 @router.get("/install/windows.ps1")
 def get_windows_install_script():
     script_path = _INSTALLER_DIR / "install.ps1"
     if not script_path.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Windows installer script not found")
-    return Response(content=script_path.read_text(encoding="utf-8"), media_type="text/plain")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Windows installer script not found",
+        )
+    return Response(
+        content=script_path.read_text(encoding="utf-8"), media_type="text/plain"
+    )

@@ -56,7 +56,7 @@ def create_investigation(
         evidence_ids=json.dumps(req.evidenceIds or []),
         entity_graph_json=json.dumps({"nodes": [], "edges": []}),
         timeline_json=json.dumps([{
-            "time": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+            "time": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "stage": "Investigation Opened",
             "event": f"Workspace initialized by {current_user.name}",
         }]),
@@ -131,7 +131,7 @@ def add_investigation_note(
     notes.append({
         "author": current_user.name,
         "role": current_user.role,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "note": req.note,
     })
     inv.notes_json = json.dumps(notes)
@@ -170,7 +170,7 @@ def export_investigation_package(
 
     package = {
         "manifestVersion": "CyberShark-Evidence-Dossier-v2.0",
-        "exportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
+        "exportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "tenant": tenant_id,
         "investigation": inv_dict,
         "evidenceChain": evidence_manifest,

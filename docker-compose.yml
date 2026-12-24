@@ -4,7 +4,7 @@ services:
     container_name: cybershark-postgres
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-cybershark}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-CyberSharkPgDev!2026}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Provide a private URL-safe Postgres password}
       - POSTGRES_DB=${POSTGRES_DB:-cybershark}
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -50,9 +50,11 @@ services:
     restart: unless-stopped
 
   redis:
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?Provide a private URL-safe Redis password}
     image: redis:7.4-alpine
     container_name: cybershark-redis
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:-CyberSharkRedisDev!2026}"]
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:?Provide a private URL-safe Redis password}"]
     volumes:
       - redis-data:/data
       - ./deployment/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
@@ -61,7 +63,7 @@ services:
     networks:
       - cybershark-net
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-CyberSharkRedisDev!2026} ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -77,18 +79,18 @@ services:
     environment:
       - CYBERSHARK_BACKEND_HOST=0.0.0.0
       - CYBERSHARK_BACKEND_PORT=8080
-      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-cybershark}:${POSTGRES_PASSWORD:-CyberSharkPgDev!2026}@postgres:5432/${POSTGRES_DB:-cybershark}
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-cybershark}:${POSTGRES_PASSWORD:?Provide a private URL-safe Postgres password}@postgres:5432/${POSTGRES_DB:-cybershark}
       - OPENSEARCH_ENABLED=${OPENSEARCH_ENABLED:-true}
       - OPENSEARCH_URL=http://opensearch:9200
       - REDIS_ENABLED=${REDIS_ENABLED:-true}
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-CyberSharkRedisDev!2026}@redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Provide a private URL-safe Redis password}@redis:6379/0
       - WAZUH_API_URL=${WAZUH_API_URL:-https://wazuh-manager:55000}
       - WAZUH_API_USER=${WAZUH_API_USER:-wazuh-wui}
-      - WAZUH_API_PASSWORD=${WAZUH_API_PASSWORD:-MyS3cr37P@ssw0rd}
+      - WAZUH_API_PASSWORD=${WAZUH_API_PASSWORD:-}
       - WAZUH_INDEXER_URL=${WAZUH_INDEXER_URL:-}
       - WAZUH_INDEXER_USER=${WAZUH_INDEXER_USER:-admin}
-      - WAZUH_INDEXER_PASSWORD=${WAZUH_INDEXER_PASSWORD:-SecretPassword}
-      - WAZUH_VERIFY_SSL=${WAZUH_VERIFY_SSL:-false}
+      - WAZUH_INDEXER_PASSWORD=${WAZUH_INDEXER_PASSWORD:-}
+      - WAZUH_VERIFY_SSL=${WAZUH_VERIFY_SSL:-true}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -149,20 +151,20 @@ services:
         soft: 655360
         hard: 655360
     ports:
-      - "1514:1514"
-      - "1515:1515"
-      - "514:514/udp"
+      - "127.0.0.1:1514:1514"
+      - "127.0.0.1:1515:1515"
+      - "127.0.0.1:514:514/udp"
       - "127.0.0.1:55000:55000"
     environment:
       - INDEXER_URL=https://wazuh-indexer:9200
       - INDEXER_USERNAME=${WAZUH_INDEXER_USER:-admin}
-      - INDEXER_PASSWORD=${WAZUH_INDEXER_PASSWORD:-SecretPassword}
+      - INDEXER_PASSWORD=${WAZUH_INDEXER_PASSWORD:-}
       - FILEBEAT_SSL_VERIFICATION_MODE=full
       - SSL_CERTIFICATE_AUTHORITIES=/etc/ssl/root-ca.pem
       - SSL_CERTIFICATE=/etc/ssl/filebeat.pem
       - SSL_KEY=/etc/ssl/filebeat.key
       - API_USERNAME=${WAZUH_API_USER:-wazuh-wui}
-      - API_PASSWORD=${WAZUH_API_PASSWORD:-MyS3cr37P@ssw0rd}
+      - API_PASSWORD=${WAZUH_API_PASSWORD:-}
     volumes:
       - wazuh-api-configuration:/var/ossec/api/configuration
       - wazuh-etc:/var/ossec/etc

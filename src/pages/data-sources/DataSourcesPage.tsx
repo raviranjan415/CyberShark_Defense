@@ -22,9 +22,10 @@ import {
 
 export const DataSourcesPage: React.FC = () => {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState<'CONNECTORS' | 'UPLOAD' | 'DLQ' | 'WATCHLISTS'>('CONNECTORS');
+  const [activeTab, setActiveTab] = useState<'CONNECTORS' | 'CATALOG' | 'UPLOAD' | 'DLQ' | 'WATCHLISTS'>('CONNECTORS');
 
   const [connectors, setConnectors] = useState<any[]>([]);
+  const [catalogAdapters, setCatalogAdapters] = useState<any[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -74,8 +75,12 @@ export const DataSourcesPage: React.FC = () => {
   const fetchConnectors = async () => {
     setLoading(true);
     try {
-      const res = await apiClient.get('/connectors');
-      setConnectors(res.data || []);
+      const [listRes, catRes] = await Promise.all([
+        connectorsApi.getConnectors(),
+        connectorsApi.getCatalog().catch(() => ({ adapters: [] })),
+      ]);
+      setConnectors(listRes || []);
+      setCatalogAdapters(catRes?.adapters || []);
       setErrorMsg(null);
     } catch (e: any) {
       setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Failed to load connectors'));
@@ -303,7 +308,7 @@ export const DataSourcesPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['CONNECTORS', 'UPLOAD', 'DLQ', 'WATCHLISTS'] as const).map((tb) => (
+          {(['CONNECTORS', 'CATALOG', 'UPLOAD', 'DLQ', 'WATCHLISTS'] as const).map((tb) => (
             <button
               key={tb}
               onClick={() => setActiveTab(tb)}
@@ -311,7 +316,15 @@ export const DataSourcesPage: React.FC = () => {
                 activeTab === tb ? 'bg-cyan-600 text-white border-cyan-500' : 'bg-[#0c1220] border-[#1e2d47] text-slate-400'
               }`}
             >
-              {tb === 'CONNECTORS' ? 'Connectors' : tb === 'UPLOAD' ? 'Upload File (Add Data)' : tb === 'DLQ' ? 'Dead-Letter Queue' : 'Watchlists'}
+              {tb === 'CONNECTORS'
+                ? 'Connectors'
+                : tb === 'CATALOG'
+                ? `Adapter Catalog (${catalogAdapters.length || 16})`
+                : tb === 'UPLOAD'
+                ? 'Upload File (Add Data)'
+                : tb === 'DLQ'
+                ? 'Dead-Letter Queue'
+                : 'Watchlists'}
             </button>
           ))}
           {activeTab === 'CONNECTORS' && (
@@ -390,13 +403,20 @@ export const DataSourcesPage: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-3 text-slate-300">{c.category} / {c.type}</td>
                         <td className="py-2.5 px-3">
-                          <span className={`px-2 py-0.5 rounded text-[10px] border font-bold ${
-                            c.status === 'CONNECTED' ? 'bg-emerald-950 text-emerald-300 border-emerald-800' :
-                            c.status === 'ERROR' ? 'bg-red-950 text-red-300 border-red-800' :
-                            'bg-amber-950 text-amber-300 border-amber-800'
-                          }`}>
-                            {c.status}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className={`px-2 py-0.5 rounded text-[10px] border font-bold ${
+                              c.status === 'CONNECTED' ? 'bg-emerald-950 text-emerald-300 border-emerald-800' :
+                              c.status === 'ERROR' || c.status === 'BLOCKED' ? 'bg-red-950 text-red-300 border-red-800' :
+                              'bg-amber-950 text-amber-300 border-amber-800'
+                            }`}>
+                              {c.status}
+                            </span>
+                            {c.circuitBreaker?.state && c.circuitBreaker.state !== 'CLOSED' && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-orange-950 text-orange-300 border border-orange-800">
+                                CB: {c.circuitBreaker.state}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-2.5 px-3 text-slate-200 font-bold">{(c.eventsProcessed || 0).toLocaleString()}</td>
                         <td className="py-2.5 px-3 text-slate-400 text-[11px] max-w-xs truncate">{c.lastError || c.healthDetails}</td>
@@ -422,6 +442,56 @@ export const DataSourcesPage: React.FC = () => {
                 </tbody>
               </table>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1B: 16-ADAPTER ENTERPRISE CONNECTOR CATALOG */}
+      {activeTab === 'CATALOG' && (
+        <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-4 space-y-3">
+          <div className="flex items-center justify-between border-b border-[#182235] pb-2">
+            <div>
+              <span className="font-bold text-slate-100">16-ADAPTER ENTERPRISE TELEMETRY CATALOG</span>
+              <p className="text-[11px] text-slate-400">
+                External adapters lacking SDKs or credentials are explicitly marked BLOCKED rather than simulated.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+            {catalogAdapters.map((ad: any) => (
+              <div key={ad.id} className="bg-[#080d17] border border-[#182235] rounded p-3 flex flex-col justify-between gap-2">
+                <div className="space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-bold text-slate-100">{ad.name}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                      ad.availability === 'AVAILABLE'
+                        ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                        : ad.availability === 'BLOCKED'
+                        ? 'bg-red-950 text-red-300 border-red-800'
+                        : 'bg-amber-950 text-amber-300 border-amber-800'
+                    }`}>
+                      {ad.availability}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-cyan-400">{ad.category} · {ad.protocol}</div>
+                  <p className="text-[11px] text-slate-400">{ad.description}</p>
+                  <div className="text-[10px] text-slate-500">{ad.statusDetail}</div>
+                </div>
+                <button
+                  onClick={() => {
+                    setWizType(ad.type);
+                    setWizName(ad.name);
+                    setWizCategory(ad.category);
+                    setActiveTab('CONNECTORS');
+                    setWizardOpen(true);
+                    setStep(1);
+                  }}
+                  className="w-full py-1.5 bg-[#121b2f] hover:bg-cyan-700 border border-[#1e2d47] rounded text-cyan-300 hover:text-white font-bold"
+                >
+                  Configure Adapter
+                </button>
+              </div>
+            ))}
           </div>
         </div>
       )}

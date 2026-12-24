@@ -1,3 +1,6 @@
+import { apiClient } from '../../services/api/client';
+import { AccessEditor } from './AccessEditor';
+import { TemporaryAccessModal } from '../../components/phase2/TemporaryAccessModal';
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { usersApi, AdminUserUpdatePayload, CreateUserPayload } from '../../services/api/users';
@@ -27,7 +30,22 @@ import { cn } from '../../utils/cn';
 export const UsersPage: React.FC = () => {
   const queryClient = useQueryClient();
   const { user: currentUser } = useAuthStore();
-  const isAdmin = currentUser?.role === 'SUPER_ADMIN';
+  const { data: organizations = [] } = useQuery<{ id: string; name: string }[]>({
+    queryKey: ['iam-organizations'],
+    queryFn: async () => (await apiClient.get('/organizations')).data,
+    enabled: currentUser?.role === 'SUPER_ADMIN',
+  });
+  const isRoot = currentUser?.role === 'SUPER_ADMIN';
+  const isAdmin = currentUser?.permissions.includes('MANAGE_USERS');
+  const [policyUser, setPolicyUser] = useState<User | null>(null);
+  const [tempAccessUser, setTempAccessUser] = useState<User | null>(null);
+  const { data: roles = [] } = useQuery<{ id: string; permissions: string[] }[]>({
+    queryKey: ['roles'],
+    queryFn: usersApi.getRoles,
+  });
+  const adminRoles = ['SUPER_ADMIN', 'ORG_ADMIN', 'SECURITY_ADMINISTRATOR'];
+  const available = roles.filter((r) => isRoot || !adminRoles.includes(r.id)).map((r) => r.id);
+  const catalog = [...new Set(roles.flatMap((r) => r.permissions))].sort();
 
   const [activeTab, setActiveTab] = useState<'users' | 'matrix'>('users');
   const [editingUser, setEditingUser] = useState<User | null>(null);
@@ -36,7 +54,9 @@ export const UsersPage: React.FC = () => {
   const [resetPasswordVal, setResetPasswordVal] = useState('');
   const [copiedPassword, setCopiedPassword] = useState(false);
   const [isGeneratingPassword, setIsGeneratingPassword] = useState(false);
-  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null,
+  );
 
   // Form states for Edit User Modal
   const [editForm, setEditForm] = useState<{
@@ -67,7 +87,12 @@ export const UsersPage: React.FC = () => {
     department: 'Security Operations',
   });
 
-  const { data: users, isLoading, error, refetch } = useQuery({
+  const {
+    data: users,
+    isLoading,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['users-list'],
     queryFn: () => usersApi.getUsers(),
     retry: false,
@@ -86,7 +111,10 @@ export const UsersPage: React.FC = () => {
       setTimeout(() => setActionMessage(null), 4000);
     },
     onError: (err: any) => {
-      const msg = err.response?.data?.detail || 'Failed to update user profile.';
+      const msg =
+        typeof err.response?.data?.detail === 'string'
+          ? err.response.data.detail
+          : 'Failed to update user profile.';
       setActionMessage({ type: 'error', text: msg });
     },
   });
@@ -111,7 +139,8 @@ export const UsersPage: React.FC = () => {
       setTimeout(() => setActionMessage(null), 4000);
     },
     onError: (err: any) => {
-      const msg = err.response?.data?.detail || 'Failed to create user.';
+      const msg =
+        typeof err.response?.data?.detail === 'string' ? err.response.data.detail : 'Failed to create user.';
       setActionMessage({ type: 'error', text: msg });
     },
   });
@@ -127,7 +156,8 @@ export const UsersPage: React.FC = () => {
       setTimeout(() => setActionMessage(null), 4000);
     },
     onError: (err: any) => {
-      const msg = err.response?.data?.detail || 'Failed to delete user.';
+      const msg =
+        typeof err.response?.data?.detail === 'string' ? err.response.data.detail : 'Failed to delete user.';
       setActionMessage({ type: 'error', text: msg });
     },
   });
@@ -182,31 +212,27 @@ export const UsersPage: React.FC = () => {
     setActionMessage(null);
   };
 
-  const permissionsList: Array<{
-    key: Permission;
-    label: string;
-    l1: boolean;
-    l2: boolean;
-    l3: boolean;
-    auditor: boolean;
-    employee: boolean;
-    admin: boolean;
-  }> = [
-    { key: 'VIEW_ALERTS', label: 'View Alerts & Live Telemetry', l1: true, l2: true, l3: true, auditor: false, employee: true, admin: true },
-    { key: 'VIEW_LOGS', label: 'Query Historical Logs Explorer', l1: true, l2: true, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'BASIC_AI_QUERY', label: 'Execute AI Search & Basic Investigation', l1: true, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'INVESTIGATE_INCIDENTS', label: 'Perform Deep Incident Triage', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'ASSIGN_INCIDENTS', label: 'Assign & Reassign Security Incidents', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'THREAT_HUNTING', label: 'Advanced Threat Hunting & IOC Ingestion', l1: false, l2: true, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'SOAR_APPROVE_ACTION', label: 'Authorize SOAR Containment (Gated Approval)', l1: false, l2: false, l3: true, auditor: false, employee: false, admin: true },
-    { key: 'VIEW_AUDIT', label: 'Inspect Immutable Provenance & Ledger', l1: false, l2: false, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'GENERATE_REPORTS', label: 'Generate & Export Compliance Reports', l1: true, l2: true, l3: true, auditor: true, employee: false, admin: true },
-    { key: 'MANAGE_USERS', label: 'Administer User Accounts & Change Credentials', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
-    { key: 'MANAGE_POLICIES', label: 'Configure Containment Policies & Rules', l1: false, l2: false, l3: false, auditor: false, employee: false, admin: true },
-  ];
-
   return (
     <div className="space-y-4">
+      {isRoot && organizations.length > 0 && (
+        <label className="flex items-center gap-3 text-slate-400 text-xs">
+          User directory organization
+          <select
+            value={sessionStorage.getItem('cybershark_tenant_id') || currentUser?.orgId}
+            className="border border-slate-700 bg-slate-950 rounded p-2 text-slate-200"
+            onChange={(e) => {
+              sessionStorage.setItem('cybershark_tenant_id', e.target.value);
+              window.location.reload();
+            }}
+          >
+            {organizations.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0c121e] border border-[#1f2d47] p-4 rounded-lg">
         <div className="flex items-center gap-3">
@@ -223,7 +249,8 @@ export const UsersPage: React.FC = () => {
               )}
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Strict server-side role boundary enforcement. Super Administrators have exclusive authority to modify user IDs, names, emails, and credentials.
+              Use Access to change roles, suspend users, grant or revoke permissions, and restore earlier
+              policies.
             </p>
           </div>
         </div>
@@ -267,7 +294,7 @@ export const UsersPage: React.FC = () => {
             'p-3 rounded-lg border text-xs font-mono flex items-center justify-between animate-fadeIn',
             actionMessage.type === 'success'
               ? 'bg-emerald-950/50 border-emerald-800/80 text-emerald-200'
-              : 'bg-red-950/50 border-red-800/80 text-red-200'
+              : 'bg-red-950/50 border-red-800/80 text-red-200',
           )}
         >
           <div className="flex items-center gap-2">
@@ -278,10 +305,7 @@ export const UsersPage: React.FC = () => {
             )}
             <span>{actionMessage.text}</span>
           </div>
-          <button
-            onClick={() => setActionMessage(null)}
-            className="text-slate-400 hover:text-slate-200"
-          >
+          <button onClick={() => setActionMessage(null)} className="text-slate-400 hover:text-slate-200">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -299,7 +323,11 @@ export const UsersPage: React.FC = () => {
               <div>
                 <div className="font-bold">Failed to Load Identity Directory</div>
                 <div>
-                  {String((error as any)?.response?.data?.detail || (error as any)?.message || 'Unable to query /users endpoint')}
+                  {String(
+                    (error as any)?.response?.data?.detail ||
+                      (error as any)?.message ||
+                      'Unable to query /users endpoint',
+                  )}
                 </div>
               </div>
               <Button variant="secondary" size="xs" onClick={() => refetch()}>
@@ -330,9 +358,7 @@ export const UsersPage: React.FC = () => {
                     <td className="py-2.5 px-3 font-mono font-bold text-cyan-400 whitespace-nowrap">
                       {u.id}
                     </td>
-                    <td className="py-2.5 px-3 font-semibold text-slate-100 whitespace-nowrap">
-                      {u.name}
-                    </td>
+                    <td className="py-2.5 px-3 font-semibold text-slate-100 whitespace-nowrap">{u.name}</td>
                     <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">{u.email}</td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <span
@@ -341,12 +367,12 @@ export const UsersPage: React.FC = () => {
                           u.role === 'SUPER_ADMIN'
                             ? 'bg-purple-950/70 border-purple-800 text-purple-300'
                             : u.role === 'L3_ANALYST'
-                            ? 'bg-red-950/70 border-red-800 text-red-300'
-                            : u.role === 'L2_ANALYST'
-                            ? 'bg-amber-950/70 border-amber-800 text-amber-300'
-                            : u.role === 'L1_ANALYST'
-                            ? 'bg-cyan-950/70 border-cyan-800 text-cyan-300'
-                            : 'bg-slate-900 border-slate-700 text-slate-300'
+                              ? 'bg-red-950/70 border-red-800 text-red-300'
+                              : u.role === 'L2_ANALYST'
+                                ? 'bg-amber-950/70 border-amber-800 text-amber-300'
+                                : u.role === 'L1_ANALYST'
+                                  ? 'bg-cyan-950/70 border-cyan-800 text-cyan-300'
+                                  : 'bg-slate-900 border-slate-700 text-slate-300',
                         )}
                       >
                         {u.role.replace(/_/g, ' ')}
@@ -357,12 +383,24 @@ export const UsersPage: React.FC = () => {
                       <StatusBadge status={u.status} size="xs" />
                     </td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                      {isAdmin ? (
+                      {isAdmin && u.id !== currentUser?.id && (isRoot || !adminRoles.includes(u.role)) ? (
                         <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            className="rounded border border-cyan-800 bg-cyan-950 text-cyan-200 px-2 py-1"
+                            onClick={() => setPolicyUser(u)}
+                          >
+                            Access
+                          </button>
+                          <button
+                            className="rounded border border-indigo-800 bg-indigo-950 text-indigo-200 px-2 py-1"
+                            onClick={() => setTempAccessUser(u)}
+                          >
+                            Temp Access
+                          </button>
                           <button
                             onClick={() => openEditModal(u)}
                             className="px-2 py-1 bg-[#121c2e] hover:bg-[#1a2740] border border-[#233554] hover:border-cyan-500/50 text-cyan-300 rounded text-[11px] font-mono flex items-center gap-1 transition-colors"
-                            title="Edit User ID, Name, Role or Status"
+                            title="Edit user profile"
                           >
                             <Edit2 className="w-3 h-3" />
                             Edit
@@ -381,12 +419,19 @@ export const UsersPage: React.FC = () => {
                           </button>
                           <button
                             onClick={async () => {
-                              if (window.confirm(`Revoke all active sessions and force logout for ${u.name} (${u.id})?`)) {
+                              if (
+                                window.confirm(
+                                  `Revoke all active sessions and force logout for ${u.name} (${u.id})?`,
+                                )
+                              ) {
                                 try {
                                   const res = await usersApi.revokeSessions(u.id);
                                   setActionMessage({ type: 'success', text: res.message });
                                 } catch (err: any) {
-                                  setActionMessage({ type: 'error', text: err.response?.data?.detail || 'Failed to revoke sessions.' });
+                                  setActionMessage({
+                                    type: 'error',
+                                    text: err.response?.data?.detail || 'Failed to revoke sessions.',
+                                  });
                                 }
                               }
                             }}
@@ -394,9 +439,9 @@ export const UsersPage: React.FC = () => {
                             title="Force Logout / Revoke Active Sessions"
                           >
                             <Lock className="w-3 h-3" />
-                            Revoke
+                            Sign out
                           </button>
-                          {u.id !== currentUser?.id && (
+                          {isRoot && u.id !== currentUser?.id && (
                             <button
                               onClick={() => {
                                 if (window.confirm(`Permanently remove user account ${u.id} (${u.name})?`)) {
@@ -411,9 +456,7 @@ export const UsersPage: React.FC = () => {
                           )}
                         </div>
                       ) : (
-                        <span className="text-[10px] text-slate-600 font-mono italic">
-                          Admin Only
-                        </span>
+                        <span className="text-[10px] text-slate-600 font-mono italic">Protected account</span>
                       )}
                     </td>
                   </tr>
@@ -424,45 +467,43 @@ export const UsersPage: React.FC = () => {
         </div>
       )}
 
-      {/* RBAC Permission Matrix Tab */}
+      {policyUser && <AccessEditor user={policyUser} roles={available} close={() => setPolicyUser(null)} />}
+      {tempAccessUser && (
+        <TemporaryAccessModal
+          user={tempAccessUser}
+          permissionCatalog={catalog}
+          onClose={() => setTempAccessUser(null)}
+        />
+      )}
       {activeTab === 'matrix' && (
-        <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg overflow-x-auto shadow-inner">
-          <table className="w-full text-left font-mono text-xs border-collapse">
-            <thead className="bg-[#080d17] border-b border-[#1f2d47] text-slate-400 uppercase text-[10px] tracking-wider">
+        <div className="border border-slate-800 rounded-lg overflow-auto bg-[#0c121e]">
+          <p className="text-xs p-4 text-slate-400">
+            Role defaults from the API. Open an account's Access panel for individual exceptions.
+          </p>
+          <table className="text-xs w-full font-mono">
+            <thead>
               <tr>
-                <th className="py-2.5 px-3">Security Capability</th>
-                <th className="py-2.5 px-3 text-center">Super Admin</th>
-                <th className="py-2.5 px-3 text-center">L3 Analyst</th>
-                <th className="py-2.5 px-3 text-center">L2 Analyst</th>
-                <th className="py-2.5 px-3 text-center">L1 Analyst</th>
-                <th className="py-2.5 px-3 text-center">Auditor</th>
-                <th className="py-2.5 px-3 text-center">Employee</th>
+                <th className="sticky left-0 bg-slate-950 p-3 text-left">Permission</th>
+                {roles.map((r) => (
+                  <th className="p-3" key={r.id}>
+                    {r.id.replace(/_/g, ' ')}
+                  </th>
+                ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#182235]/60">
-              {permissionsList.map((perm) => (
-                <tr key={perm.key} className="soc-table-row">
-                  <td className="py-2.5 px-3 text-slate-200 font-sans font-semibold">
-                    {perm.label}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    <Check className="w-4 h-4 text-emerald-400 mx-auto" />
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {perm.l3 ? <Check className="w-4 h-4 text-emerald-400 mx-auto" /> : <X className="w-4 h-4 text-slate-600 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {perm.l2 ? <Check className="w-4 h-4 text-emerald-400 mx-auto" /> : <X className="w-4 h-4 text-slate-600 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {perm.l1 ? <Check className="w-4 h-4 text-emerald-400 mx-auto" /> : <X className="w-4 h-4 text-slate-600 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {perm.auditor ? <Check className="w-4 h-4 text-emerald-400 mx-auto" /> : <X className="w-4 h-4 text-slate-600 mx-auto" />}
-                  </td>
-                  <td className="py-2.5 px-3 text-center">
-                    {perm.employee ? <Check className="w-4 h-4 text-emerald-400 mx-auto" /> : <X className="w-4 h-4 text-slate-600 mx-auto" />}
-                  </td>
+            <tbody>
+              {catalog.map((p) => (
+                <tr className="border-t border-slate-800" key={p}>
+                  <td className="sticky left-0 bg-slate-950 p-3">{p}</td>
+                  {roles.map((r) => (
+                    <td key={r.id} className="text-center">
+                      {r.permissions.includes(p) ? (
+                        <Check aria-label="Allowed" className="mx-auto w-4 text-emerald-400" />
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                    </td>
+                  ))}
                 </tr>
               ))}
             </tbody>
@@ -481,10 +522,7 @@ export const UsersPage: React.FC = () => {
                   Administer User Account — {editingUser.id}
                 </h2>
               </div>
-              <button
-                onClick={() => setEditingUser(null)}
-                className="text-slate-400 hover:text-slate-200"
-              >
+              <button onClick={() => setEditingUser(null)} className="text-slate-400 hover:text-slate-200">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -499,8 +537,7 @@ export const UsersPage: React.FC = () => {
                     name: editForm.name.trim() || undefined,
                     email: editForm.email.trim() || undefined,
                     password: editForm.password.trim() || undefined,
-                    role: editForm.role,
-                    status: editForm.status,
+
                     department: editForm.department.trim() || undefined,
                   },
                 });
@@ -512,6 +549,7 @@ export const UsersPage: React.FC = () => {
                   <label className="text-[11px] text-slate-400 block mb-1">User ID</label>
                   <input
                     type="text"
+                    readOnly
                     value={editForm.newUserId}
                     onChange={(e) => setEditForm({ ...editForm, newUserId: e.target.value })}
                     className="w-full bg-[#080d17] border border-[#1e2d47] text-slate-100 px-2.5 py-1.5 rounded focus:border-cyan-500 focus:outline-none"
@@ -545,7 +583,8 @@ export const UsersPage: React.FC = () => {
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-[11px] text-slate-400">
-                    Reset Password <span className="text-[10px] text-slate-500">(Leave blank to keep current)</span>
+                    Reset Password{' '}
+                    <span className="text-[10px] text-slate-500">(Leave blank to keep current)</span>
                   </label>
                   <button
                     type="button"
@@ -555,7 +594,7 @@ export const UsersPage: React.FC = () => {
                     }}
                     className="text-[10px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-mono transition-colors"
                   >
-                    <RefreshCw className={cn("w-3 h-3", isGeneratingPassword && "animate-spin")} />
+                    <RefreshCw className={cn('w-3 h-3', isGeneratingPassword && 'animate-spin')} />
                     Generate
                   </button>
                 </div>
@@ -566,36 +605,6 @@ export const UsersPage: React.FC = () => {
                   className="w-full bg-[#080d17] border border-[#1e2d47] text-slate-100 px-2.5 py-1.5 rounded focus:border-cyan-500 focus:outline-none placeholder-slate-600"
                   placeholder="Enter new Argon2id password or click generate..."
                 />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Assigned Role</label>
-                  <select
-                    value={editForm.role}
-                    onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}
-                    className="w-full bg-[#080d17] border border-[#1e2d47] text-slate-100 px-2.5 py-1.5 rounded focus:border-cyan-500 focus:outline-none"
-                  >
-                    <option value="SUPER_ADMIN">SUPER ADMIN</option>
-                    <option value="L3_ANALYST">L3 ANALYST</option>
-                    <option value="L2_ANALYST">L2 ANALYST</option>
-                    <option value="L1_ANALYST">L1 ANALYST</option>
-                    <option value="AUDITOR">AUDITOR</option>
-                    <option value="EMPLOYEE">EMPLOYEE</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Account Status</label>
-                  <select
-                    value={editForm.status}
-                    onChange={(e) => setEditForm({ ...editForm, status: e.target.value as any })}
-                    className="w-full bg-[#080d17] border border-[#1e2d47] text-slate-100 px-2.5 py-1.5 rounded focus:border-cyan-500 focus:outline-none"
-                  >
-                    <option value="ACTIVE">ACTIVE</option>
-                    <option value="SUSPENDED">SUSPENDED</option>
-                    <option value="LOCKED">LOCKED</option>
-                  </select>
-                </div>
               </div>
 
               <div>
@@ -609,12 +618,7 @@ export const UsersPage: React.FC = () => {
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-[#182235]">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setEditingUser(null)}
-                >
+                <Button type="button" variant="secondary" size="sm" onClick={() => setEditingUser(null)}>
                   Cancel
                 </Button>
                 <Button
@@ -716,12 +720,11 @@ export const UsersPage: React.FC = () => {
                     onChange={(e) => setCreateForm({ ...createForm, role: e.target.value })}
                     className="w-full bg-[#080d17] border border-[#1e2d47] text-slate-100 px-2.5 py-1.5 rounded focus:border-cyan-500 focus:outline-none"
                   >
-                    <option value="L1_ANALYST">L1 ANALYST</option>
-                    <option value="L2_ANALYST">L2 ANALYST</option>
-                    <option value="L3_ANALYST">L3 ANALYST</option>
-                    <option value="AUDITOR">AUDITOR</option>
-                    <option value="EMPLOYEE">EMPLOYEE</option>
-                    <option value="SUPER_ADMIN">SUPER ADMIN</option>
+                    {available.map((r) => (
+                      <option key={r} value={r}>
+                        {r.replace(/_/g, ' ')}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -736,12 +739,7 @@ export const UsersPage: React.FC = () => {
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-[#182235]">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setShowCreateModal(false)}
-                >
+                <Button type="button" variant="secondary" size="sm" onClick={() => setShowCreateModal(false)}>
                   Cancel
                 </Button>
                 <Button
@@ -795,7 +793,9 @@ export const UsersPage: React.FC = () => {
               <div className="p-3 bg-[#080d17] border border-[#1f2d47] rounded-lg">
                 <div className="text-[11px] text-slate-400 mb-1">Target Account</div>
                 <div className="text-slate-100 font-bold">{resetPasswordUser.name}</div>
-                <div className="text-[11px] text-cyan-400">{resetPasswordUser.id} &bull; {resetPasswordUser.email}</div>
+                <div className="text-[11px] text-cyan-400">
+                  {resetPasswordUser.id} &bull; {resetPasswordUser.email}
+                </div>
               </div>
 
               <div>
@@ -810,7 +810,7 @@ export const UsersPage: React.FC = () => {
                     }}
                     className="text-[11px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-mono transition-colors"
                   >
-                    <RefreshCw className={cn("w-3 h-3", isGeneratingPassword && "animate-spin")} />
+                    <RefreshCw className={cn('w-3 h-3', isGeneratingPassword && 'animate-spin')} />
                     Generate Strong Password
                   </button>
                 </div>
@@ -854,7 +854,9 @@ export const UsersPage: React.FC = () => {
 
               <div className="p-2.5 bg-amber-950/20 border border-amber-900/40 rounded text-[11px] text-amber-200/90 leading-relaxed font-sans">
                 <span className="font-semibold font-mono text-amber-300">Security Policy: </span>
-                Passwords are authenticated with Argon2id (RFC 9106) cryptographic hashing with independent salts. Plaintext is never stored. Applying this change automatically invalidates all active sessions for this account.
+                Passwords are authenticated with Argon2id (RFC 9106) cryptographic hashing with independent
+                salts. Plaintext is never stored. Applying this change automatically invalidates all active
+                sessions for this account.
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-[#182235]">

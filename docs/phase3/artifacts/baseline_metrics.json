@@ -1,0 +1,22 @@
+{
+  "rss_init_mb": 80.05,
+  "buffer_get_batch_before": {
+    "returned_count": 1,
+    "ms": 2.985,
+    "peak_alloc_kb": 1647.68
+  },
+  "event_store_eviction_before": {
+    "active_events": 2000,
+    "total_token_refs": 36000,
+    "total_host_refs": 6000
+  },
+  "event_store_query_20k_before": {
+    "avg_query_ms": 31.527,
+    "peak_alloc_kb": 949.38
+  },
+  "network_batch_100_before": {
+    "raw_bytes": 35294,
+    "bytes_per_event": 352.9
+  },
+  "rss_end_mb": 146.75
+}

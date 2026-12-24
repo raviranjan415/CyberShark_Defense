@@ -9,9 +9,18 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import SOARActionModel, UserModel, AlertModel, AssetModel, IncidentModel
-from backend.api.deps import get_current_user, require_permission, get_current_tenant_id, verify_tenant_access
-from backend.engine.soar_engine import soar_engine
+from backend.database.models import (
+    AlertModel,
+    AssetModel,
+    IncidentModel,
+    PlaybookDefinitionModel,
+    SOARActionModel,
+    SOAREmergencyStopModel,
+    UserModel,
+)
+from backend.api.deps import get_current_user, require_permission, require_any_permission, get_current_tenant_id, verify_tenant_access
+from backend.engine.soar_engine import soar_engine, HIGH_IMPACT_ACTION_TYPES, PLAYBOOKS, validate_playbook_dag
+from backend.api.deps import effective_permissions
 
 router = APIRouter(tags=["SOAR Automation & Policies"])
 
@@ -33,6 +42,42 @@ class CreateSoarActionRequest(BaseModel):
     agentId: Optional[str] = None
     ttlSeconds: int = 3600
     dryRun: bool = False
+    idempotencyKey: Optional[str] = None
+    playbookId: Optional[str] = None
+    playbookVersion: str = "1.0.0"
+    parameters: Optional[Dict[str, Any]] = None
+    requireSupervisorApproval: bool = False
+
+
+class EmergencyStopRequest(BaseModel):
+    active: bool
+    reason: str = "SOC manual safety halt"
+
+
+class PlaybookDefinitionCreateRequest(BaseModel):
+    name: str
+    category: str = "RESPONSE"
+    description: str = ""
+    triggerType: str = "ALERT"
+    nodes: List[Dict[str, Any]]
+    edges: List[Dict[str, Any]] = []
+    requiresApproval: bool = True
+    approvalRoleRequired: str = "L3_ANALYST"
+    requireSupervisorApproval: bool = False
+    isEnabled: bool = True
+
+
+class PlaybookDefinitionUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+    triggerType: Optional[str] = None
+    nodes: Optional[List[Dict[str, Any]]] = None
+    edges: Optional[List[Dict[str, Any]]] = None
+    requiresApproval: Optional[bool] = None
+    approvalRoleRequired: Optional[str] = None
+    requireSupervisorApproval: Optional[bool] = None
+    isEnabled: Optional[bool] = None
 
 
 class EvidenceBeforeActionRequest(BaseModel):
@@ -62,6 +107,11 @@ def create_or_simulate_soar_action(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Queue a SOAR Active Response action behind approval gate or return non-mutating dry-run simulation."""
+    if req.agentId:
+        from backend.database.models import ForwarderModel
+        if not db.query(ForwarderModel.id).filter_by(org_id=tenant_id, id=req.agentId, revoked_at=None).filter(
+                ForwarderModel.status != "REVOKED").first():
+            raise HTTPException(403, "Target agent is not active in this organization")
     is_dry = req.dryRun if dry_run is None else bool(dry_run)
     if is_dry:
         return soar_engine.simulate_action(
@@ -74,18 +124,27 @@ def create_or_simulate_soar_action(
             agent_id=req.agentId,
             ttl_seconds=req.ttlSeconds,
         )
-    return soar_engine.create_action_request(
-        db=db,
-        org_id=tenant_id,
-        incident_id=req.incidentId,
-        action_type=req.actionType,
-        target_entity=req.targetEntity,
-        target_type=req.targetType,
-        analyst_name=current_user.name or current_user.email,
-        analyst_role=current_user.role,
-        agent_id=req.agentId,
-        ttl_seconds=req.ttlSeconds,
-    )
+    try:
+        return soar_engine.create_action_request(
+            db=db,
+            org_id=tenant_id,
+            incident_id=req.incidentId,
+            action_type=req.actionType,
+            target_entity=req.targetEntity,
+            target_type=req.targetType,
+            analyst_name=current_user.name or current_user.email,
+            analyst_role=current_user.role,
+            agent_id=req.agentId,
+            ttl_seconds=req.ttlSeconds,
+            idempotency_key=req.idempotencyKey,
+            playbook_id=req.playbookId,
+            playbook_version=req.playbookVersion,
+            parameters=req.parameters,
+            require_supervisor_approval=req.requireSupervisorApproval,
+        )
+    except ValueError as ve:
+        code = status.HTTP_423_LOCKED if "emergency stop" in str(ve).lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=str(ve))
 
 
 @router.post("/soar/actions/{action_id}/dry-run")
@@ -126,7 +185,7 @@ async def approve_action(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
 
-    actor_name = (req.approverName if req and req.approverName else None) or current_user.name
+    actor_name = current_user.name
     is_dry = bool(req.dryRun) if (req and dry_run is None) else bool(dry_run)
     try:
         res = await soar_engine.approve_and_dispatch_action(
@@ -138,10 +197,93 @@ async def approve_action(
             dry_run=is_dry,
         )
     except ValueError as ve:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+        code = status.HTTP_423_LOCKED if "emergency stop" in str(ve).lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=str(ve))
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     return res
+
+
+@router.post("/soar/actions/{action_id}/verify-outcome")
+async def verify_soar_action_outcome(
+    action_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_any_permission("SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION", "INVESTIGATE_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    action = db.query(SOARActionModel).filter(SOARActionModel.id == action_id).first()
+    if not action:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
+    verify_tenant_access(action.org_id, tenant_id)
+    res = await soar_engine.verify_action_outcome(
+        db=db,
+        org_id=tenant_id,
+        action_id=action_id,
+        actor_name=current_user.name or current_user.email,
+        actor_role=current_user.role,
+    )
+    if not res:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
+    return res
+
+
+@router.get("/soar/emergency-stop")
+def get_soar_emergency_stop(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    row = db.query(SOAREmergencyStopModel).filter(SOAREmergencyStopModel.org_id == tenant_id).first()
+    if not row:
+        return {"orgId": tenant_id, "active": False, "reason": None, "toggledBy": None, "toggledAt": None}
+    return {
+        "orgId": row.org_id,
+        "active": bool(row.active),
+        "reason": row.reason,
+        "toggledBy": row.toggled_by,
+        "toggledAt": row.toggled_at.isoformat() if row.toggled_at else None,
+    }
+
+
+@router.post("/soar/emergency-stop")
+def toggle_soar_emergency_stop(
+    req: EmergencyStopRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("SOAR_APPROVE_ACTION")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    import datetime
+    from backend.engine.audit_logger import log_audit_event
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    row = db.query(SOAREmergencyStopModel).filter(SOAREmergencyStopModel.org_id == tenant_id).first()
+    if not row:
+        row = SOAREmergencyStopModel(org_id=tenant_id)
+        db.add(row)
+    row.active = bool(req.active)
+    row.reason = (req.reason or "").strip() or "SOC manual kill switch"
+    row.toggled_by = current_user.name or current_user.email
+    row.toggled_at = now
+    db.commit()
+    db.refresh(row)
+    log_audit_event(
+        db=db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="SOAR_EMERGENCY_STOP_ENABLED" if row.active else "SOAR_EMERGENCY_STOP_CLEARED",
+        entity_type="SOAR_POLICY",
+        entity_id=tenant_id,
+        status="ACTIVE" if row.active else "CLEARED",
+        org_id=tenant_id,
+        metadata={"reason": row.reason},
+    )
+    return {
+        "orgId": row.org_id,
+        "active": bool(row.active),
+        "reason": row.reason,
+        "toggledBy": row.toggled_by,
+        "toggledAt": row.toggled_at.isoformat() if row.toggled_at else None,
+    }
 
 
 @router.post("/soar/actions/{action_id}/reject")
@@ -156,7 +298,7 @@ def reject_action(
     if not action:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
-    actor_name = (req.rejectorName if req and req.rejectorName else None) or current_user.name
+    actor_name = current_user.name
     res = soar_engine.reject_action(action_id, actor_name, rejector_role=current_user.role)
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
@@ -175,23 +317,35 @@ def rollback_action(
     if not action:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     verify_tenant_access(action.org_id, tenant_id)
-    actor_name = (req.approverName if req and req.approverName else None) or current_user.name
+    actor_name = current_user.name
     res = soar_engine.rollback_action(action_id, actor_name, operator_role=current_user.role)
     if not res:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
     return res
 
 
-@router.post("/soar/evidence-before-action")
+@router.post("/soar/evidence-before-action", dependencies=[Depends(require_permission("SOAR_REQUEST_ACTION"))])
 def execute_evidence_before_action(
     req: EvidenceBeforeActionRequest,
+    db: Session = Depends(get_db),
+    tenant_id: str = Depends(get_current_tenant_id),
     current_user: UserModel = Depends(get_current_user),
 ):
     """Executes the mandatory 12-Step Evidence-Before-Action containment sequence."""
     analyst_name = current_user.name
     analyst_role = current_user.role
 
+    permissions = effective_permissions(current_user)
+    if req.emergencyOverride and (analyst_role != "SUPER_ADMIN" or "SOAR_APPROVE_ACTION" not in permissions):
+        raise HTTPException(403, "Emergency override requires a super administrator")
+    if not db.query(IncidentModel.id).filter_by(id=req.incidentId, org_id=tenant_id).first():
+        raise HTTPException(404, "Incident not found")
+    req.actionType = req.actionType.strip().upper()
+    if req.actionType not in HIGH_IMPACT_ACTION_TYPES and "SOAR_EXECUTE_ACTION" not in permissions:
+        raise HTTPException(403, "Execution permission required")
+    force_request = not {"SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION"}.issubset(permissions)
     res = soar_engine.execute_evidence_before_action(
+        request_only=force_request,
         incident_id=req.incidentId,
         action_type=req.actionType,
         target_entity=req.targetEntity,
@@ -311,14 +465,10 @@ def execute_playbook(
     for idx, step in enumerate(steps):
         action_type = step.get("actionType", "LOG_NOTE")
         if action_type in ("ISOLATE_ENDPOINT", "BLOCK_IP", "BLOCK_IP_FIREWALL", "REVOKE_USER_SESSION", "KILL_PROCESS", "RESTART_AGENT", "RUN_FIM_SCAN"):
-            res = soar_engine.execute_evidence_before_action(
-                incident_id=req.incidentId,
-                action_type=action_type,
-                target_entity=req.targetEntity,
-                target_type="ENDPOINT",
-                analyst_name=current_user.name,
-                analyst_role=current_user.role,
-            )
+            require_permission("SOAR_REQUEST_ACTION")(current_user)
+            res = execute_evidence_before_action(EvidenceBeforeActionRequest(
+                incidentId=req.incidentId, actionType=action_type, targetEntity=req.targetEntity
+            ), db, tenant_id, current_user)
             executed_steps.append({"step": idx + 1, "actionType": action_type, "result": res})
         else:
             executed_steps.append({"step": idx + 1, "actionType": action_type, "status": "COMPLETED"})
@@ -333,3 +483,223 @@ def execute_playbook(
         metadata={"incidentId": req.incidentId, "stepsExecuted": len(executed_steps)},
     )
     return {"playbookId": playbook_id, "stepsExecuted": len(executed_steps), "results": executed_steps}
+
+
+def _ensure_seeded_definitions(db: Session, tenant_id: str) -> List[PlaybookDefinitionModel]:
+    import json
+    rows = db.query(PlaybookDefinitionModel).filter(PlaybookDefinitionModel.org_id == tenant_id).all()
+    if not rows:
+        for tpl in PLAYBOOKS:
+            db.add(
+                PlaybookDefinitionModel(
+                    id=f"{tpl['id']}-{tenant_id[-4:].upper()}",
+                    org_id=tenant_id,
+                    name=tpl["name"],
+                    category=tpl["category"],
+                    version=tpl.get("version", "2.0.0"),
+                    description=tpl["description"],
+                    trigger_type="ALERT",
+                    nodes_json=json.dumps(tpl["nodes"]),
+                    edges_json=json.dumps(tpl["edges"]),
+                    requires_approval=bool(tpl.get("requiresApproval", True)),
+                    approval_role=tpl.get("approvalRoleRequired", "L3_ANALYST"),
+                    require_supervisor_approval=(tpl.get("approvalRoleRequired") == "SOC_MANAGER"),
+                    is_enabled=True,
+                    is_emergency_stopped=False,
+                    created_by="SYSTEM_TEMPLATE",
+                )
+            )
+        db.commit()
+        rows = db.query(PlaybookDefinitionModel).filter(PlaybookDefinitionModel.org_id == tenant_id).all()
+    return rows
+
+
+@router.get("/soar/playbook-definitions")
+def list_playbook_definitions(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    rows = _ensure_seeded_definitions(db, tenant_id)
+    return [r.to_dict() for r in rows]
+
+
+@router.post("/soar/playbook-definitions", status_code=status.HTTP_201_CREATED)
+def create_playbook_definition(
+    req: PlaybookDefinitionCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_POLICIES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    import json, uuid
+    from backend.engine.audit_logger import log_audit_event
+
+    try:
+        validate_playbook_dag(req.nodes, req.edges)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    pid = f"PBD-{uuid.uuid4().hex[:8].upper()}"
+    row = PlaybookDefinitionModel(
+        id=pid,
+        org_id=tenant_id,
+        name=req.name.strip(),
+        category=req.category.strip().upper(),
+        version="1.0.0",
+        description=req.description.strip(),
+        trigger_type=req.triggerType.strip().upper(),
+        nodes_json=json.dumps(req.nodes),
+        edges_json=json.dumps(req.edges),
+        requires_approval=bool(req.requiresApproval),
+        approval_role=req.approvalRoleRequired.strip().upper(),
+        require_supervisor_approval=bool(req.requireSupervisorApproval),
+        is_enabled=bool(req.isEnabled),
+        is_emergency_stopped=False,
+        created_by=current_user.name or current_user.email,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    log_audit_event(
+        db=db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="PLAYBOOK_DEFINITION_CREATED",
+        entity_type="PLAYBOOK_DEFINITION",
+        entity_id=pid,
+        org_id=tenant_id,
+        metadata={"name": row.name, "nodes": len(req.nodes)},
+    )
+    return row.to_dict()
+
+
+@router.put("/soar/playbook-definitions/{playbook_id}")
+def update_playbook_definition(
+    playbook_id: str,
+    req: PlaybookDefinitionUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_POLICIES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    import json
+    from backend.engine.audit_logger import log_audit_event
+
+    row = db.query(PlaybookDefinitionModel).filter(
+        PlaybookDefinitionModel.id == playbook_id, PlaybookDefinitionModel.org_id == tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Playbook definition not found")
+
+    next_nodes = req.nodes if req.nodes is not None else json.loads(row.nodes_json or "[]")
+    next_edges = req.edges if req.edges is not None else json.loads(row.edges_json or "[]")
+    try:
+        validate_playbook_dag(next_nodes, next_edges)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    if req.name is not None:
+        row.name = req.name.strip()
+    if req.category is not None:
+        row.category = req.category.strip().upper()
+    if req.description is not None:
+        row.description = req.description.strip()
+    if req.triggerType is not None:
+        row.trigger_type = req.triggerType.strip().upper()
+    if req.nodes is not None:
+        row.nodes_json = json.dumps(req.nodes)
+    if req.edges is not None:
+        row.edges_json = json.dumps(req.edges)
+    if req.requiresApproval is not None:
+        row.requires_approval = bool(req.requiresApproval)
+    if req.approvalRoleRequired is not None:
+        row.approval_role = req.approvalRoleRequired.strip().upper()
+    if req.requireSupervisorApproval is not None:
+        row.require_supervisor_approval = bool(req.requireSupervisorApproval)
+    if req.isEnabled is not None:
+        row.is_enabled = bool(req.isEnabled)
+
+    parts = (row.version or "1.0.0").split(".")
+    try:
+        parts[-1] = str(int(parts[-1]) + 1)
+        row.version = ".".join(parts)
+    except Exception:
+        row.version = "1.0.1"
+
+    db.commit()
+    db.refresh(row)
+    log_audit_event(
+        db=db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="PLAYBOOK_DEFINITION_UPDATED",
+        entity_type="PLAYBOOK_DEFINITION",
+        entity_id=playbook_id,
+        org_id=tenant_id,
+        metadata={"version": row.version},
+    )
+    return row.to_dict()
+
+
+@router.post("/soar/playbook-definitions/{playbook_id}/execute")
+def execute_playbook_definition(
+    playbook_id: str,
+    req: PlaybookExecuteRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    import json
+    from backend.engine.audit_logger import log_audit_event
+
+    stop = db.query(SOAREmergencyStopModel).filter(SOAREmergencyStopModel.org_id == tenant_id).first()
+    if stop and bool(stop.active):
+        raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=f"SOAR emergency stop active: {stop.reason}")
+
+    row = db.query(PlaybookDefinitionModel).filter(
+        PlaybookDefinitionModel.id == playbook_id, PlaybookDefinitionModel.org_id == tenant_id
+    ).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Playbook definition not found")
+    if not row.is_enabled or row.is_emergency_stopped:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Playbook is disabled or stopped.")
+
+    nodes = json.loads(row.nodes_json or "[]")
+    queued_actions: List[Dict[str, Any]] = []
+    for idx, node in enumerate(nodes):
+        if str(node.get("type") or "").upper() == "RESPONSE_ACTION":
+            act_type = str(node.get("actionType") or "RUN_FIM_SCAN").upper()
+            try:
+                queued = soar_engine.create_action_request(
+                    db=db,
+                    org_id=tenant_id,
+                    incident_id=req.incidentId,
+                    action_type=act_type,
+                    target_entity=req.targetEntity,
+                    target_type="ENDPOINT",
+                    analyst_name=current_user.name or current_user.email,
+                    analyst_role=current_user.role,
+                    playbook_id=row.id,
+                    playbook_version=row.version,
+                    require_supervisor_approval=bool(row.require_supervisor_approval),
+                    idempotency_key=f"{row.id}:{row.version}:{req.incidentId}:{idx}:{req.targetEntity}",
+                )
+                queued_actions.append(queued)
+            except ValueError as ve:
+                raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=str(ve))
+
+    log_audit_event(
+        db=db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="PLAYBOOK_DAG_EXECUTED",
+        entity_type="PLAYBOOK_DEFINITION",
+        entity_id=row.id,
+        org_id=tenant_id,
+        metadata={"incidentId": req.incidentId, "version": row.version, "queuedActions": len(queued_actions)},
+    )
+    return {
+        "playbookId": row.id,
+        "version": row.version,
+        "queuedActions": queued_actions,
+        "stepsEvaluated": len(nodes),
+    }

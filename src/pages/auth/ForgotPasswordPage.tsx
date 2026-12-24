@@ -47,7 +47,7 @@ export const ForgotPasswordPage: React.FC = () => {
             RESET SECURITY CREDENTIALS
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Dispatch verification token to registered security identity
+            Account recovery requires identity verification by an administrator.
           </p>
         </div>
 
@@ -55,7 +55,7 @@ export const ForgotPasswordPage: React.FC = () => {
           {submittedMessage ? (
             <div className="p-4 bg-emerald-950/40 border border-emerald-800/80 rounded text-center space-y-2">
               <CheckCircle2 className="w-7 h-7 text-emerald-400 mx-auto" />
-              <h4 className="text-xs font-bold text-emerald-300">DISPATCH CONFIRMED</h4>
+              <h4 className="text-xs font-bold text-emerald-300">ACCOUNT RECOVERY</h4>
               <p className="text-xs text-slate-300">{submittedMessage}</p>
             </div>
           ) : (
@@ -67,7 +67,7 @@ export const ForgotPasswordPage: React.FC = () => {
                 error={errors.email?.message}
               />
               <Button type="submit" variant="primary" size="md" isLoading={loading} className="w-full">
-                Dispatch Reset Token
+                Get recovery instructions
               </Button>
             </form>
           )}

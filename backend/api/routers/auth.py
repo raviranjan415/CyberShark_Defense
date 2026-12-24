@@ -6,6 +6,8 @@ from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy import func
+from backend.engine.audit_logger import log_audit_event
 from backend.database.session import get_db
 from backend.database.models import (
     UserModel,
@@ -18,6 +20,7 @@ from backend.database.models import (
 )
 from backend.config import settings
 from backend.api.deps import (
+    effective_permissions,
     verify_password,
     hash_password,
     create_access_token,
@@ -96,7 +99,7 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
         # Look up by User ID or Email across users and alias emails
         user = db.query(UserModel).filter(
             (UserModel.id == id_clean) |
-            (UserModel.id == id_clean.upper()) |
+            (func.lower(UserModel.id) == id_lower) |
             (UserModel.email == id_lower)
         ).first()
 
@@ -250,6 +253,8 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 )
                 db.add(device)
             else:
+                if device.is_revoked:
+                    raise HTTPException(403, "Device trust revoked. Sign in without Remember Device.")
                 device.last_used = now
                 device.last_used_at = now
                 device.is_revoked = False
@@ -290,11 +295,13 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Authentication processing error: {str(e)}",
+            detail="Could not complete sign-in",
         )
 
 @router.post("/register")
 def register(data: RegisterRequest, db: Session = Depends(get_db)):
+    if not settings.is_demo:
+        raise HTTPException(403, "Registration is managed by your organization administrator.")
     if len(data.password) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -389,16 +396,8 @@ def change_password(
     # Invalidate all active sessions for this user in the database
     db.query(SessionModel).filter(SessionModel.user_id == current_user.id).update({"is_revoked": True})
 
-    db.add(AuditEntryModel(
-        actor=current_user.name or current_user.email,
-        actor_role=current_user.role,
-        action="USER_PASSWORD_CHANGE",
-        entity_type="USER",
-        entity_id=current_user.id,
-        metadata_json=json.dumps({"status": "SUCCESS"}),
-        status="SUCCESS",
-    ))
-    db.commit()
+    db.query(PasswordResetRequestModel).filter_by(user_id=current_user.id).delete()
+    log_audit_event(db,current_user.id,current_user.role,"USER_PASSWORD_CHANGE","USER",current_user.id,org_id=current_user.org_id)
     return {"success": True, "message": "Password updated successfully. Other active sessions have been revoked."}
 
 @router.post("/forgot-password")
@@ -419,7 +418,7 @@ def forgot_password(req: PasswordResetRequest, db: Session = Depends(get_db)):
 
     return {
         "success": True,
-        "message": f"If an account exists for {req.email}, a password reset verification link has been dispatched.",
+        "message": "Contact your organization administrator to verify your identity and reset your password. This installation does not send reset email.",
     }
 
 @router.post("/reset-password")
@@ -455,16 +454,7 @@ def reset_password(req: PasswordResetConfirmRequest, db: Session = Depends(get_d
     # Invalidate active sessions
     db.query(SessionModel).filter(SessionModel.user_id == user.id).update({"is_revoked": True})
 
-    db.add(AuditEntryModel(
-        actor=user.name or user.email,
-        actor_role=user.role,
-        action="USER_PASSWORD_RESET",
-        entity_type="USER",
-        entity_id=user.id,
-        metadata_json=json.dumps({"status": "SUCCESS"}),
-        status="SUCCESS",
-    ))
-    db.commit()
+    log_audit_event(db,user.id,user.role,"USER_PASSWORD_RESET","USER",user.id,org_id=user.org_id)
     return {"success": True, "message": "Password successfully reset. Please log in with your new credentials."}
 
 @router.get("/sessions")
@@ -484,7 +474,7 @@ def revoke_user_session(
     sess = db.query(SessionModel).filter(SessionModel.id == session_id).first()
     if not sess:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if sess.user_id != current_user.id and current_user.role != "SUPER_ADMIN":
+    if sess.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot revoke another user's session")
     sess.is_revoked = True
     db.commit()
@@ -507,7 +497,7 @@ def revoke_trusted_device(
     dev = db.query(TrustedDeviceModel).filter(TrustedDeviceModel.id == device_id).first()
     if not dev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
-    if dev.user_id != current_user.id and current_user.role != "SUPER_ADMIN":
+    if dev.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot revoke another user's device")
     dev.is_revoked = True
     db.commit()
@@ -552,7 +542,7 @@ def refresh_session_tokens(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account unavailable")
 
     token_iat = payload.get("iat")
-    if user.password_changed_at and token_iat and token_iat < (user.password_changed_at.timestamp() - 2):
+    if user.password_changed_at and token_iat and token_iat < (user.password_changed_at.replace(tzinfo=datetime.timezone.utc).timestamp() - 2):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalidated by password change")
 
     old_hash = hashlib.sha256(raw_refresh.encode("utf-8")).hexdigest()
@@ -561,7 +551,7 @@ def refresh_session_tokens(
         SessionModel.user_id == user.id,
         SessionModel.is_revoked == False,
     ).first()
-    if not sess or (sess.refresh_token_hash and sess.refresh_token_hash != old_hash):
+    if not sess or sess.refresh_token_hash != old_hash or sess.org_id != user.org_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or rotated; please log in again")
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -573,7 +563,6 @@ def refresh_session_tokens(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session expired")
 
     # Blacklist previous refresh token & issue rotated pair
-    revoke_token(raw_refresh)
     claims = {
         "sub": user.id,
         "email": user.email,
@@ -586,11 +575,15 @@ def refresh_session_tokens(
     access_exp = now + datetime.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     refresh_exp = now + datetime.timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
-    sess.token_hash = hashlib.sha256(new_access.encode("utf-8")).hexdigest()
-    sess.refresh_token_hash = hashlib.sha256(new_refresh.encode("utf-8")).hexdigest()
-    sess.last_active = now
-    sess.expires_at = refresh_exp
-    sess.refresh_expires_at = refresh_exp
+    rotated = db.query(SessionModel).filter_by(id=sid, user_id=user.id, is_revoked=False,
+        refresh_token_hash=old_hash).update({
+            "token_hash": hashlib.sha256(new_access.encode()).hexdigest(),
+            "refresh_token_hash": hashlib.sha256(new_refresh.encode()).hexdigest(),
+            "last_active": now, "expires_at": refresh_exp, "refresh_expires_at": refresh_exp,
+        }, synchronize_session=False)
+    if rotated != 1:
+        db.rollback()
+        raise HTTPException(401, "Refresh token already used or revoked")
     db.commit()
 
     return {
@@ -656,6 +649,12 @@ def logout(
 @router.post("/bootstrap-admin")
 def bootstrap_admin(req: BootstrapAdminRequest, db: Session = Depends(get_db)):
     """One-time bootstrap endpoint to initialize first Super Administrator."""
+    import os, secrets
+    expected = os.getenv("CYBERSHARK_BOOTSTRAP_TOKEN", "")
+    if not expected or not secrets.compare_digest(expected.encode(), req.bootstrapToken.encode()):
+        raise HTTPException(403, "Bootstrap unavailable")
+    if len(req.password) < 12:
+        raise HTTPException(400, "Use at least 12 characters")
     existing_admin = db.query(UserModel).filter(UserModel.role == "SUPER_ADMIN").first()
     if existing_admin:
         raise HTTPException(
@@ -708,6 +707,8 @@ class MFACodeRequest(BaseModel):
 
 @router.post("/mfa/setup")
 def setup_mfa(current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
+    if current_user.mfa_enabled:
+        raise HTTPException(409, "Verify and disable the current authenticator before replacing it")
     secret = _generate_totp_secret()
     current_user.mfa_secret = secret
     db.commit()
@@ -721,7 +722,7 @@ def enable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_curren
     if not current_user.mfa_secret or not _verify_totp(current_user.mfa_secret, req.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
     current_user.mfa_enabled = True
-    db.commit()
+    log_audit_event(db,current_user.id,current_user.role,"MFA_ENABLED","USER",current_user.id,org_id=current_user.org_id)
     return {"mfaEnabled": True}
 
 @router.post("/mfa/disable")
@@ -730,7 +731,7 @@ def disable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_curre
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
     current_user.mfa_enabled = False
     current_user.mfa_secret = None
-    db.commit()
+    log_audit_event(db,current_user.id,current_user.role,"MFA_DISABLED","USER",current_user.id,org_id=current_user.org_id)
     return {"mfaEnabled": False}
 
 
@@ -746,8 +747,7 @@ def list_api_keys(
     db: Session = Depends(get_db),
 ):
     from backend.database.models import ApiKeyModel
-    from backend.api.deps import ROLE_PERMISSIONS
-    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+    if "MANAGE_SETTINGS" not in effective_permissions(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
     keys = db.query(ApiKeyModel).filter(ApiKeyModel.org_id == current_user.org_id).all()
     return [k.to_dict() for k in keys]
@@ -761,8 +761,7 @@ def create_api_key(
 ):
     import secrets
     from backend.database.models import ApiKeyModel
-    from backend.api.deps import ROLE_PERMISSIONS
-    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+    if "MANAGE_SETTINGS" not in effective_permissions(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
 
     raw_secret = f"csds_key_{secrets.token_hex(24)}"
@@ -797,8 +796,7 @@ def revoke_api_key(
     db: Session = Depends(get_db),
 ):
     from backend.database.models import ApiKeyModel
-    from backend.api.deps import ROLE_PERMISSIONS
-    if current_user.role != "SUPER_ADMIN" and "MANAGE_SETTINGS" not in ROLE_PERMISSIONS.get(current_user.role, []):
+    if "MANAGE_SETTINGS" not in effective_permissions(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MANAGE_SETTINGS permission required")
     rec = db.query(ApiKeyModel).filter(ApiKeyModel.id == key_id, ApiKeyModel.org_id == current_user.org_id).first()
     if not rec:

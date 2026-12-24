@@ -71,17 +71,15 @@ class SystemSnapshotCollector(BaseCollector):
     def _collect_processes(self) -> List[Dict[str, Any]]:
         procs: List[Dict[str, Any]] = []
         try:
-            for p in psutil.process_iter(["pid", "ppid", "name", "username", "cmdline", "memory_percent"]):
+            for p in psutil.process_iter(["pid", "ppid", "name", "username", "memory_percent"]):
                 try:
                     info = p.info
-                    cmd = " ".join(info.get("cmdline") or [])[:240]
                     procs.append(
                         {
                             "pid": info.get("pid"),
                             "ppid": info.get("ppid"),
                             "name": info.get("name"),
                             "user": info.get("username"),
-                            "cmd": cmd,
                             "memPct": round(float(info.get("memory_percent") or 0.0), 2),
                         }
                     )

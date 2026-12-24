@@ -78,4 +78,47 @@ export const incidentsApi = {
     });
     return response.data;
   },
+
+  async updatePriority(id: string, priority: string, reason?: string): Promise<Incident> {
+    const response = await apiClient.patch<Incident>(`/incidents/${encodeURIComponent(id)}/priority`, { priority, reason });
+    return response.data;
+  },
+
+  async reopenIncident(id: string, reason: string): Promise<Incident> {
+    const response = await apiClient.post<Incident>(`/incidents/${encodeURIComponent(id)}/reopen`, { reason });
+    return response.data;
+  },
+
+  async mergeIncidents(targetId: string, sourceIncidentIds: string[], reason: string): Promise<Incident> {
+    const response = await apiClient.post<Incident>(`/incidents/${encodeURIComponent(targetId)}/merge`, {
+      sourceIncidentIds,
+      reason,
+    });
+    return response.data;
+  },
+
+  async getComments(id: string): Promise<Array<{ id: string; author: string; authorRole?: string; body: string; createdAt: string }>> {
+    const response = await apiClient.get(`/incidents/${encodeURIComponent(id)}/comments`);
+    return response.data;
+  },
+
+  async addComment(id: string, note: string): Promise<{ id: string; author: string; authorRole?: string; body: string; createdAt: string }> {
+    const response = await apiClient.post(`/incidents/${encodeURIComponent(id)}/comments`, { note });
+    return response.data;
+  },
+
+  async getChecklist(id: string): Promise<{ incidentId: string; items: Array<{ id: string; title: string; completed: boolean; updatedBy?: string; updatedAt?: string }>; completedCount: number; totalCount: number }> {
+    const response = await apiClient.get(`/incidents/${encodeURIComponent(id)}/checklist`);
+    return response.data;
+  },
+
+  async updateChecklistItem(id: string, title: string, completed: boolean): Promise<{ incidentId: string; items: Array<{ id: string; title: string; completed: boolean; updatedBy?: string; updatedAt?: string }>; completedCount: number; totalCount: number }> {
+    const response = await apiClient.post(`/incidents/${encodeURIComponent(id)}/checklist`, { title, completed });
+    return response.data;
+  },
+
+  async attachEvidence(id: string, evidenceId: string, note?: string): Promise<Incident> {
+    const response = await apiClient.post<Incident>(`/incidents/${encodeURIComponent(id)}/evidence`, { evidenceId, note });
+    return response.data;
+  },
 };

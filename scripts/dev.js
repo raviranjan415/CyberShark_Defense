@@ -45,7 +45,7 @@ console.log(`\x1b[34m[*] Python Executable:\x1b[0m  ${pyPath}`);
 console.log(`\x1b[34m[*] Project Directory:\x1b[0m  ${projectRoot}`);
 
 // 2. Start FastAPI Backend Gateway on configured host/port (defaults to 127.0.0.1:8080 for local dev)
-const backendHost = process.env.CYBERSHARK_BACKEND_HOST || '0.0.0.0';
+const backendHost = process.env.CYBERSHARK_BACKEND_HOST || '127.0.0.1';
 function isPortAvailable(port) {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -141,7 +141,7 @@ waitForBackend(() => {
   });
 
   const viteJs = path.join(projectRoot, 'node_modules', 'vite', 'bin', 'vite.js');
-  const frontendHost = process.env.CYBERSHARK_FRONTEND_HOST || '0.0.0.0';
+  const frontendHost = process.env.CYBERSHARK_FRONTEND_HOST || '127.0.0.1';
   const frontendPort = process.env.CYBERSHARK_FRONTEND_PORT || '3000';
   console.log(`\x1b[36m[*] Launching Frontend Console on http://localhost:${frontendPort}...\x1b[0m`);
   process.env.HOST = frontendHost;

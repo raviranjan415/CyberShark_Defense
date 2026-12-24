@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.database.session import SessionLocal
 from backend.database.models import UserModel
-from backend.api.deps import create_access_token
+
 from backend.engine.csql_engine import csql_engine
 
 client = TestClient(app)
@@ -13,7 +13,7 @@ def admin_token():
     db = SessionLocal()
     try:
         user = db.query(UserModel).filter(UserModel.id == "CSDSADMIN_1011").first()
-        token = create_access_token({"sub": user.id, "role": user.role, "org_id": user.org_id})
+        token = client.post("/api/v1/auth/login", json={"identifier": user.id, "password": "@Lpucap1970"}).json()["accessToken"]
         return token
     finally:
         db.close()
@@ -23,7 +23,7 @@ def tenant2_token():
     db = SessionLocal()
     try:
         user = db.query(UserModel).filter(UserModel.id == "CSDS_TENANT2_USER").first()
-        token = create_access_token({"sub": user.id, "role": user.role, "org_id": user.org_id})
+        token = client.post("/api/v1/auth/login", json={"identifier": user.id, "password": "@Lpucap1970"}).json()["accessToken"]
         return token
     finally:
         db.close()
