@@ -280,6 +280,7 @@ def run_security_configuration_assessment(
         action="ASSET_SCA_EXECUTED",
         entity_type="ASSET",
         entity_id=asset.id,
+        org_id=tenant_id,
         metadata={"score": score, "passed": passed_count, "total": len(checks)},
     )
     return {
@@ -298,6 +299,7 @@ def create_asset(
     req: CreateAssetRequest,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
     """
     Enrolls and provisions a new monitored device.
@@ -308,7 +310,8 @@ def create_asset(
 
     # Check if hostname already registered
     existing = db.query(AssetModel).filter(
-        (AssetModel.hostname == clean_hostname) | (AssetModel.ip == clean_ip)
+        AssetModel.org_id == tenant_id,
+        (AssetModel.hostname == clean_hostname) | (AssetModel.ip == clean_ip),
     ).first()
     if existing:
         raise HTTPException(
@@ -326,6 +329,7 @@ def create_asset(
     now = datetime.datetime.now(datetime.timezone.utc)
     new_asset = AssetModel(
         id=new_asset_id,
+        org_id=tenant_id,
         hostname=clean_hostname,
         ip=clean_ip,
         mac_address=req.macAddress or "00:50:56:A1:B2:C3",
@@ -351,12 +355,13 @@ def create_asset(
     try:
         log_audit_event(
             db,
-            actor=current_user.id,
+            actor=current_user.name or current_user.email or current_user.id,
             actor_role=current_user.role,
             action="ASSET_ENROLL",
             entity_type="ASSET",
             entity_id=new_asset.id,
             status="VERIFIED",
+            org_id=tenant_id,
             metadata={
                 "hostname": clean_hostname,
                 "ip": clean_ip,
@@ -375,6 +380,7 @@ def delete_asset(
     asset_id: str,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
     """
     Decommissions and removes a monitored device.
@@ -385,6 +391,7 @@ def delete_asset(
     ).first()
     if not asset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+    verify_tenant_access(asset.org_id, tenant_id)
 
     deleted_id = asset.id
     deleted_hostname = asset.hostname
@@ -397,12 +404,13 @@ def delete_asset(
     try:
         log_audit_event(
             db,
-            actor=current_user.id,
+            actor=current_user.name or current_user.email or current_user.id,
             actor_role=current_user.role,
             action="ASSET_REMOVE",
             entity_type="ASSET",
             entity_id=deleted_id,
             status="VERIFIED",
+            org_id=tenant_id,
             metadata={
                 "hostname": deleted_hostname,
                 "ip": deleted_ip,
@@ -425,6 +433,7 @@ def update_asset(
     req: UpdateAssetRequest,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
+    tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Updates device status, risk score, location, or metadata."""
     asset = db.query(AssetModel).filter(
@@ -432,6 +441,8 @@ def update_asset(
     ).first()
     if not asset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+    verify_tenant_access(asset.org_id, tenant_id)
+    before_state = {"status": asset.status, "riskScore": asset.risk_score, "location": asset.location}
 
     changes = {}
     if req.hostname is not None:
@@ -465,13 +476,14 @@ def update_asset(
     try:
         log_audit_event(
             db,
-            actor=current_user.id,
+            actor=current_user.name or current_user.email or current_user.id,
             actor_role=current_user.role,
             action="ASSET_UPDATE",
             entity_type="ASSET",
             entity_id=asset.id,
             status="VERIFIED",
-            metadata={"changes": changes},
+            org_id=tenant_id,
+            metadata={"before": before_state, "after": changes},
         )
     except Exception as e:
         print(f"[Assets] Audit log error: {e}")
@@ -532,6 +544,7 @@ def run_security_configuration_assessment(
         action="ASSET_SCA_EXECUTED",
         entity_type="ASSET",
         entity_id=asset.id,
+        org_id=tenant_id,
         metadata={"score": score, "passed": passed_count, "total": len(checks)},
     )
     return {

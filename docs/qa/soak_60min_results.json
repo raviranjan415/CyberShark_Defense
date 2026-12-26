@@ -1,0 +1,87 @@
+{
+  "startedAtUtc": "2026-12-26T16:18:58.878803+00:00",
+  "finishedAtUtc": "2026-12-26T17:19:38.740392+00:00",
+  "measuredDurationSeconds": 3639.38,
+  "measuredDurationMinutes": 60.66,
+  "outageSummary": {
+    "plannedSeconds": 300.0,
+    "actualOutageStartSec": 1200.77,
+    "actualOutageEndSec": 1502.84,
+    "actualOutageDurationSec": 302.07,
+    "winMaxPendingBuffered": 25,
+    "winFinalPending": 0,
+    "reconnectedAndDrainedCleanly": true
+  },
+  "windowsForwarder": {
+    "forwarderId": "FWD-E3A21A73",
+    "eventsCollected": 433,
+    "eventsDelivered": 433,
+    "eventsDropped": 0,
+    "logRotationsExecuted": 3,
+    "traceableFileEventsGenerated": 238,
+    "traceableFileEventsConfirmed": 238,
+    "missingTraceableFileEvents": 0,
+    "missingFileSeqIds": [],
+    "windowsOsChannelCountsOnServer": {
+      "Windows/System": 15,
+      "Windows/Application": 16,
+      "Windows/Setup": 5,
+      "Windows/Windows PowerShell": 5,
+      "Windows/Microsoft-Windows-PowerShell/Operational": 5,
+      "Windows/Microsoft-Windows-Windows Defender/Operational": 10,
+      "Windows/Microsoft-Windows-Windows Firewall With Advanced Security/Firewall": 5,
+      "Windows/Microsoft-Windows-WMI-Activity/Operational": 62,
+      "Windows/Microsoft-Windows-TerminalServices-LocalSessionManager/Operational": 12,
+      "Windows/Custom Log": 238
+    },
+    "windowsCollectorErrors": {},
+    "rawBytesSent": 1037226,
+    "wireBytesSent": 316915,
+    "compressionRatio": 3.27
+  },
+  "linuxWsl2JournaldCollector": {
+    "environmentNote": "Real Ubuntu 6.18.58.1-microsoft-standard-WSL2 systemd/journald VM on same physical host (NOT an independent second physical hardware device)",
+    "traceableJournaldEventsGenerated": 178,
+    "traceableJournaldEventsConfirmed": 178,
+    "missingTraceableJournaldEvents": 0,
+    "missingJournaldSeqIds": [],
+    "agentSummary": {
+      "forwarderId": "FWD-E088FDC8",
+      "durationSeconds": 3639.69,
+      "eventsCollected": 580,
+      "eventsDelivered": 580,
+      "pendingRemaining": 0,
+      "maxPendingDuringOutage": 122,
+      "heartbeatsOk": 208,
+      "heartbeatsFailed": 17,
+      "outageDetected": true,
+      "reconnectedAfterOutage": true,
+      "rawBytesSent": 269857,
+      "wireBytesSent": 110670,
+      "peakRssMb": 50.24,
+      "collectorErrors": {}
+    }
+  },
+  "serverPersistenceAndDuplicates": {
+    "totalPersistedEventsInJsonl": 1013,
+    "apiEventStoreTotal": 1013,
+    "duplicateEventIdsFound": 0,
+    "enrolledForwardersOnServer": 4
+  },
+  "resourceTelemetrySummary": {
+    "sampleCount": 59,
+    "serverPeakRssMb": 144.85,
+    "serverAvgRssMb": 74.41,
+    "serverAvgCpuPct": 0.0,
+    "serverPeakCpuPct": 0.0,
+    "combinedWinHostProcessPeakRssMb": 53.2,
+    "combinedWinHostProcessAvgRssMb": 33.27,
+    "combinedWinHostProcessAvgCpuPct": 5.85,
+    "combinedWinHostProcessPeakCpuPct": 8.4
+  },
+  "blockedScopes": {
+    "windowsSecurityEventLog": "BLOCKED_PRIVILEGE (Access denied without Administrator / Event Log Readers elevation)",
+    "windowsSysmon": "NOT APPLICABLE (Microsoft-Windows-Sysmon/Operational not installed on host, Win32 15007)",
+    "independentSecondPhysicalHost": "BLOCKED (Single physical Windows host available; WSL2 Ubuntu VM shares physical hardware)"
+  }
+}

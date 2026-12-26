@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import EvidenceModel, ChainOfCustodyEntryModel, GraphAnnotationModel, IncidentModel, AssetModel, UserModel
-from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, verify_tenant_access
+from backend.api.deps import get_current_user, get_current_tenant_id, require_any_permission, require_permission, verify_tenant_access
 from backend.dfir.evidence_service import evidence_service
 from backend.dfir.graph_service import evidence_graph_service
 
@@ -82,7 +82,7 @@ class GraphAnnotationRequest(BaseModel):
 @router.get("")
 def get_evidence(
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_permission("VIEW_PROVENANCE", "INVESTIGATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     items = db.query(EvidenceModel).filter(EvidenceModel.org_id == tenant_id).all()
@@ -253,7 +253,7 @@ async def get_evidence_graph(
     maxEdges: int = Query(300, ge=10, le=1000),
     maxDepth: int = Query(3, ge=1, le=5),
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_permission("VIEW_PROVENANCE", "INVESTIGATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """Returns the correlated evidence & attack graph with bounded traversal, epistemic tags, and CSQL pivots."""
@@ -325,7 +325,7 @@ def download_evidence_with_link(
 def get_evidence_by_id(
     evidence_id: str,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_permission("VIEW_PROVENANCE", "INVESTIGATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id).first()
@@ -339,7 +339,7 @@ def get_evidence_by_id(
 def get_evidence_custody(
     evidence_id: str,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_permission("VIEW_PROVENANCE", "INVESTIGATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id).first()
@@ -367,7 +367,7 @@ def verify_evidence_integrity(
     evidence_id: str,
     req: Optional[VerifyIntegrityRequest] = None,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_any_permission("VIEW_PROVENANCE", "INVESTIGATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ev = db.query(EvidenceModel).filter(EvidenceModel.id == evidence_id).first()

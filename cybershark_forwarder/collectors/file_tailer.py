@@ -147,6 +147,54 @@ class FileTailerCollector(BaseCollector):
             "rawLog": line_clean,
         }
 
+    def _find_rotated_sibling(self, target_inode: int) -> Optional[str]:
+        """Locate a rotated sibling file still carrying the previous inode."""
+        if not target_inode:
+            return None
+        abs_path = os.path.abspath(self.file_path)
+        parent = os.path.dirname(abs_path)
+        base = os.path.basename(abs_path)
+        try:
+            candidates = sorted(os.listdir(parent))
+        except OSError:
+            return None
+        for fn in candidates:
+            if fn == base or not fn.startswith(base):
+                continue
+            if fn.endswith((".fwd_offset", ".gz", ".bz2", ".xz", ".zip")):
+                continue
+            cand = os.path.join(parent, fn)
+            try:
+                if os.path.isfile(cand) and os.stat(cand).st_ino == target_inode:
+                    return cand
+            except OSError:
+                continue
+        return None
+
+    def _read_lines_from_handle(self, f, inode: int, generation: int, capacity: int, events: List[Dict[str, Any]]) -> tuple[int, bool]:
+        """Read complete lines up to capacity; returns (new_offset, hit_eof_cleanly)."""
+        hit_eof = True
+        for _ in range(capacity):
+            start = f.tell()
+            raw = f.readline(1024 * 1024 + 1)
+            if not raw or not raw.endswith(b"\n"):
+                f.seek(start)
+                if len(raw) > 1024 * 1024:
+                    self.collection_errors[self.file_path] = "Line exceeds 1 MiB; collection paused at this record"
+                    hit_eof = False
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                event = self._parse_log_line(line)
+                event["id"] = "FILE-" + hashlib.sha256(
+                    f"{self.source_key}|{inode}|{generation}|{start}|".encode() + raw
+                ).hexdigest()
+                event["logPath"] = self.file_path
+                events.append(event)
+        else:
+            hit_eof = False
+        return f.tell(), hit_eof
+
     def collect(self) -> List[Dict[str, Any]]:
         if not os.path.exists(self.file_path):
             self.collection_errors[self.file_path] = "File missing"
@@ -155,43 +203,54 @@ class FileTailerCollector(BaseCollector):
         if capacity <= 0:
             return []
         try:
-            events = []
+            events: List[Dict[str, Any]] = []
             self.collection_errors.pop(self.file_path, None)
             with open(self.file_path, "rb") as f:
                 st = os.fstat(f.fileno())
                 inode = st.st_ino
                 offset = self.current_offset
                 generation = self.generation
-                if (self.last_inode and inode != self.last_inode) or st.st_size < offset:
-                    offset = 0
-                    generation += 1
-                    logger.warning("[FileTailer] File rotated/truncated: %s", self.file_path)
-                f.seek(offset)
-                # Read complete lines only. Large records remain at the checkpoint and expose an error.
-                for _ in range(capacity):
-                    start = f.tell()
-                    raw = f.readline(1024 * 1024 + 1)
-                    if not raw or not raw.endswith(b"\n"):
-                        f.seek(start)
-                        if len(raw) > 1024 * 1024:
-                            self.collection_errors[self.file_path] = "Line exceeds 1 MiB; collection paused at this record"
-                        break
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if line:
-                        event = self._parse_log_line(line)
-                        event["id"] = "FILE-" + hashlib.sha256(
-                            f"{self.source_key}|{inode}|{generation}|{start}|".encode() + raw
-                        ).hexdigest()
-                        event["logPath"] = self.file_path
-                        events.append(event)
-                offset = f.tell()
+                final_inode = inode
+
+                if self.last_inode and inode != self.last_inode:
+                    sibling = self._find_rotated_sibling(self.last_inode)
+                    drained_sibling = True
+                    if sibling:
+                        with open(sibling, "rb") as sf:
+                            s_size = os.fstat(sf.fileno()).st_size
+                            if offset < s_size:
+                                sf.seek(offset)
+                                sib_offset, drained_sibling = self._read_lines_from_handle(
+                                    sf, self.last_inode, generation, capacity, events
+                                )
+                                if not drained_sibling:
+                                    # Large rotated file still has tail remaining; keep old inode checkpoint
+                                    offset = sib_offset
+                                    final_inode = self.last_inode
+                    if drained_sibling:
+                        offset = 0
+                        generation += 1
+                        logger.warning("[FileTailer] File rotated: %s", self.file_path)
+                        rem = capacity - len(events)
+                        if rem > 0:
+                            f.seek(0)
+                            offset, _ = self._read_lines_from_handle(f, inode, generation, rem, events)
+                else:
+                    if st.st_size < offset:
+                        offset = 0
+                        generation += 1
+                        logger.warning("[FileTailer] File truncated: %s", self.file_path)
+                    f.seek(offset)
+                    offset, _ = self._read_lines_from_handle(f, inode, generation, capacity, events)
+
             if self.queue is not None:
-                if not self.queue.enqueue_checkpoint(events, self.source_key, {"offset": offset, "inode": inode, "generation": generation}):
+                if not self.queue.enqueue_checkpoint(events, self.source_key, {"offset": offset, "inode": final_inode, "generation": generation}):
                     return []
-                self.current_offset, self.last_inode = offset, inode
+                self.current_offset, self.last_inode = offset, final_inode
                 self.generation = generation
             else:
-                self._save_checkpoint(offset, inode)
+                self._save_checkpoint(offset, final_inode)
+                self.generation = generation
             if not self.collection_errors.get(self.file_path, "").startswith("Line exceeds"):
                 self.collection_errors.pop(self.file_path, None)
             return events

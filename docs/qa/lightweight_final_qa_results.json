@@ -1,0 +1,37 @@
+{
+  "zip_sha256": "94091d5d62e3537649a4614eb3a41fab88ae008affde4c6c641007bc5d326397",
+  "hygiene": {
+    "sha256sums_verified": 507,
+    "forbidden_found": [],
+    "dist_mock_hits": [],
+    "installed_mb": 7.25
+  },
+  "startup_s": 6.73,
+  "idle_rss_mb": 134.68,
+  "checks": {
+    "ui_served_cleanly": true,
+    "forwarder_ingest_and_csql": {
+      "hits": 1,
+      "csql_ms": 33.16
+    },
+    "permissions_delta_rollback": true,
+    "soar_takeover_resume": true,
+    "removed_deps_replacements": {
+      "retention7d": true,
+      "stdlibScheduler": true,
+      "mfaRecoverySingleUse": true,
+      "sigmaYamlNative": true
+    },
+    "compliance_mitre_audit": {
+      "audit_valid": true,
+      "checked": 25
+    },
+    "restart_persistence": {
+      "startup2_s": 4.32,
+      "persisted_hits": 1,
+      "mfa_enforced_after_restart": true
+    }
+  },
+  "active_rss_mb": 143.0,
+  "verdict": "PASS"
+}

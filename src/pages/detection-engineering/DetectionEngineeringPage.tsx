@@ -29,7 +29,7 @@ export const DetectionEngineeringPage: React.FC = () => {
   const [rules, setRules] = useState<any[]>([]);
   const [proposals, setProposals] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<
-    'RULES' | 'ENGINE_RULES' | 'DECODERS' | 'CDB_LISTS' | 'MITRE' | 'PROPOSALS'
+    'RULES' | 'ENGINE_RULES' | 'DECODERS' | 'CDB_LISTS' | 'MITRE' | 'OWASP' | 'PROPOSALS'
   >('RULES');
   const [loading, setLoading] = useState(true);
   const [testingRuleId, setTestingRuleId] = useState<string | null>(null);
@@ -58,6 +58,7 @@ export const DetectionEngineeringPage: React.FC = () => {
   const [selectedListContent, setSelectedListContent] = useState<{ filename: string; content: any } | null>(null);
 
   const [mitreData, setMitreData] = useState<MitreLiveMatrixResponse | null>(null);
+  const [owaspData, setOwaspData] = useState<any | null>(null);
   const [engineLoading, setEngineLoading] = useState(false);
 
   // New Rule Modal
@@ -158,11 +159,24 @@ export const DetectionEngineeringPage: React.FC = () => {
     }
   };
 
+  const fetchOwaspCatalogs = async () => {
+    setEngineLoading(true);
+    try {
+      const res = await detectionEngineApi.getOwaspCatalogs();
+      setOwaspData(res);
+    } catch {
+      setOwaspData(null);
+    } finally {
+      setEngineLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'ENGINE_RULES' && engineRules.length === 0) fetchEngineRules();
     if (activeTab === 'DECODERS' && decoders.length === 0) fetchDecoders();
     if (activeTab === 'CDB_LISTS' && cdbLists.length === 0) fetchCdbLists();
     if (activeTab === 'MITRE' && !mitreData) fetchMitreMatrix();
+    if (activeTab === 'OWASP' && !owaspData) fetchOwaspCatalogs();
   }, [activeTab]);
 
   const fetchData = async () => {
@@ -339,6 +353,15 @@ export const DetectionEngineeringPage: React.FC = () => {
             >
               <Grid className="w-3.5 h-3.5" />
               <span>MITRE Matrix</span>
+            </button>
+            <button
+              onClick={() => setActiveTab('OWASP')}
+              className={`flex items-center gap-1 px-3 py-1.5 rounded transition-colors ${
+                activeTab === 'OWASP' ? 'bg-cyan-600 text-white font-bold' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>OWASP Web &amp; LLM</span>
             </button>
             <button
               onClick={() => setActiveTab('PROPOSALS')}
@@ -702,21 +725,63 @@ export const DetectionEngineeringPage: React.FC = () => {
           )}
 
           <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-3.5 space-y-3">
-            <div className="flex items-center justify-between border-b border-[#182235] pb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
               <div>
-                <span className="font-bold text-slate-100">LIVE MITRE ATT&amp;CK TECHNIQUE HEATMAP</span>
+                <span className="font-bold text-slate-100">
+                  LIVE MITRE ATT&amp;CK MATRIX ({mitreData?.provenance?.releaseVersion || 'v15.1'})
+                </span>
                 <span className="text-[10px] text-slate-400 block">
-                  Real-time technique hit counts correlated from CyberShark Indexer &amp; PostgreSQL detections
+                  Source: {mitreData?.provenance?.sourceUrl || 'https://attack.mitre.org/versions/v15/'} · Retrieved{' '}
+                  {mitreData?.provenance?.retrievedAt || '2026-12-01'}
                 </span>
               </div>
-              <button
-                onClick={fetchMitreMatrix}
-                className="px-2.5 py-1 bg-[#121b2f] border border-[#1e2d47] rounded text-cyan-300 inline-flex items-center gap-1"
-              >
-                <RefreshCw className={`w-3 h-3 ${engineLoading ? 'animate-spin' : ''}`} />
-                <span>Refresh Matrix</span>
-              </button>
+              <div className="flex items-center gap-2">
+                {(['pdf', 'csv'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    onClick={async () => {
+                      const blob = await detectionEngineApi.exportFrameworks(fmt);
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `cybershark-frameworks.${fmt}`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="px-2 py-1 bg-[#121b2f] border border-[#1e2d47] rounded text-cyan-300 uppercase text-[10px]"
+                  >
+                    Export {fmt}
+                  </button>
+                ))}
+                <button
+                  onClick={fetchMitreMatrix}
+                  className="px-2.5 py-1 bg-[#121b2f] border border-[#1e2d47] rounded text-cyan-300 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${engineLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh Matrix</span>
+                </button>
+              </div>
             </div>
+
+            {mitreData?.coverage && (
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px]">
+                <div className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                  Mapped Rules: <strong className="text-cyan-300">{mitreData.coverage.activelyMappedTechniques}/{mitreData.coverage.totalCatalogTechniques}</strong>
+                </div>
+                <div className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                  Tested Detections: <strong className="text-emerald-300">{mitreData.coverage.testedTechniques}</strong>
+                </div>
+                <div className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                  Available Telemetry: <strong className="text-indigo-300">{mitreData.coverage.availableTelemetryTechniques}</strong>
+                </div>
+                <div className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                  Observed Detections: <strong className="text-amber-300">{mitreData.coverage.observedDetectionsCount}</strong>
+                </div>
+                <div className="p-2 bg-[#070b14] border border-[#16223b] rounded">
+                  Unclassified Alerts: <strong className="text-slate-300">{mitreData.coverage.unclassifiedFindings}</strong>
+                </div>
+              </div>
+            )}
 
             {!mitreData?.techniques || mitreData.techniques.length === 0 ? (
               <div className="py-8 text-center text-slate-500">
@@ -755,6 +820,77 @@ export const DetectionEngineeringPage: React.FC = () => {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* OWASP Web Top 10 & OWASP LLM Top 10 Tab (B17) */}
+      {activeTab === 'OWASP' && (
+        <div className="space-y-4">
+          <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-slate-100">
+                OWASP TOP 10 (WEB APPLICATIONS &amp; LLM APPLICATIONS)
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Versioned official catalogs: Web {owaspData?.provenance?.owasp_web?.releaseVersion || '2021'} ({owaspData?.provenance?.owasp_web?.sourceUrl || 'https://owasp.org/Top10/'}) · LLM {owaspData?.provenance?.owasp_llm?.releaseVersion || 'v2.0 (2025)'} ({owaspData?.provenance?.owasp_llm?.sourceUrl || 'https://genai.owasp.org/llm-top-10/'})
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {(['pdf', 'csv'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  onClick={async () => {
+                    const blob = await detectionEngineApi.exportFrameworks(fmt);
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `cybershark-frameworks.${fmt}`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="px-2.5 py-1 bg-[#121b2f] border border-[#1e2d47] rounded text-cyan-300 uppercase text-[10px]"
+                >
+                  Export {fmt}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-3 space-y-2">
+              <div className="font-bold text-cyan-300 border-b border-[#182235] pb-1.5">
+                OWASP TOP 10 FOR WEB APPLICATIONS
+              </div>
+              {(owaspData?.owaspWeb || []).map((row: any) => (
+                <div key={row.id} className="p-2 bg-[#070b14] border border-[#16223b] rounded flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-100">{row.id} · {row.name}</div>
+                    <div className="text-[10px] text-slate-400">{(row.controls || []).join(' · ')}</div>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-emerald-300 shrink-0">
+                    {row.coverageStatus}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-[#0c1220] border border-[#182235] rounded-lg p-3 space-y-2">
+              <div className="font-bold text-purple-300 border-b border-[#182235] pb-1.5">
+                OWASP TOP 10 FOR LLM APPLICATIONS
+              </div>
+              {(owaspData?.owaspLlm || []).map((row: any) => (
+                <div key={row.id} className="p-2 bg-[#070b14] border border-[#16223b] rounded flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-100">{row.id} · {row.name}</div>
+                    <div className="text-[10px] text-slate-400">{(row.controls || []).join(' · ')}</div>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-emerald-300 shrink-0">
+                    {row.coverageStatus}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -807,8 +943,8 @@ export const DetectionEngineeringPage: React.FC = () => {
                   <div className="bg-[#050811] p-2.5 rounded border border-emerald-900/60 space-y-1">
                     <span className="text-[10px] text-emerald-400 uppercase font-bold block">Backtest Verified:</span>
                     <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-300">
-                      <div>Events Evaluated: <strong>{p.backtestMetrics.historicalEventsTested || p.backtestMetrics.historicalEventsEvaluated}</strong></div>
-                      <div>FP Reduction: <strong className="text-emerald-400">{p.backtestMetrics.falsePositiveReduction || '18%'}</strong></div>
+                      <div>Events Evaluated: <strong>{p.backtestMetrics.historicalEventsTested ?? p.backtestMetrics.historicalEventsEvaluated ?? 0}</strong></div>
+                      <div>FP Reduction: <strong className="text-emerald-400">{p.backtestMetrics.falsePositiveReduction ?? 'N/A'}</strong></div>
                     </div>
                   </div>
                 )}
@@ -827,6 +963,17 @@ export const DetectionEngineeringPage: React.FC = () => {
                       className="px-3 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold transition-colors"
                     >
                       Approve & Deploy
+                    </button>
+                  )}
+                  {p.status === 'APPLIED' && (
+                    <button
+                      onClick={async () => {
+                        await apiClient.post(`/detection-engine/proposals/${p.id}/rollback`);
+                        fetchData();
+                      }}
+                      className="px-3 py-1 bg-amber-950/60 hover:bg-amber-900 border border-amber-700 text-amber-200 rounded font-bold transition-colors"
+                    >
+                      Rollback Proposal
                     </button>
                   )}
                 </div>

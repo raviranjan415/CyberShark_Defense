@@ -16,6 +16,7 @@ export const ReportsPage: React.FC = () => {
   const [fileFormat, setFileFormat] = useState<'PDF' | 'CSV' | 'JSON' | 'HTML' | 'DOCX'>('PDF');
   const [asyncWorker, setAsyncWorker] = useState(false);
   const [reportTitle, setReportTitle] = useState('');
+  const [selectedJurisdiction, setSelectedJurisdiction] = useState<string>('');
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -26,6 +27,22 @@ export const ReportsPage: React.FC = () => {
       const list = (query.state.data as any[] | undefined) || [];
       return list.some((r) => r.status === 'GENERATING' || r.jobStatus === 'QUEUED') ? 2000 : false;
     },
+  });
+
+  const complianceCenterQ = useQuery({
+    queryKey: ['compliance-center', selectedJurisdiction],
+    queryFn: () => reportsApi.getComplianceCenter(selectedJurisdiction || undefined),
+    retry: false,
+  });
+
+  const updateJurisdictionMut = useMutation({
+    mutationFn: (jur: string) => reportsApi.updateOrgCompliancePolicy({ jurisdiction: jur }),
+    onSuccess: (_data, jur) => {
+      setSelectedJurisdiction(jur);
+      queryClient.invalidateQueries({ queryKey: ['compliance-center'] });
+      setDownloadSuccess(`Updated organization jurisdiction policy to ${jur}.`);
+    },
+    onError: (e: any) => setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Jurisdiction update failed')),
   });
 
   const { data: reportCatalog } = useQuery({
@@ -175,36 +192,151 @@ export const ReportsPage: React.FC = () => {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {complianceData?.frameworks && Object.keys(complianceData.frameworks).length > 0 ? (
-            Object.entries(complianceData.frameworks).map(([key, fw]) => (
-              <div key={key} className="p-3 bg-[#080d17] border border-[#182235] rounded space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-cyan-300">{fw.framework}</span>
-                  <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-950/60 border border-indigo-800 text-indigo-300 font-bold">
-                    {fw.alertHits} alert hits
-                  </span>
+            Object.entries(complianceData.frameworks).map(([key, fw]) => {
+              const ctrlArr = Array.isArray(fw.topControls)
+                ? fw.topControls
+                : fw.topControls && typeof fw.topControls === 'object'
+                  ? Object.entries(fw.topControls).map(([control, count]) => ({
+                      control,
+                      count: Number(count || 0),
+                    }))
+                  : [];
+              return (
+                <div key={key} className="p-3 bg-[#080d17] border border-[#182235] rounded space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-cyan-300">{fw.framework}</span>
+                    <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-950/60 border border-indigo-800 text-indigo-300 font-bold">
+                      {fw.alertHits} alert hits
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {ctrlArr.length > 0 ? (
+                      ctrlArr.slice(0, 6).map((c) => (
+                        <span
+                          key={c.control}
+                          className="px-1.5 py-0.5 bg-[#0c1220] border border-[#1e2d47] rounded text-[10px] text-slate-300"
+                        >
+                          {c.control}: {c.count}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-[10px] text-slate-500">0 active control violations</span>
+                    )}
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {fw.topControls && fw.topControls.length > 0 ? (
-                    fw.topControls.slice(0, 6).map((c) => (
-                      <span
-                        key={c.control}
-                        className="px-1.5 py-0.5 bg-[#0c1220] border border-[#1e2d47] rounded text-[10px] text-slate-300"
-                      >
-                        {c.control}: {c.count}
-                      </span>
-                    ))
-                  ) : (
-                    <span className="text-[10px] text-slate-500">0 active control violations</span>
-                  )}
-                </div>
-              </div>
-            ))
+              );
+            })
           ) : (
             <div className="col-span-full py-4 text-center text-slate-500">
               {complianceLoading ? 'Evaluating framework mappings...' : 'No compliance framework telemetry available yet.'}
             </div>
           )}
         </div>
+      </div>
+
+      {/* Configurable Regulatory Compliance Center (India DPDPA / CERT-In, EU GDPR / NIS2 / DORA, US CCPA / HIPAA / FTC) */}
+      <div className="bg-[#0c121e] border border-[#1f2d47] rounded-lg p-4 space-y-3 font-mono text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182235] pb-2">
+          <div>
+            <div className="font-bold text-cyan-300 uppercase">
+              MULTI-JURISDICTION COMPLIANCE CENTER (INDIA · EUROPE · UNITED STATES)
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {complianceCenterQ.data?.disclaimer ||
+                'Advisory readiness mapping only — never declares legal compliance or auto-submits regulatory reports.'}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Organization Regulatory Jurisdiction"
+              value={selectedJurisdiction || complianceCenterQ.data?.jurisdiction || 'GLOBAL'}
+              onChange={(e) => setSelectedJurisdiction(e.target.value)}
+              className="bg-[#080d17] border border-[#1f2d47] rounded px-2.5 py-1 text-slate-200"
+            >
+              <option value="GLOBAL">All Jurisdictions (Global)</option>
+              <option value="INDIA">India (DPDPA, DPDP Rules, CERT-In 6h)</option>
+              <option value="EUROPE">Europe (GDPR, NIS2, DORA)</option>
+              <option value="UNITED_STATES">United States (CCPA/CPRA, HIPAA, FTC Safeguards)</option>
+            </select>
+            <Button
+              variant="secondary"
+              size="xs"
+              isLoading={updateJurisdictionMut.isPending}
+              onClick={() => updateJurisdictionMut.mutate(selectedJurisdiction || complianceCenterQ.data?.jurisdiction || 'GLOBAL')}
+            >
+              Save Org Jurisdiction
+            </Button>
+            {(['pdf', 'csv', 'json'] as const).map((fmt) => (
+              <button
+                key={fmt}
+                onClick={async () => {
+                  try {
+                    const blob = await reportsApi.exportComplianceCenter(
+                      fmt,
+                      selectedJurisdiction || complianceCenterQ.data?.jurisdiction || undefined,
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `cybershark-compliance-center.${fmt}`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  } catch (e: any) {
+                    setErrorMsg(String(e?.response?.data?.detail || e?.message || 'Compliance export failed'));
+                  }
+                }}
+                className="px-2 py-1 rounded bg-[#121b2f] border border-[#1e2d47] text-cyan-300 hover:text-white uppercase text-[10px]"
+              >
+                Export {fmt}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {(complianceCenterQ.data?.frameworks || []).map((reg: any) => (
+            <div key={reg.id} className="p-3 bg-[#080d17] border border-[#182235] rounded space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-cyan-300">
+                  {reg.jurisdiction}
+                </span>
+                <span
+                  className={
+                    reg.applicability === 'APPLICABLE'
+                      ? 'text-[10px] text-emerald-300 font-bold'
+                      : 'text-[10px] text-slate-500'
+                  }
+                >
+                  {reg.applicability}
+                </span>
+              </div>
+              <div className="font-bold text-slate-100">{reg.regulation}</div>
+              <div className="text-[10px] text-slate-400">
+                {reg.version} · Effective {reg.effectiveDate}
+              </div>
+              <div className="text-[11px] text-cyan-300">
+                Readiness: {reg.evidenceReadinessCount} / {reg.totalProvisions} provisions backed by evidence
+              </div>
+              {(reg.provisions || []).slice(0, 2).map((p: any) => (
+                <div key={p.code} className="text-[10px] text-slate-400 border-t border-[#182235] pt-1">
+                  <strong className="text-slate-200">{p.code}</strong>: {p.assessmentResult}
+                  {p.missingEvidence?.length > 0 && (
+                    <span className="text-amber-300 block">Missing: {p.missingEvidence.join(', ')}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+
+        {complianceCenterQ.data?.incidentReportingDrafts?.length > 0 && (
+          <div className="p-2.5 bg-[#080d17] border border-amber-900/50 rounded text-[11px] text-amber-200">
+            <strong>Regulator Notification Drafts (Manual Human Submission Only · autoSubmitted=false):</strong>{' '}
+            {complianceCenterQ.data.incidentReportingDrafts
+              .map((d: any) => `${d.incidentId} [${d.severity}] (${d.status})`)
+              .join(' · ')}
+          </div>
+        )}
       </div>
 
       {/* Reports Table */}

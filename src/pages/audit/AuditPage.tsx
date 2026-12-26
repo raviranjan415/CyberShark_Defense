@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { auditApi } from '../../services/api/audit';
 import { AuditEntry } from '../../types';
@@ -6,13 +6,57 @@ import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner, EmptyState } from '../../components/ui/LoadingStates';
 import { formatTimestamp, truncateHash } from '../../utils/formatters';
-import { FileSpreadsheet, Search, ShieldCheck, CheckCircle2, AlertTriangle, RefreshCw, Download } from 'lucide-react';
+import {
+  FileSpreadsheet,
+  Search,
+  ShieldCheck,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
+  Download,
+  X,
+  Eye,
+} from 'lucide-react';
 import { cn } from '../../utils/cn';
+
+function statusBadgeStyle(status: string, isTamperedRow: boolean) {
+  if (isTamperedRow) {
+    return {
+      cls: 'bg-red-950/80 text-red-300 border-red-700',
+      icon: 'alert' as const,
+      label: 'TAMPERED',
+    };
+  }
+  const s = (status || '').toUpperCase();
+  if (s === 'FAILED' || s === 'REJECTED' || s === 'COMPROMISED' || s === 'ERROR') {
+    return {
+      cls: 'bg-rose-950/70 text-rose-300 border-rose-700/80',
+      icon: 'alert' as const,
+      label: s,
+    };
+  }
+  if (s === 'PENDING' || s === 'WARNING' || s === 'SKIPPED') {
+    return {
+      cls: 'bg-amber-950/70 text-amber-300 border-amber-700/80',
+      icon: 'alert' as const,
+      label: s,
+    };
+  }
+  return {
+    cls: 'bg-emerald-950/60 text-emerald-300 border-emerald-800/80',
+    icon: 'ok' as const,
+    label: s || 'VERIFIED',
+  };
+}
 
 export const AuditPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [actionFilter, setActionFilter] = useState('ALL');
+  const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
   const [verifyResult, setVerifyResult] = useState<any>(null);
   const [verifying, setVerifying] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const { data: auditLogs, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['audit-logs-list'],
@@ -36,15 +80,29 @@ export const AuditPage: React.FC = () => {
     }
   };
 
+  const uniqueActions = useMemo(() => {
+    const set = new Set<string>();
+    (auditLogs || []).forEach((l) => {
+      if (l.action) set.add(l.action);
+    });
+    return Array.from(set).sort();
+  }, [auditLogs]);
+
   const filtered = (auditLogs || []).filter((log) => {
+    if (statusFilter !== 'ALL' && (log.status || '').toUpperCase() !== statusFilter) return false;
+    if (actionFilter !== 'ALL' && log.action !== actionFilter) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
+      const metaText = JSON.stringify(log.metadata || {}).toLowerCase();
       return (
         log.actor.toLowerCase().includes(q) ||
         log.action.toLowerCase().includes(q) ||
         log.entityId.toLowerCase().includes(q) ||
         log.evidenceId.toLowerCase().includes(q) ||
-        log.hashSha256.includes(q)
+        (log.traceId || '').toLowerCase().includes(q) ||
+        (log.reason || '').toLowerCase().includes(q) ||
+        log.hashSha256.toLowerCase().includes(q) ||
+        metaText.includes(q)
       );
     }
     return true;
@@ -56,14 +114,24 @@ export const AuditPage: React.FC = () => {
       : []
   );
 
-  const handleExportAudit = () => {
-    const blob = new Blob([JSON.stringify(filtered, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cybershark-audit-ledger-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleExportAudit = async (format: 'json' | 'csv') => {
+    setExportError(null);
+    try {
+      const blob = await auditApi.exportAuditLedger(format, {
+        q: searchQuery.trim() || undefined,
+        action: actionFilter !== 'ALL' ? actionFilter : undefined,
+        status: statusFilter !== 'ALL' ? statusFilter : undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cybershark-audit-ledger-${new Date().toISOString().slice(0, 10)}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      refetch();
+    } catch (e: any) {
+      setExportError(e?.response?.data?.detail || e?.message || 'Audit export failed');
+    }
   };
 
   return (
@@ -77,7 +145,7 @@ export const AuditPage: React.FC = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-sm font-bold font-mono text-slate-100 uppercase tracking-wide">
-                IMMUTABLE AUDIT TRAIL & DECISION PROVENANCE
+                IMMUTABLE AUDIT TRAIL &amp; DECISION PROVENANCE
               </h1>
               <span
                 className={cn(
@@ -97,7 +165,7 @@ export const AuditPage: React.FC = () => {
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Append-only cryptographic ledger tracking all AI reasoning conclusions, analyst approvals, and SOAR response executions.
+              Append-only cryptographic ledger tracking authentication, permissions, SOAR actions, exports, and forensic provenance.
             </p>
           </div>
         </div>
@@ -123,13 +191,27 @@ export const AuditPage: React.FC = () => {
           <Button
             variant="secondary"
             size="xs"
-            onClick={handleExportAudit}
+            onClick={() => handleExportAudit('json')}
             leftIcon={<Download className="w-3.5 h-3.5" />}
           >
             Export JSON
           </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => handleExportAudit('csv')}
+            leftIcon={<Download className="w-3.5 h-3.5" />}
+          >
+            Export CSV
+          </Button>
         </div>
       </div>
+
+      {exportError && (
+        <div className="p-3 bg-rose-950/60 border border-rose-800 rounded-lg text-xs font-mono text-rose-200">
+          {exportError}
+        </div>
+      )}
 
       {verifyResult && (
         <div
@@ -173,17 +255,43 @@ export const AuditPage: React.FC = () => {
         </div>
       )}
 
-      {/* Filter */}
-      <div className="bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs">
-        <div className="flex items-center gap-2 max-w-md bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded">
+      {/* Filter Bar */}
+      <div className="bg-[#080d17] border border-[#182235] p-3 rounded-lg font-mono text-xs flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-md bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded">
           <Search className="w-3.5 h-3.5 text-slate-500" />
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search actor, action, hash, evidence..."
+            placeholder="Search actor, action, hash, traceId, reason, metadata..."
             className="w-full bg-transparent text-xs text-slate-200 focus:outline-none placeholder-slate-500"
           />
         </div>
+        <select
+          aria-label="Filter by audit status"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded text-slate-200"
+        >
+          <option value="ALL">All Statuses</option>
+          <option value="SUCCESS">SUCCESS</option>
+          <option value="VERIFIED">VERIFIED</option>
+          <option value="FAILED">FAILED</option>
+          <option value="REJECTED">REJECTED</option>
+          <option value="TAMPERED">TAMPERED</option>
+        </select>
+        <select
+          aria-label="Filter by audit action"
+          value={actionFilter}
+          onChange={(e) => setActionFilter(e.target.value)}
+          className="bg-[#0c1220] border border-[#1f2d47] px-2.5 py-1.5 rounded text-slate-200 max-w-xs"
+        >
+          <option value="ALL">All Actions ({uniqueActions.length})</option>
+          {uniqueActions.map((act) => (
+            <option key={act} value={act}>
+              {act}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Audit Log Table */}
@@ -200,19 +308,23 @@ export const AuditPage: React.FC = () => {
                 <th className="py-2.5 px-3">Actor / Agent</th>
                 <th className="py-2.5 px-3">Action Type</th>
                 <th className="py-2.5 px-3">Target Entity</th>
+                <th className="py-2.5 px-3">Trace / Reason</th>
                 <th className="py-2.5 px-3">Evidence ID</th>
-                <th className="py-2.5 px-3">Cryptographic SHA-256 Hash</th>
-                <th className="py-2.5 px-3">Ledger Status</th>
+                <th className="py-2.5 px-3">SHA-256 Hash</th>
+                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-3">Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#182235]/60">
               {filtered.map((log) => {
                 const isTamperedRow = tamperedSet.has(log.id) || log.status === 'TAMPERED' || log.chainValid === false;
+                const badge = statusBadgeStyle(log.status, isTamperedRow);
                 return (
                 <tr
                   key={log.id}
+                  onClick={() => setSelectedEntry(log)}
                   className={cn(
-                    'soc-table-row transition-colors',
+                    'soc-table-row transition-colors cursor-pointer hover:bg-[#111a2e]',
                     isTamperedRow && 'bg-red-950/40 border-l-4 border-l-red-500'
                   )}
                 >
@@ -231,6 +343,10 @@ export const AuditPage: React.FC = () => {
                   <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
                     {log.entityType}: <strong className="text-slate-100">{log.entityId}</strong>
                   </td>
+                  <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate">
+                    {log.traceId && <span className="text-cyan-400 mr-1.5">{log.traceId}</span>}
+                    <span className="text-slate-400">{log.reason || String((log.metadata as any)?.reason || '—')}</span>
+                  </td>
                   <td className="py-2.5 px-3 whitespace-nowrap">
                     {log.evidenceId ? (
                       <AICitationBadge evidenceId={log.evidenceId} />
@@ -242,17 +358,26 @@ export const AuditPage: React.FC = () => {
                     {truncateHash(log.hashSha256)}
                   </td>
                   <td className="py-2.5 px-3 whitespace-nowrap">
-                    {isTamperedRow ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 bg-red-950/80 text-red-300 border border-red-700 rounded font-semibold">
-                        <AlertTriangle className="w-3 h-3 text-red-400" />
-                        <span>TAMPERED ({log.id})</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 bg-emerald-950/60 text-emerald-300 border border-emerald-800/80 rounded font-semibold">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                        <span>{log.status}</span>
-                      </span>
-                    )}
+                    <span className={cn('inline-flex items-center gap-1 text-[10px] px-2 py-0.5 border rounded font-semibold', badge.cls)}>
+                      {badge.icon === 'alert' ? (
+                        <AlertTriangle className="w-3 h-3" />
+                      ) : (
+                        <CheckCircle2 className="w-3 h-3" />
+                      )}
+                      <span>{isTamperedRow ? `TAMPERED (${log.id})` : badge.label}</span>
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-3 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedEntry(log);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#121b2f] border border-[#1e2d47] text-cyan-300 hover:text-white text-[11px]"
+                    >
+                      <Eye className="w-3 h-3" /> Inspect
+                    </button>
                   </td>
                 </tr>
                 );
@@ -261,6 +386,55 @@ export const AuditPage: React.FC = () => {
           </table>
         )}
       </div>
+
+      {/* Audit Detail Drawer */}
+      {selectedEntry && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex justify-end">
+          <div className="w-full max-w-xl bg-[#0c121e] border-l border-[#1f2d47] p-5 overflow-y-auto space-y-4 font-mono text-xs text-slate-200">
+            <div className="flex items-center justify-between border-b border-[#182235] pb-3">
+              <div>
+                <div className="text-[10px] text-cyan-400 uppercase tracking-widest">Audit Record Details</div>
+                <h2 className="text-sm font-bold text-slate-100 mt-0.5">{selectedEntry.action} · {selectedEntry.id}</h2>
+              </div>
+              <button onClick={() => setSelectedEntry(null)} aria-label="Close audit drawer" className="p-1 rounded hover:bg-slate-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 bg-[#080d17] border border-[#182235] p-3 rounded">
+              <div><span className="text-slate-500">Actor:</span> {selectedEntry.actor} ({selectedEntry.actorRole})</div>
+              <div><span className="text-slate-500">Status:</span> {selectedEntry.status}</div>
+              <div><span className="text-slate-500">Target:</span> {selectedEntry.entityType} / {selectedEntry.entityId}</div>
+              <div><span className="text-slate-500">Chain Seq:</span> {selectedEntry.chainSeq ?? 'N/A'}</div>
+              <div><span className="text-slate-500">Timestamp:</span> {formatTimestamp(selectedEntry.timestamp)}</div>
+              <div><span className="text-slate-500">Trace ID:</span> {selectedEntry.traceId || 'N/A'}</div>
+              <div className="col-span-2"><span className="text-slate-500">Reason:</span> {selectedEntry.reason || String((selectedEntry.metadata as any)?.reason || '—')}</div>
+              <div className="col-span-2 break-all"><span className="text-slate-500">SHA-256:</span> {selectedEntry.hashSha256}</div>
+            </div>
+            {selectedEntry.before && (
+              <div>
+                <div className="text-[10px] uppercase text-amber-300 mb-1">Before (Sanitized)</div>
+                <pre className="p-2.5 bg-[#080d17] border border-[#182235] rounded text-[11px] overflow-x-auto">
+                  {JSON.stringify(selectedEntry.before, null, 2)}
+                </pre>
+              </div>
+            )}
+            {selectedEntry.after && (
+              <div>
+                <div className="text-[10px] uppercase text-emerald-300 mb-1">After (Sanitized)</div>
+                <pre className="p-2.5 bg-[#080d17] border border-[#182235] rounded text-[11px] overflow-x-auto">
+                  {JSON.stringify(selectedEntry.after, null, 2)}
+                </pre>
+              </div>
+            )}
+            <div>
+              <div className="text-[10px] uppercase text-slate-400 mb-1">Metadata</div>
+              <pre className="p-2.5 bg-[#080d17] border border-[#182235] rounded text-[11px] overflow-x-auto">
+                {JSON.stringify(selectedEntry.metadata || {}, null, 2)}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

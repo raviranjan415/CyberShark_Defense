@@ -657,6 +657,11 @@ def create_or_open_channel(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Creating SOC announcement channels requires L3 Analyst, SOC Manager, or Admin authorization.",
         )
+    if canonical_role(current_user.role) == "EMPLOYEE" and ch_type != "DIRECT":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Employee accounts may only participate in direct verification channels.",
+        )
 
     rec_id = req.recipient_user_id or req.recipientUserId
     member_ids = list(req.member_user_ids if req.member_user_ids is not None else (req.memberUserIds or []))
@@ -839,6 +844,11 @@ async def post_channel_message(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ch, member = _ensure_channel_access(db, channel_id, current_user, tenant_id, enroll_public=True)
+    if canonical_role(current_user.role) == "EMPLOYEE" and (ch.channel_type != "DIRECT" or not member):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Employee accounts can only respond inside direct verification channels they belong to.",
+        )
     if (getattr(ch, "announcement_only", False) or ch.channel_type == "ANNOUNCEMENT") and not (
         canonical_role(current_user.role) in ANNOUNCEMENT_POSTER_ROLES
         or (member and member.role_in_channel == "OWNER")
@@ -957,6 +967,11 @@ async def upload_channel_attachment(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ch, member = _ensure_channel_access(db, channel_id, current_user, tenant_id, enroll_public=True)
+    if canonical_role(current_user.role) == "EMPLOYEE" and (ch.channel_type != "DIRECT" or not member):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Employee accounts can only respond inside direct verification channels they belong to.",
+        )
     if (getattr(ch, "announcement_only", False) or ch.channel_type == "ANNOUNCEMENT") and not (
         canonical_role(current_user.role) in ANNOUNCEMENT_POSTER_ROLES
         or (member and member.role_in_channel == "OWNER")
@@ -1171,6 +1186,11 @@ def mark_channel_read(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     ch, member = _ensure_channel_access(db, channel_id, current_user, tenant_id, enroll_public=True)
+    if canonical_role(current_user.role) == "EMPLOYEE" and (ch.channel_type != "DIRECT" or not member):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Employee accounts can only respond inside direct verification channels they belong to.",
+        )
     now = _utc_now()
     if member:
         member.last_read_at = now

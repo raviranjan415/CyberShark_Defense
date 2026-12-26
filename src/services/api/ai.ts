@@ -39,6 +39,7 @@ export interface AIPerformanceMetrics {
   falseNegativeRate: number | string;
   f1Score: number | string;
   accuracy: number | string;
+  abstentionRate?: number | string;
   analystInvestigationTimeSeconds?: number | string | null;
   aiAssistedInvestigationTimeSeconds?: number | string | null;
   estimatedTimeSavedSeconds?: number | string | null;
@@ -164,6 +165,31 @@ export const aiApi = {
     const response = await apiClient.get<AIPerformanceMetrics>('/ai/performance', {
       params: datasetSplit ? { datasetSplit } : undefined,
     });
+    return response.data;
+  },
+
+  async listDatasets(): Promise<{ datasets: any[]; promotions: any[] }> {
+    const response = await apiClient.get('/ai/evaluation/datasets');
+    return response.data;
+  },
+
+  async createDatasetSnapshot(payload: { name: string; version: string; datasetSplit: string }): Promise<any> {
+    const response = await apiClient.post('/ai/evaluation/datasets', payload);
+    return response.data;
+  },
+
+  async compareCandidateModel(payload: { candidateVersion: string; baselineVersion: string; datasetId?: string }): Promise<any> {
+    const response = await apiClient.post('/ai/evaluation/compare', payload);
+    return response.data;
+  },
+
+  async approvePromotion(promotionId: string, note = ''): Promise<any> {
+    const response = await apiClient.post(`/ai/models/${encodeURIComponent(promotionId)}/approve`, { note });
+    return response.data;
+  },
+
+  async rollbackPromotion(promotionId: string, note = ''): Promise<any> {
+    const response = await apiClient.post(`/ai/models/${encodeURIComponent(promotionId)}/rollback`, { note });
     return response.data;
   },
 };

@@ -1,10 +1,11 @@
+import contextvars
 import datetime
 import json
 import time
 import threading
 import uuid
 import hashlib
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple, Set
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
@@ -12,8 +13,19 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError
 from sqlalchemy.orm import Session
 from backend.config import settings
-from backend.database.session import get_db
-from backend.database.models import UserModel, SessionModel
+from backend.database.session import get_db, SessionLocal
+from backend.database.models import UserModel, SessionModel, OrganizationModel, TemporaryAccessGrantModel
+
+_REQ_PERM_CTX: contextvars.ContextVar[Optional[Dict]] = contextvars.ContextVar("cybershark_req_perm_ctx", default=None)
+
+
+def begin_request_perm_cache(db: Optional[Session] = None):
+    return _REQ_PERM_CTX.set({"db": db, "perms": {}, "org_locked": {}, "temp": {}})
+
+
+def end_request_perm_cache(token) -> None:
+    if token is not None:
+        _REQ_PERM_CTX.reset(token)
 
 security = HTTPBearer(auto_error=False)
 
@@ -113,7 +125,7 @@ def create_refresh_token(data: dict, expires_delta: Optional[datetime.timedelta]
 # Canonical Enterprise RBAC Permission Matrix (10 Canonical Roles)
 ROLE_PERMISSIONS: Dict[str, List[str]] = {
     "SUPER_ADMIN": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
         "VIEW_AUDIT", "VIEW_PROVENANCE", "MANAGE_USERS", "MANAGE_POLICIES",
         "MANAGE_SETTINGS", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "GENERATE_REPORTS",
@@ -121,7 +133,7 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "EXECUTE_PLAYBOOKS", "MANAGE_ORGANIZATIONS"
     ],
     "ORG_ADMIN": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
         "VIEW_AUDIT", "VIEW_PROVENANCE", "MANAGE_USERS", "MANAGE_POLICIES",
         "MANAGE_SETTINGS", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "GENERATE_REPORTS",
@@ -129,7 +141,7 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "EXECUTE_PLAYBOOKS"
     ],
     "SECURITY_ADMINISTRATOR": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
         "VIEW_AUDIT", "VIEW_PROVENANCE", "MANAGE_USERS", "MANAGE_POLICIES",
         "MANAGE_SETTINGS", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "GENERATE_REPORTS",
@@ -137,32 +149,32 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "EXECUTE_PLAYBOOKS"
     ],
     "SOC_MANAGER": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
         "VIEW_AUDIT", "VIEW_PROVENANCE", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS",
         "EXPORT_EVENTS", "APPROVE_RULES", "EXECUTE_PLAYBOOKS"
     ],
     "DETECTION_ENGINEER": [
         "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "THREAT_HUNTING", "MANAGE_RULES",
-        "SEARCH", "VIEW_EVENTS", "EXPORT_EVENTS", "GENERATE_REPORTS", "INVESTIGATE_INCIDENTS"
+        "SEARCH", "VIEW_EVENTS", "EXPORT_EVENTS", "GENERATE_REPORTS", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS"
     ],
     "THREAT_HUNTER": [
         "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "THREAT_HUNTING", "SEARCH",
-        "VIEW_EVENTS", "EXPORT_EVENTS", "INVESTIGATE_INCIDENTS", "GENERATE_REPORTS"
+        "VIEW_EVENTS", "EXPORT_EVENTS", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS", "GENERATE_REPORTS"
     ],
     "INCIDENT_RESPONDER": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "SOAR_EXECUTE_ACTION", "SEARCH", "VIEW_EVENTS",
         "EXPORT_EVENTS", "EXECUTE_PLAYBOOKS", "GENERATE_REPORTS"
     ],
     "L3_ANALYST": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
         "VIEW_AUDIT", "VIEW_PROVENANCE", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS",
         "EXPORT_EVENTS", "EXECUTE_PLAYBOOKS"
     ],
     "L2_ANALYST": [
-        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "INVESTIGATE_INCIDENTS",
+        "VIEW_ALERTS", "VIEW_LOGS", "BASIC_AI_QUERY", "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS",
         "ASSIGN_INCIDENTS", "THREAT_HUNTING", "GENERATE_REPORTS", "SEARCH", "VIEW_EVENTS",
         "EXPORT_EVENTS", "SOAR_EXECUTE_ACTION"
     ],
@@ -209,20 +221,46 @@ def get_current_user(
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
 
-    user = db.query(UserModel).filter(UserModel.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account does not exist")
+    if payload.get("token_type") != "access":
+        raise HTTPException(401, "Session revoked or rotated. Please sign in again.")
+
+    # Single joined SQL query fetching active user + authoritative session revocation check
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    row = (
+        db.query(UserModel, SessionModel)
+        .join(SessionModel, SessionModel.user_id == UserModel.id)
+        .filter(
+            UserModel.id == user_id,
+            SessionModel.id == payload.get("sid"),
+            SessionModel.org_id == UserModel.org_id,
+            SessionModel.token_hash == token_hash,
+            SessionModel.is_revoked == False,
+            SessionModel.expires_at > now_utc,
+        )
+        .first()
+    )
+    if not row:
+        user_exists = db.query(UserModel.id, UserModel.status).filter(UserModel.id == user_id).first()
+        if not user_exists:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account does not exist")
+        if user_exists.status != "ACTIVE":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated or suspended")
+        raise HTTPException(401, "Session revoked or rotated. Please sign in again.")
+
+    user, _active_sess = row
     if user.status != "ACTIVE":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated or suspended")
 
-    # Authoritative session revocation check in database
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    active = db.query(SessionModel).filter_by(
-        id=payload.get("sid"), user_id=user.id, org_id=user.org_id,
-        token_hash=token_hash, is_revoked=False,
-    ).filter(SessionModel.expires_at > datetime.datetime.now(datetime.timezone.utc)).first()
-    if not active or payload.get("token_type") != "access":
-        raise HTTPException(401, "Session revoked or rotated. Please sign in again.")
+    # Bind request DB session and pre-populate effective permissions once inside get_current_user's thread
+    req_ctx = _REQ_PERM_CTX.get()
+    if req_ctx is not None and req_ctx.get("db") is None:
+        req_ctx["db"] = db
+    try:
+        user._req_eff_key = (user.permissions, user.role, user.status)
+        user._req_eff_perms = effective_permissions(user, db=db)
+    except HTTPException:
+        pass
 
     # Invalidate session if password was changed after token was issued
     token_iat = payload.get("iat")
@@ -297,49 +335,115 @@ def policy(user):
         raise HTTPException(403, "Invalid access policy. Contact an administrator.")
 
 
-def _active_temporary_permissions(user) -> set[str]:
+def _active_temporary_permissions(user, db: Optional[Session] = None) -> set[str]:
     user_id = getattr(user, "id", None)
     org_id = getattr(user, "org_id", None)
     if not user_id:
         return set()
-    try:
-        from backend.database.session import SessionLocal
-        from backend.database.models import TemporaryAccessGrantModel
+    req_ctx = _REQ_PERM_CTX.get()
+    if req_ctx is not None:
+        cached = req_ctx["temp"].get((user_id, org_id))
+        if cached is not None:
+            return cached
+        db = db or req_ctx.get("db")
 
-        now = datetime.datetime.now(datetime.timezone.utc)
+    own_db = False
+    if db is None:
         db = SessionLocal()
-        try:
-            rows = (
-                db.query(TemporaryAccessGrantModel)
-                .filter(
-                    TemporaryAccessGrantModel.user_id == user_id,
-                    TemporaryAccessGrantModel.org_id == org_id,
-                    TemporaryAccessGrantModel.revoked_at.is_(None),
-                )
-                .all()
+        own_db = True
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        rows = (
+            db.query(TemporaryAccessGrantModel)
+            .filter(
+                TemporaryAccessGrantModel.user_id == user_id,
+                TemporaryAccessGrantModel.org_id == org_id,
+                TemporaryAccessGrantModel.revoked_at.is_(None),
             )
-            granted: set[str] = set()
-            for r in rows:
-                exp = r.expires_at
-                if exp is None:
-                    continue
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=datetime.timezone.utc)
-                if exp > now and r.permission_code in ALL_PERMISSIONS:
-                    granted.add(r.permission_code)
-            return granted
-        finally:
-            db.close()
+            .all()
+        )
+        granted: set[str] = set()
+        for r in rows:
+            exp = r.expires_at
+            if exp is None:
+                continue
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=datetime.timezone.utc)
+            if exp > now and r.permission_code in ALL_PERMISSIONS:
+                granted.add(r.permission_code)
+        if req_ctx is not None:
+            req_ctx["temp"][(user_id, org_id)] = granted
+        return granted
     except Exception:
         return set()
+    finally:
+        if own_db:
+            db.close()
 
 
-def effective_permissions(user):
+def org_restricted_permissions(org_id: Optional[str], db: Optional[Session] = None) -> set[str]:
+    """Return permission codes locked/restricted by organization policy."""
+    if not org_id:
+        return set()
+    req_ctx = _REQ_PERM_CTX.get()
+    if req_ctx is not None:
+        cached = req_ctx["org_locked"].get(org_id)
+        if cached is not None:
+            return cached
+        db = db or req_ctx.get("db")
+
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+    try:
+        org = db.query(OrganizationModel).filter(OrganizationModel.id == org_id).first()
+        if not org or not org.settings_json:
+            locked_set: set[str] = set()
+        else:
+            cfg = json.loads(org.settings_json)
+            locked = cfg.get("restrictedPermissions") or []
+            locked_set = (
+                {str(p).strip().upper() for p in locked if str(p).strip().upper() in ALL_PERMISSIONS}
+                if isinstance(locked, list)
+                else set()
+            )
+        if req_ctx is not None:
+            req_ctx["org_locked"][org_id] = locked_set
+        return locked_set
+    except Exception:
+        return set()
+    finally:
+        if own_db:
+            db.close()
+
+
+def effective_permissions(user, db: Optional[Session] = None):
+    if db is None:
+        precomputed = getattr(user, "_req_eff_perms", None)
+        if precomputed is not None and getattr(user, "_req_eff_key", None) == (
+            getattr(user, "permissions", None),
+            getattr(user, "role", None),
+            getattr(user, "status", None),
+        ):
+            return precomputed
+    uid = getattr(user, "id", None)
+    raw_pol = getattr(user, "permissions", None)
+    raw_role = getattr(user, "role", None)
+    raw_stat = getattr(user, "status", None)
+    req_ctx = _REQ_PERM_CTX.get()
+    if req_ctx is not None and uid:
+        ck = (uid, raw_pol, raw_role, raw_stat)
+        cached = req_ctx["perms"].get(ck)
+        if cached is not None:
+            return cached
+        db = db or req_ctx.get("db")
+
     state = policy(user)
     role = state["role"]
     if role not in ROLE_PERMISSIONS or state["status"] != "ACTIVE":
         return set()
-    temp_grants = _active_temporary_permissions(user)
+    temp_grants = _active_temporary_permissions(user, db=db)
     allowed = (set(ROLE_PERMISSIONS[role]) | set(state["grant"]) | temp_grants) - set(state["deny"])
     if role not in ADMIN_ROLES:
         allowed -= ADMIN_ONLY
@@ -347,6 +451,9 @@ def effective_permissions(user):
         allowed -= set(WRITE_PERMISSIONS) | {"SOAR_REQUEST_ACTION","REVIEW_ALERTS"}
     if role != "SUPER_ADMIN":
         allowed.discard("MANAGE_ORGANIZATIONS")
+        allowed -= org_restricted_permissions(getattr(user, "org_id", None), db=db)
+    if req_ctx is not None and uid:
+        req_ctx["perms"][(uid, raw_pol, raw_role, raw_stat)] = allowed
     return allowed
 
 
@@ -374,7 +481,7 @@ def require_any_permission(*permissions: str):
 
 
 WRITE_PERMISSIONS = (
-    "INVESTIGATE_INCIDENTS", "MANAGE_RULES", "APPROVE_RULES", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "MANAGE_SETTINGS",
+    "CREATE_INCIDENTS", "INVESTIGATE_INCIDENTS", "MANAGE_RULES", "APPROVE_RULES", "MANAGE_CONNECTORS", "MANAGE_FORWARDERS", "MANAGE_SETTINGS",
     "MANAGE_POLICIES", "MANAGE_ORGANIZATIONS", "MANAGE_USERS", "SOAR_EXECUTE_ACTION", "SOAR_APPROVE_ACTION",
     "EXECUTE_PLAYBOOKS", "ASSIGN_INCIDENTS", "THREAT_HUNTING",
 )
@@ -392,8 +499,16 @@ def require_write_access(request: Request, current_user: UserModel = Depends(get
             raise HTTPException(403, f"Requires {needed}")
     if request.method in ("GET", "HEAD", "OPTIONS") or path.endswith(_READ_ONLY_POST_SUFFIXES):
         return current_user
-    if canonical_role(current_user.role) in {"AUDITOR", "EMPLOYEE"}:
+    if canonical_role(current_user.role) == "AUDITOR":
         raise HTTPException(403, "Read-only role")
+    if canonical_role(current_user.role) == "EMPLOYEE":
+        # Employee can respond in invited DIRECT clarification chat and manage own MFA only
+        if not (
+            path.startswith(settings.API_V1_STR + "/collaboration/")
+            or path.startswith(settings.API_V1_STR + "/auth/mfa")
+        ):
+            raise HTTPException(403, "Read-only role")
+        return current_user
     for prefix, permission in (("/assets", "INVESTIGATE_INCIDENTS"), ("/vulnerabilities", "INVESTIGATE_INCIDENTS"),
                                ("/mitre/mappings", "MANAGE_RULES"), ("/evidence", "INVESTIGATE_INCIDENTS"),
                                ("/detections/feedback", "REVIEW_ALERTS")):

@@ -1,0 +1,35 @@
+{
+  "product": "CyberShark Defense",
+  "baseline_commit": "4a782971cd065a971dce36a44d33c945a213fc93",
+  "origin_main_commit": "517a4ee",
+  "clean_release_archive": "C:\\Users\\acer\\.gemini\\antigravity\\brain\\4a260c1a-2427-4e57-adf0-e7cb433c17ef\\scratch\\clean_release_stage\\CyberShark_Defense_Clean_Release.zip",
+  "clean_release_sha256": "fc544cbc20185029f516f8a4796ecde9970aa710d9cfa7f5c0d53fba7fbe2c88",
+  "clean_release_bytes": 2079176,
+  "clean_release_mb": 1.98,
+  "clean_installed_mb": 7.05,
+  "sha256sums_verified_count": 502,
+  "production_requirements_count": 17,
+  "excluded_dev_and_test_paths": [
+    "tests/",
+    "requirements-dev.txt",
+    "pytest.ini",
+    "src/mocks/",
+    "src/services/mock/",
+    "docs/qa/",
+    "docs/audit/",
+    "docs/benchmark/",
+    "scripts/benchmark_phase3.py",
+    "data/",
+    "cybershark.db",
+    "test_cybershark.db",
+    ".env"
+  ],
+  "pytest_sandbox_summary": "307 passed, 1 skipped (live_engine), 1 deselected (online PyPI installer test)",
+  "pytest_unsandboxed_installer_fpfn_summary": "5 passed in 44.44s (test_stage7_fp_fn_and_pipeline_validation + test_installer_and_enrollment)",
+  "clean_install_external_qa_verdict": "PASS",
+  "blocked_external_scopes": [
+    "Interactive Chrome DevTools multi-tab UI DOM session (host Chrome DevToolsActivePort missing)",
+    "External live Wazuh Manager (:55000) / OpenSearch (:9200) / PostgreSQL cluster (not provisioned on local workstation)",
+    "External paid LLM inference (OpenAI / Gemini / Anthropic keys not configured)"
+  ]
+}

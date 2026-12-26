@@ -1,0 +1,23 @@
+{
+  "before_source_excl_git_venv_node_modules": {
+    "files": 1006,
+    "bytes": 210787512,
+    "mb": 201.02
+  },
+  "before_dist_mock_hits": [
+    "dist\\assets\\index-Cr6pkG4a.js"
+  ],
+  "after_clean_stage_tree": {
+    "files": 508,
+    "bytes": 7603881,
+    "mb": 7.25
+  },
+  "after_dist_mock_hits": [],
+  "after_src_mock_hits": [],
+  "after_wazuh_ui_hits": [],
+  "zip_path": "C:\\Users\\acer\\.gemini\\antigravity\\brain\\4a260c1a-2427-4e57-adf0-e7cb433c17ef\\scratch\\clean_release_stage\\CyberShark_Defense_Lightweight_Final.zip",
+  "zip_bytes": 2130659,
+  "zip_mb": 2.03,
+  "zip_sha256": "94091d5d62e3537649a4614eb3a41fab88ae008affde4c6c641007bc5d326397",
+  "prod_requirements_count": 18
+}

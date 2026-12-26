@@ -1,0 +1,22 @@
+{
+  "collectedTotal": 80,
+  "bySource": {
+    "Windows/Application": 20,
+    "Windows/System": 20,
+    "Windows/Windows PowerShell": 20,
+    "Windows/Microsoft-Windows-PowerShell/Operational": 20
+  },
+  "activeChannels": [
+    "Application",
+    "System",
+    "Windows PowerShell",
+    "Microsoft-Windows-PowerShell/Operational"
+  ],
+  "unavailableChannels": {
+    "Microsoft-Windows-Sysmon/Operational": "Channel 'Microsoft-Windows-Sysmon/Operational' is not available on this Windows host (Win32 error 15007)."
+  },
+  "collectionErrors": {
+    "Security": "Access denied reading 'Security'. Run forwarder with Event Log Readers / Administrator privilege."
+  },
+  "sysmonInstalled": null
+}

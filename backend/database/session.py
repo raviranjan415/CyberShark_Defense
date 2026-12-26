@@ -62,6 +62,9 @@ def ensure_schema_columns(target_engine=engine):
                     conn.execute(text("ALTER TABLE forwarders ADD COLUMN last_event_indexed_at DATETIME"))
                 if "credential_rotated_at" not in cols:
                     conn.execute(text("ALTER TABLE forwarders ADD COLUMN credential_rotated_at DATETIME"))
+        if "audit_entries" in inspector.get_table_names():
+            with target_engine.begin() as conn:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_org_seq ON audit_entries (org_id, chain_seq DESC, timestamp DESC)"))
     except Exception as exc:
         print(f"[CyberShark DB] Schema column check note: {exc}")
 

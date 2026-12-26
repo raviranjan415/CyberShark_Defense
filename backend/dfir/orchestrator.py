@@ -16,8 +16,8 @@ from backend.database.models import (
     ForensicJobModel,
     EvidenceModel,
     ChainOfCustodyEntryModel,
-    AuditEntryModel,
 )
+from backend.engine.audit_logger import log_audit_event
 from backend.dfir.framework import AdapterRegistry, ForensicAdapter
 from backend.dfir.adapters.endpoint_adapter import EndpointForensicsAdapter
 from backend.dfir.adapters.memory_adapter import MemoryForensicsAdapter
@@ -112,22 +112,18 @@ class ForensicJobOrchestrator:
             )
             db.add(job)
 
-            # Audit record
-            now = datetime.datetime.now(datetime.timezone.utc)
-            audit = AuditEntryModel(
-                id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-                org_id=org_id,
-                timestamp=now,
+            db.flush()
+            log_audit_event(
+                db=db,
                 actor=initiating_user,
                 actor_role=user_role,
                 action="FORENSIC_JOB_CREATED",
                 entity_type="FORENSIC_JOB",
                 entity_id=job_id,
                 status="SUCCESS",
-                metadata_json=json.dumps({"module": module_type, "adapter": tool_adapter, "endpoint": endpoint_id}),
+                org_id=org_id,
+                metadata={"module": module_type, "adapter": tool_adapter, "endpoint": endpoint_id},
             )
-            db.add(audit)
-            db.commit()
             db.refresh(job)
 
             job_dict = job.to_dict()
@@ -155,19 +151,17 @@ class ForensicJobOrchestrator:
             job.approval_state = "APPROVED"
             job.approved_by = approver_name
 
-            audit = AuditEntryModel(
-                id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-                org_id=job.org_id,
+            log_audit_event(
+                db=db,
                 actor=approver_name,
                 actor_role=approver_role,
                 action="FORENSIC_JOB_APPROVED",
                 entity_type="FORENSIC_JOB",
                 entity_id=job_id,
                 status="SUCCESS",
-                metadata_json=json.dumps({"approvedBy": approver_name, "module": job.module_type}),
+                org_id=job.org_id,
+                metadata={"approvedBy": approver_name, "module": job.module_type},
             )
-            db.add(audit)
-            db.commit()
             db.refresh(job)
 
             params = json.loads(job.parameters_json or "{}")
@@ -279,21 +273,19 @@ class ForensicJobOrchestrator:
                 "payloadSizeBytes": len(res_str.encode("utf-8")),
             })
 
-            # Audit entry
-            audit = AuditEntryModel(
-                id=f"AUD-{uuid.uuid4().hex[:10].upper()}",
-                org_id=org_id,
+            # Audit entry via central SHA-256 chain
+            log_audit_event(
+                db=db,
                 actor="FORENSIC_ORCHESTRATOR",
                 actor_role="SYSTEM",
                 action="FORENSIC_JOB_COMPLETED",
                 entity_type="FORENSIC_JOB",
                 entity_id=job_id,
                 status="SUCCESS",
-                hash_sha256=res_hash,
-                metadata_json=json.dumps({"evidenceId": evidence_id, "duration": round((completion_time - now).total_seconds(), 2)}),
+                evidence_id=evidence_id,
+                org_id=org_id,
+                metadata={"evidenceId": evidence_id, "duration": round((completion_time - now).total_seconds(), 2)},
             )
-            db.add(audit)
-            db.commit()
 
         except Exception as e:
             db.rollback()

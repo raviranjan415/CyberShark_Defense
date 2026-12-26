@@ -12,6 +12,14 @@ export const auditApi = {
     return response.data;
   },
 
+  async exportAuditLedger(format: 'json' | 'csv' = 'json', params?: { q?: string; action?: string; status?: string }): Promise<Blob> {
+    const response = await apiClient.get('/audit/export', {
+      params: { format, ...(params || {}) },
+      responseType: 'blob',
+    });
+    return response.data;
+  },
+
   async verifyAuditChain(): Promise<{
     valid: boolean;
     status: string;
@@ -69,6 +77,26 @@ export const reportsApi = {
       };
     }
     const response = await apiClient.get<ComplianceReportResponse>('/reports/compliance');
+    return response.data;
+  },
+
+  async getComplianceCenter(jurisdiction?: string): Promise<any> {
+    const response = await apiClient.get('/reports/compliance-center', {
+      params: jurisdiction ? { jurisdiction } : undefined,
+    });
+    return response.data;
+  },
+
+  async updateOrgCompliancePolicy(payload: { jurisdiction?: string; retentionDays?: number }): Promise<any> {
+    const response = await apiClient.patch('/organizations/current/policy', payload);
+    return response.data;
+  },
+
+  async exportComplianceCenter(format: 'json' | 'csv' | 'pdf', jurisdiction?: string): Promise<Blob> {
+    const response = await apiClient.get('/reports/compliance-center/export', {
+      params: { format, ...(jurisdiction ? { jurisdiction } : {}) },
+      responseType: 'blob',
+    });
     return response.data;
   },
 

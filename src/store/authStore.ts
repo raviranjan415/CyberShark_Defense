@@ -15,6 +15,7 @@ interface AuthState {
   isLoading: boolean;
   error: string | null;
   initializeAuth: () => Promise<void>;
+  syncPermissions: () => Promise<void>;
   login: (
     identifier: string,
     password?: string,
@@ -52,6 +53,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } catch {
       clearSessionTokens();
       set({ user: null, isAuthenticated: false, isLoading: false });
+    }
+  },
+
+  syncPermissions: async () => {
+    const token = getStoredAccessToken() || getStoredRefreshToken();
+    if (!token) return;
+    try {
+      const freshUser = await authApi.getCurrentUser();
+      if (freshUser) {
+        set({ user: freshUser, isAuthenticated: true });
+      }
+    } catch {
+      // Keep current state on transient network jitter; 401/403 interceptor handles hard auth failures
     }
   },
 

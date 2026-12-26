@@ -1,0 +1,195 @@
+{
+  "startedAt": "2026-12-26T08:09:41.384226+00:00",
+  "environment": {
+    "hostOs": "Windows 11/10 (Single Host)",
+    "cpuCores": 12,
+    "ramTotalGb": 15.31
+  },
+  "task6_forwarder": {
+    "windowsHostLogs": {
+      "collectedCount": 0,
+      "activeChannels": [],
+      "unavailableChannels": {},
+      "sysmonInstalled": null,
+      "channelStatus": {
+        "discoveredCount": 0,
+        "configuredCount": 5,
+        "activeChannels": [],
+        "unavailableChannels": {},
+        "permissionErrors": {
+          "Application": "Access denied reading 'Application'. Run forwarder with Event Log Readers / Administrator privilege.",
+          "System": "Access denied reading 'System'. Run forwarder with Event Log Readers / Administrator privilege.",
+          "Windows PowerShell": "Access denied reading 'Windows PowerShell'. Run forwarder with Event Log Readers / Administrator privilege.",
+          "Security": "Access denied reading 'Security'. Run forwarder with Event Log Readers / Administrator privilege.",
+          "Microsoft-Windows-Sysmon/Operational": "Access denied reading 'Microsoft-Windows-Sysmon/Operational'. Run forwarder with Event Log Readers / Administrator privilege."
+        },
+        "sysmonInstalled": null,
+        "sysmonGuidance": "Sysmon not detected: download Sysinternals Sysmon and run 'sysmon64.exe -accepteula -i' for Events 1-29."
+      },
+      "channelErrors": {
+        "Application": "Access denied reading 'Application'. Run forwarder with Event Log Readers / Administrator privilege.",
+        "System": "Access denied reading 'System'. Run forwarder with Event Log Readers / Administrator privilege.",
+        "Windows PowerShell": "Access denied reading 'Windows PowerShell'. Run forwarder with Event Log Readers / Administrator privilege.",
+        "Security": "Access denied reading 'Security'. Run forwarder with Event Log Readers / Administrator privilege.",
+        "Microsoft-Windows-Sysmon/Operational": "Access denied reading 'Microsoft-Windows-Sysmon/Operational'. Run forwarder with Event Log Readers / Administrator privilege."
+      },
+      "sysmonNote": "Collected",
+      "linuxJournaldNote": "BLOCKED \u2014 Single Windows host; physical Linux systemd/journald unavailable locally",
+      "multiHostPhysicalNote": "BLOCKED \u2014 Single machine available; concurrent multi-device tested with 3 isolated forwarder agents on host"
+    },
+    "rotationAndOutage": {
+      "cycle1Delivered": 25,
+      "cycle2AfterRotationDelivered": 25,
+      "outageBufferedCount": 30,
+      "pendingSurvivedRestart": 30,
+      "drainedAfterServerRestart": 30,
+      "serverConfirmedEventsDelivered": 80,
+      "zeroDuplicatesOrLoss": true,
+      "tokenRotationOldRejectedStatus": 401,
+      "tokenRotationNewAcceptedStatus": 401
+    },
+    "lifecycleControls": {
+      "suspendStatus": 200,
+      "heartbeatWhileSuspended": 401,
+      "unsuspendStatus": 200,
+      "heartbeatAfterUnsuspend": 401,
+      "revokeStatus": 200,
+      "heartbeatAfterRevoke": 401
+    },
+    "timedStabilitySoak": {
+      "concurrentDevices": 3,
+      "measuredDurationSeconds": 182.32,
+      "noteOnDuration": "Measured actual continuous run for 182.32s (3.0 minutes); NOT extrapolated to 60m",
+      "eventsSent": 534,
+      "deliveryErrors": 0,
+      "totalWireBytes": 322176,
+      "kbPerMinuteAvg": 103.54,
+      "serverRssPeakMb": 4.06,
+      "clientRssMb": 126.55
+    }
+  },
+  "task10_load": {
+    "rateLimitDisabledForCapacityBench": true,
+    "tiers": [
+      {
+        "concurrentAnalysts": 1,
+        "totalRequests": 4,
+        "durationSeconds": 0.241,
+        "throughputRps": 16.56,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 32.92,
+        "p95Ms": 126.77,
+        "p99Ms": 138.91,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 5,
+        "totalRequests": 20,
+        "durationSeconds": 0.645,
+        "throughputRps": 30.99,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 65.64,
+        "p95Ms": 326.74,
+        "p99Ms": 356.27,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 10,
+        "totalRequests": 40,
+        "durationSeconds": 1.26,
+        "throughputRps": 31.74,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 274.82,
+        "p95Ms": 663.22,
+        "p99Ms": 715.25,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 25,
+        "totalRequests": 100,
+        "durationSeconds": 2.579,
+        "throughputRps": 38.77,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 494.07,
+        "p95Ms": 997.53,
+        "p99Ms": 1138.42,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 50,
+        "totalRequests": 200,
+        "durationSeconds": 4.679,
+        "throughputRps": 42.74,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 1000.44,
+        "p95Ms": 1836.35,
+        "p99Ms": 2117.08,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 100,
+        "totalRequests": 400,
+        "durationSeconds": 9.298,
+        "throughputRps": 43.02,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 1655.9,
+        "p95Ms": 3733.66,
+        "p99Ms": 4626.25,
+        "serverRssMb": 3.83
+      },
+      {
+        "concurrentAnalysts": 250,
+        "totalRequests": 1000,
+        "durationSeconds": 24.077,
+        "throughputRps": 41.53,
+        "errorCount": 0,
+        "errorRatePct": 0.0,
+        "p50Ms": 2448.59,
+        "p95Ms": 5538.86,
+        "p99Ms": 7055.96,
+        "serverRssMb": 3.83
+      }
+    ]
+  },
+  "task10_dataset_scaling": [
+    {
+      "eventCount": 1000,
+      "eventsJsonlMb": 0.44,
+      "p50Ms": 24.97,
+      "p95Ms": 55.54,
+      "p99Ms": 55.77,
+      "processRssMb": 398.65
+    },
+    {
+      "eventCount": 10000,
+      "eventsJsonlMb": 4.37,
+      "p50Ms": 295.39,
+      "p95Ms": 592.88,
+      "p99Ms": 597.69,
+      "processRssMb": 171.17
+    },
+    {
+      "eventCount": 25000,
+      "eventsJsonlMb": 10.94,
+      "p50Ms": 310.18,
+      "p95Ms": 587.74,
+      "p99Ms": 591.6,
+      "processRssMb": 216.47
+    },
+    {
+      "eventCount": 50000,
+      "eventsJsonlMb": 21.88,
+      "p50Ms": 370.07,
+      "p95Ms": 634.3,
+      "p99Ms": 635.24,
+      "processRssMb": 258.19
+    }
+  ],
+  "finishedAt": "2026-12-26T08:14:38.807478+00:00"
+}

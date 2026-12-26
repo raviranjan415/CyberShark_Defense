@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { aiApi, AISearchResponse } from '../../services/api/ai';
+import { useAuthStore } from '../../store/authStore';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { AICitationBadge } from '../../components/ai/AICitationBadge';
 import { Button } from '../../components/ui/Button';
@@ -22,11 +23,22 @@ import {
 } from 'lucide-react';
 
 export const AISearchPage: React.FC = () => {
+  const canSearch = useAuthStore((s) => s.hasPermission('SEARCH') && s.hasPermission('BASIC_AI_QUERY'));
   const [query, setQuery] = useState('Find critical alerts and suspicious PowerShell execution');
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [searchResult, setSearchResult] = useState<AISearchResponse | null>(null);
   const [copiedCsql, setCopiedCsql] = useState(false);
+
+  useEffect(() => {
+    const clearRestricted = () => {
+      setSearchResult(null);
+      setErrorMessage(null);
+    };
+    if (!canSearch) clearRestricted();
+    window.addEventListener('cybershark:clear_restricted_cache', clearRestricted);
+    return () => window.removeEventListener('cybershark:clear_restricted_cache', clearRestricted);
+  }, [canSearch]);
 
   const sampleQueries = [
     'Find critical alerts across all hosts',

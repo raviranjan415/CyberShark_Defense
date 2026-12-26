@@ -967,12 +967,47 @@ class SOAREngine:
         db = SessionLocal()
         try:
             action = db.query(SOARActionModel).filter(SOARActionModel.id == action_id).first()
-            if not action or action.approval_status != "EXECUTED":
+            if not action:
                 return None
             now = datetime.datetime.now(datetime.timezone.utc)
+            irreversible_types = {"KILL_PROCESS", "REVOKE_USER_SESSION"}
+            if (action.action_type or "").upper() in irreversible_types:
+                action.compensation_status = "IRREVERSIBLE_NOT_REVERSED"
+                action.verification_details = (
+                    f"{action.action_type} cannot be automatically reversed once executed. "
+                    f"Operator {operator_name} must inspect and remediate manually."
+                )
+                db.commit()
+                db.refresh(action)
+                log_audit_event(
+                    db,
+                    actor=operator_name,
+                    actor_role=operator_role,
+                    action=f"SOAR_ROLLBACK_BLOCKED_{action.action_type}",
+                    entity_type=action.target_type,
+                    entity_id=action.target_entity,
+                    status="FAILED",
+                    org_id=action.org_id,
+                    metadata={
+                        "actionId": action.id,
+                        "incidentId": action.incident_id,
+                        "reason": "IRREVERSIBLE_ACTION_CANNOT_BE_REVERSED",
+                    },
+                )
+                out = action.to_dict()
+                out["reversed"] = False
+                out["reason"] = action.verification_details
+                return out
+
+            if action.approval_status != "EXECUTED":
+                return None
+
             action.approval_status = "ROLLED_BACK"
+            action.compensation_status = (
+                "COMPENSATED" if action.operational_mode == "LOCAL_ONLY" else "COMPENSATION_RECORDED"
+            )
             action.verification_details = (
-                f"Local workflow rolled back by {operator_name} at {now.isoformat()}. Verify endpoint separately."
+                f"Workflow rolled back by {operator_name} at {now.isoformat()}. Verify endpoint state."
             )
 
             clean_host = _clean_hostname(action.target_entity)
@@ -999,6 +1034,7 @@ class SOAREngine:
                 f"SOAR {action.action_type} rolled back by {operator_name}",
             )
             db.commit()
+            db.refresh(action)
 
             log_audit_event(
                 db,
@@ -1009,14 +1045,41 @@ class SOAREngine:
                 entity_id=action.target_entity,
                 status="SUCCESS",
                 org_id=action.org_id,
-                metadata={"actionId": action.id, "incidentId": action.incident_id},
+                metadata={"actionId": action.id, "incidentId": action.incident_id, "compensationStatus": action.compensation_status},
             )
-            return action.to_dict()
+            out = action.to_dict()
+            out["reversed"] = True
+            return out
         except Exception:
             db.rollback()
             return None
         finally:
             db.close()
+
+    def retry_action(self, db, org_id: str, action_id: str, actor_name: str, actor_role: str = "L3_ANALYST") -> Optional[Dict[str, Any]]:
+        action = db.query(SOARActionModel).filter(SOARActionModel.id == action_id, SOARActionModel.org_id == org_id).first()
+        if not action:
+            return None
+        if action.approval_status not in ("DISPATCH_FAILED", "FAILED", "EXPIRED"):
+            raise ValueError(f"Only failed or expired actions can be retried (current status: {action.approval_status})")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        action.approval_status = "PENDING_APPROVAL"
+        action.verification_status = "UNVERIFIED"
+        action.approval_expires_at = now + datetime.timedelta(minutes=30)
+        db.commit()
+        db.refresh(action)
+        log_audit_event(
+            db,
+            actor=actor_name,
+            actor_role=actor_role,
+            action=f"SOAR_RETRY_REQUESTED_{action.action_type}",
+            entity_type=action.target_type,
+            entity_id=action.target_entity,
+            status="PENDING",
+            org_id=org_id,
+            metadata={"actionId": action.id, "incidentId": action.incident_id, "reason": "Operator retry"},
+        )
+        return action.to_dict()
 
     async def verify_action_outcome(
         self,

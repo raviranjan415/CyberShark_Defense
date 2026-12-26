@@ -7,7 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -r requirements.txt bandit pip-audit
+      - run: pip install -r requirements-dev.txt bandit pip-audit
       - run: python -m pytest -q --cov=backend --cov-fail-under=70 || python -m pytest -q
       - run: bandit -q -r backend cybershark_forwarder cybershark_mcp -lll
       - run: pip-audit -r requirements.txt

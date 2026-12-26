@@ -287,9 +287,16 @@ try {
     $impCheck = Invoke-NativeSafe -FilePath $venvPython -ArgumentList @("-c", "import httpx, psutil, pydantic; print(f'httpx={httpx.__version__} psutil={psutil.__version__} pydantic={pydantic.__version__}')")
     if ($impCheck.ExitCode -ne 0) {
         Write-Stage "Installing pinned forwarder dependencies from requirements.txt into isolated venv..."
+        $resolvedWheelhouse = $WheelhouseDir
+        if (-not $resolvedWheelhouse -and (Test-Path (Join-Path $InstallDir "wheels"))) {
+            $resolvedWheelhouse = Join-Path $InstallDir "wheels"
+        }
+        if (-not $resolvedWheelhouse -and $env:CYBERSHARK_WHEELHOUSE_DIR -and (Test-Path $env:CYBERSHARK_WHEELHOUSE_DIR)) {
+            $resolvedWheelhouse = $env:CYBERSHARK_WHEELHOUSE_DIR
+        }
         $pipArgs = @("-m", "pip", "install", "--no-input", "--disable-pip-version-check", "--timeout", "60")
-        if ($WheelhouseDir -and (Test-Path $WheelhouseDir)) {
-            $pipArgs += @("--no-index", "--find-links", $WheelhouseDir)
+        if ($resolvedWheelhouse -and (Test-Path $resolvedWheelhouse)) {
+            $pipArgs += @("--no-index", "--find-links", $resolvedWheelhouse)
         }
         $pipArgs += @("-r", $reqFile)
         $pipInstall = Invoke-NativeSafe -FilePath $venvPython -ArgumentList $pipArgs

@@ -9,7 +9,7 @@ from backend.api.deps import get_current_user, require_permission, get_current_t
 router = APIRouter(prefix="/events", tags=["Security Events & Logs"])
 
 @router.get("")
-def get_events(
+async def get_events(
     query: Optional[str] = Query(None),
     severity: Optional[str] = Query(None),
     source: Optional[str] = Query(None),
@@ -25,19 +25,22 @@ def get_events(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     if settings.OPENSEARCH_ENABLED:
+        import anyio
         try:
-            res = opensearch_service.search_logs(
-                org_id=tenant_id,
-                severity=severity,
-                source=source,
-                source_type=sourceType,
-                hostname=host,
-                user=user,
-                source_ip=sourceIp,
-                destination_ip=destinationIp,
-                query=query,
-                page=page,
-                size=limit,
+            res = await anyio.to_thread.run_sync(
+                lambda: opensearch_service.search_logs(
+                    org_id=tenant_id,
+                    severity=severity,
+                    source=source,
+                    source_type=sourceType,
+                    hostname=host,
+                    user=user,
+                    source_ip=sourceIp,
+                    destination_ip=destinationIp,
+                    query=query,
+                    page=page,
+                    size=limit,
+                )
             )
             return {"events": res["events"], "total": res["total"], "backend": "opensearch", "indexPattern": res.get("indexPattern")}
         except Exception as exc:

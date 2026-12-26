@@ -1,0 +1,5 @@
+# SOAR Execution Modes, Mid-Flight Takeover & Rollback Report (B13-B15)
+
+- **3 Modes & Controls (`B13`):** Exercised `MANUAL` (`run_step`, `simulateFailure` -> `FAILED`, `retry` -> `COMPLETED`, `skip`, `stop`), `AI_ASSISTED` (`ask-ai`, `ai-decision: accept`, `edit`), and `AUTO_EXECUTE` cleanly (`manual_controls_ok=True`, `ai_assisted_ok=True`).
+- **Mid-Flight Automation -> Manual Takeover -> Non-Duplicating Resume (`B14`):** Started `AUTO_EXECUTE` with `simulateInFlightStep=2`, executed `/takeover` reconciling active step 2 cleanly to `ownerType=HUMAN`, recorded `/investigate-manually`, and resumed remaining steps (`/resume`) ending in `VERIFIED` while preserving exact Step 0 `completedAt` (`resume_step0_not_duplicated=True`).
+- **Rollback Honesty (`B15`):** Simulated compensation failure returned explicit `PARTIALLY_COMPLETED` (`test_wave_b_soar_modes_takeover_resume_and_honest_compensation` also verified irreversible `KILL_PROCESS` returns `reversed=False`, `compensationStatus=IRREVERSIBLE_NOT_REVERSED`).

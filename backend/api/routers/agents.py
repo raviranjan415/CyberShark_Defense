@@ -147,11 +147,12 @@ def revoke_agent(
 @router.post("/{agent_id}/restart")
 async def restart_agent(
     agent_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     return await restart_forwarder_agent(
-        forwarder_id=agent_id, current_user=current_user, tenant_id=tenant_id
+        forwarder_id=agent_id, db=db, current_user=current_user, tenant_id=tenant_id
     )
 
 
@@ -171,12 +172,14 @@ async def delete_agent(
 async def assign_agent_group(
     agent_id: str,
     group_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     return await assign_forwarder_group(
         forwarder_id=agent_id,
         group_id=group_id,
+        db=db,
         current_user=current_user,
         tenant_id=tenant_id,
     )
@@ -186,12 +189,14 @@ async def assign_agent_group(
 async def remove_agent_group(
     agent_id: str,
     group_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     return await remove_forwarder_group(
         forwarder_id=agent_id,
         group_id=group_id,
+        db=db,
         current_user=current_user,
         tenant_id=tenant_id,
     )

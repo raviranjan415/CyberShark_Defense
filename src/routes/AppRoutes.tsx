@@ -27,7 +27,6 @@ const SystemHealthPage = lazy(() => import('../pages/system-health/SystemHealthP
 const AccountPage = lazy(()=>import('../pages/auth/AccountPage'));
 const TriagePage = lazy(()=>import('../pages/triage/TriagePage'));
 // SOC Pages
-const DashboardPage = lazy(() => import('../pages/dashboard/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const LiveMonitorPage = lazy(() => import('../pages/live-monitor/LiveMonitorPage').then((m) => ({ default: m.LiveMonitorPage })));
 const LogsExplorerPage = lazy(() => import('../pages/logs/LogsExplorerPage').then((m) => ({ default: m.LogsExplorerPage })));
 const DetectionsPage = lazy(() => import('../pages/detections/DetectionsPage').then((m) => ({ default: m.DetectionsPage })));
@@ -121,7 +120,7 @@ export const AppRoutes: React.FC = () => {
           }
         />
         <Route path="assets-vulnerabilities" element={<AssetsVulnerabilitiesPage />} />
-        <Route path="soar" element={<RBACRoute requiredPermission="SOAR_EXECUTE_ACTION"><AISoarPage /></RBACRoute>} />
+        <Route path="soar" element={<RBACRoute anyPermissions={['SOAR_EXECUTE_ACTION', 'EXECUTE_PLAYBOOKS']}><AISoarPage /></RBACRoute>} />
         <Route
           path="admin"
           element={
@@ -154,7 +153,7 @@ export const AppRoutes: React.FC = () => {
         <Route
           path="incidents"
           element={
-            <RBACRoute requiredPermission="INVESTIGATE_INCIDENTS">
+            <RBACRoute anyPermissions={['INVESTIGATE_INCIDENTS', 'CREATE_INCIDENTS']}>
               <IncidentsPage />
             </RBACRoute>
           }
@@ -163,7 +162,7 @@ export const AppRoutes: React.FC = () => {
         <Route
           path="incidents/:id"
           element={
-            <RBACRoute requiredPermission="INVESTIGATE_INCIDENTS">
+            <RBACRoute anyPermissions={['INVESTIGATE_INCIDENTS', 'CREATE_INCIDENTS']}>
               <IncidentDetailsPage />
             </RBACRoute>
           }
@@ -192,9 +191,30 @@ export const AppRoutes: React.FC = () => {
           }
         />
 
-        <Route path="evidence" element={<EvidencePage />} />
-        <Route path="evidence/:id" element={<EvidenceDetailsPage />} />
-        <Route path="evidence-graph" element={<EvidenceGraphPage />} />
+        <Route
+          path="evidence"
+          element={
+            <RBACRoute anyPermissions={['VIEW_PROVENANCE', 'INVESTIGATE_INCIDENTS']}>
+              <EvidencePage />
+            </RBACRoute>
+          }
+        />
+        <Route
+          path="evidence/:id"
+          element={
+            <RBACRoute anyPermissions={['VIEW_PROVENANCE', 'INVESTIGATE_INCIDENTS']}>
+              <EvidenceDetailsPage />
+            </RBACRoute>
+          }
+        />
+        <Route
+          path="evidence-graph"
+          element={
+            <RBACRoute anyPermissions={['VIEW_PROVENANCE', 'INVESTIGATE_INCIDENTS']}>
+              <EvidenceGraphPage />
+            </RBACRoute>
+          }
+        />
 
         <Route
           path="ai-search"
@@ -214,9 +234,9 @@ export const AppRoutes: React.FC = () => {
           }
         />
 
-        <Route path="ai-soar" element={<RBACRoute requiredPermission="SOAR_EXECUTE_ACTION"><AISoarPage /></RBACRoute>} />
-        <Route path="playbooks" element={<PlaybooksPage />} />
-        <Route path="automation" element={<AutomationPage />} />
+        <Route path="ai-soar" element={<RBACRoute anyPermissions={['SOAR_EXECUTE_ACTION', 'EXECUTE_PLAYBOOKS']}><AISoarPage /></RBACRoute>} />
+        <Route path="playbooks" element={<RBACRoute anyPermissions={['SOAR_EXECUTE_ACTION', 'EXECUTE_PLAYBOOKS']}><PlaybooksPage /></RBACRoute>} />
+        <Route path="automation" element={<RBACRoute anyPermissions={['SOAR_EXECUTE_ACTION', 'EXECUTE_PLAYBOOKS']}><AutomationPage /></RBACRoute>} />
         <Route
           path="policy-lab"
           element={
@@ -253,7 +273,14 @@ export const AppRoutes: React.FC = () => {
           }
         />
 
-        <Route path="settings" element={<SettingsPage />} />
+        <Route
+          path="settings"
+          element={
+            <RBACRoute anyPermissions={['MANAGE_SETTINGS', 'MANAGE_USERS']}>
+              <SettingsPage />
+            </RBACRoute>
+          }
+        />
         <Route path="unauthorized" element={<UnauthorizedPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>

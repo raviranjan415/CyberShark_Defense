@@ -57,6 +57,16 @@ class ConnectionManager:
         self.active_connections: dict[WebSocket, str] = {}
         self.connection_filters: dict[WebSocket, str] = {}
         self.device_connections: dict[str, set[WebSocket]] = {}
+        self._loop = None
+
+    def bind_loop(self, loop):
+        self._loop = loop
+
+    def dispatch_threadsafe(self, message: dict, target_org_id: str | None = None):
+        if not self.active_connections:
+            return
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.broadcast(message, target_org_id=target_org_id), self._loop)
 
     async def connect(self, websocket: WebSocket, org_id: str = "ORG-CYBERSHARK", device_id: str | None = None):
         if "cybershark" in getattr(websocket, "scope", {}).get("subprotocols", []):
@@ -107,6 +117,11 @@ class ConnectionManager:
             except Exception:
                 return "close"
             kind = message.get("type")
+            if kind == "permissions_updated":
+                target_uid = (message.get("payload") or {}).get("userId")
+                if target_uid and user.id != target_uid:
+                    return "skip"
+                return "allow" if "VIEW_EVENTS" in perms else "allow_clear_filters"
             if kind == "collaboration_message":
                 try:
                     _ensure_channel_access(db, message["payload"]["channelId"], user, tenant)
@@ -134,7 +149,9 @@ class ConnectionManager:
                         dead_connections.append(connection)
                         await connection.close(code=4003, reason="Session no longer valid")
                         continue
-                    if decision != "allow":
+                    if decision == "allow_clear_filters":
+                        self.connection_filters.pop(connection, None)
+                    elif decision != "allow":
                         continue
                 await connection.send_text(serialized)
             except Exception:
@@ -189,6 +206,7 @@ async def lifespan(app: FastAPI):
 
     # Event Store -> WebSocket broadcast hook
     loop = asyncio.get_event_loop()
+    ws_manager.bind_loop(loop)
     def on_event_ingested(event: dict):
         if ws_manager.active_connections:
             ev_org = event.get("orgId") or event.get("org_id") or "ORG-CYBERSHARK"
@@ -220,16 +238,26 @@ async def lifespan(app: FastAPI):
     advisory_task = asyncio.create_task(auto_review_loop())
     from backend.engine.detection_delivery import maintenance
     monitor_task = asyncio.create_task(maintenance())
+    from backend.engine.scheduler import scheduler
+    scheduler.start()
 
     # Start async Network Syslog receiver if enabled
     from backend.engine.syslog_receiver import syslog_receiver
     if settings.SYSLOG_ENABLED:
         await syslog_receiver.start()
 
+    # Raise AnyIO sync worker thread ceiling (default 40 -> 128) so 250 concurrent sync requests don't pool-starve
+    try:
+        import anyio
+        anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.getenv("CYBERSHARK_ANYIO_THREADS", "128"))
+    except Exception:
+        pass
+
     print("[CyberShark Core] System initialized and ready for telemetry ingestion.")
     yield
 
     # Shutdown
+    await scheduler.stop()
     pulse_task.cancel()
     advisory_task.cancel()
     monitor_task.cancel()
@@ -357,8 +385,12 @@ class RequestTraceMiddleware:
                     break
         if not req_id:
             req_id = f"TRC-{uuid.uuid4().hex[:12]}"
+        from backend.engine.audit_logger import set_current_trace_id, reset_current_trace_id
+        from backend.api.deps import begin_request_perm_cache, end_request_perm_cache
         t0 = time.perf_counter()
         status_code_holder = [200]
+        trace_tok = set_current_trace_id(req_id)
+        perm_tok = begin_request_perm_cache()
 
         async def send_wrapper(message):
             if message.get("type") == "http.response.start":
@@ -372,6 +404,8 @@ class RequestTraceMiddleware:
         try:
             return await self.app(scope, receive, send_wrapper)
         finally:
+            end_request_perm_cache(perm_tok)
+            reset_current_trace_id(trace_tok)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             with _METRICS_LOCK:
                 _HTTP_METRICS["requests_total"] += 1
@@ -380,28 +414,74 @@ class RequestTraceMiddleware:
                     _HTTP_METRICS["errors_5xx_total"] += 1
 
 
+class RateLimitMiddleware:
+    """Pure ASGI rate-limiting middleware avoiding BaseHTTPMiddleware stream task allocation."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        from backend.api.rate_limit import EXEMPT_PREFIXES, configured_limit, limiter
+        limit = configured_limit()
+        path = scope.get("path", "")
+        if limit > 0 and path.startswith("/api") and not path.startswith(EXEMPT_PREFIXES):
+            client_info = scope.get("client")
+            host_ip = client_info[0] if client_info else "unknown"
+            wait = limiter.check(host_ip, limit)
+            if wait:
+                body_bytes = json.dumps({"detail": "Too many requests. Slow down."}).encode()
+                await send({
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"retry-after", str(wait).encode("latin-1")),
+                        (b"content-length", str(len(body_bytes)).encode("latin-1")),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body_bytes})
+                return
+        return await self.app(scope, receive, send)
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI OWASP security-header injector avoiding BaseHTTPMiddleware overhead."""
+
+    _SEC_HEADERS = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"x-xss-protection", b"1; mode=block"),
+        (b"strict-transport-security", b"max-age=31536000; includeSubDomains"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"permissions-policy", b"geolocation=(), microphone=(), camera=()"),
+    )
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS":
+            return await self.app(scope, receive, send)
+
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                hdrs = list(message.get("headers") or [])
+                hdrs.extend(self._SEC_HEADERS)
+                message = {**message, "headers": hdrs}
+            return await send(message)
+
+        return await self.app(scope, receive, send_wrapper)
+
+
 app.add_middleware(GzipRequestMiddleware)
 app.add_middleware(RequestTraceMiddleware)
-
-@app.middleware("http")
-async def api_rate_limit_middleware(request: Request, call_next):
-    from fastapi.responses import JSONResponse
-    from backend.api.rate_limit import EXEMPT_PREFIXES, configured_limit, limiter
-    limit = configured_limit()
-    path = request.url.path
-    if limit > 0 and path.startswith("/api") and not path.startswith(EXEMPT_PREFIXES):
-        wait = limiter.check(request.client.host if request.client else "unknown", limit)
-        if wait:
-            return JSONResponse({"detail": "Too many requests. Slow down."}, status_code=429, headers={"Retry-After": str(wait)})
-    return await call_next(request)
-
-
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=settings.TRUSTED_HOSTS,
 )
-
-# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.BACKEND_CORS_ORIGINS,
@@ -409,22 +489,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# OWASP Security Headers Middleware
-from fastapi import Request
-
-@app.middleware("http")
-async def add_security_headers(request: Request, call_next):
-    if request.method == "OPTIONS":
-        return await call_next(request)
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    return response
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Register All API Routers under /api/v1
 app.include_router(auth_router, prefix=settings.API_V1_STR)

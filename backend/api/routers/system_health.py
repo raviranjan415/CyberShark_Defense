@@ -5,12 +5,12 @@ import os
 import shutil
 import psutil
 from typing import Dict, List, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
 from backend.database.models import ForwarderModel, ConnectorModel, UserModel
-from backend.api.deps import get_current_user, get_current_tenant_id, require_role
+from backend.api.deps import get_current_user, get_current_tenant_id, require_permission, require_role
 from backend.config import settings
 from backend.engine.detection_engine import detection_engine
 from backend.engine.event_store import event_store
@@ -490,39 +490,95 @@ def export_redacted_diagnostic_bundle(
 
 
 class RetentionEnforceRequest(BaseModel):
-    retentionDays: int = 90
+    retentionDays: int = 7
+
+
+@router.get("/storage")
+def get_storage_retention_status(
+    current_user: UserModel = Depends(require_role(["SUPER_ADMIN", "ORG_ADMIN", "SOC_MANAGER", "AUDITOR"])),
+):
+    """Live 7-day lightweight event retention status, archive totals, and disk capacity warnings."""
+    return {
+        "storage": event_store.get_storage_health(),
+        "lastRetentionRun": event_store.last_retention_summary,
+    }
 
 
 @router.post("/retention/enforce")
 def enforce_data_retention(
-    req: RetentionEnforceRequest,
-    current_user: UserModel = Depends(require_role(["SUPER_ADMIN"])),
+    req: Optional[RetentionEnforceRequest] = None,
+    current_user: UserModel = Depends(require_role(["SUPER_ADMIN", "ORG_ADMIN"])),
 ):
-    """Archives aged events exceeding retentionDays into ./archives/ with SHA-256 manifest."""
-    cutoff_epoch = datetime.datetime.now(datetime.timezone.utc).timestamp() - (req.retentionDays * 86400)
-    archived_events = []
-    with event_store.lock:
-        kept_timeline = []
-        for ep, eid in event_store._timeline:
-            if ep < cutoff_epoch and eid in event_store._events:
-                ev_copy = event_store._events.get(eid)
-                if ev_copy:
-                    archived_events.append(ev_copy)
-                event_store._evict_event_internal(eid)
-            else:
-                kept_timeline.append((ep, eid))
-        event_store._timeline = kept_timeline
-
-    archive_id = f"ARCH-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    os.makedirs("./archives", exist_ok=True)
-    archive_path = os.path.join("./archives", f"{archive_id}.jsonl")
-    with open(archive_path, "w", encoding="utf-8") as af:
-        for ev in archived_events:
-            af.write(json.dumps(ev) + "\n")
+    """Archives aged events exceeding retentionDays (default 7 days) cleanly on memory & disk."""
+    days = req.retentionDays if req else 7
+    res = event_store.prune_expired_events(retention_days=days, archive=True)
     return {
-        "archiveId": archive_id,
-        "retentionDays": req.retentionDays,
-        "archivedCount": len(archived_events),
-        "remainingActiveCount": event_store.count(),
-        "archiveSha256": _sha256_file(archive_path),
+        "archiveId": os.path.basename(res["archivePath"]).replace(".jsonl", "") if res.get("archivePath") else None,
+        **res,
     }
+
+
+@router.get("/archives")
+def list_retention_archives(
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """List 7-day retention archive files with SHA-256 verification and tenant-scoped counts."""
+    archives = event_store.list_archives(org_id=tenant_id)
+    return {"archives": archives, "total": len(archives)}
+
+
+@router.get("/archives/search")
+def search_retention_archives(
+    q: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Search across all SHA-256 verified retention archives strictly within tenant boundary."""
+    try:
+        return event_store.retrieve_archived_events(org_id=tenant_id, query=q, limit=limit)
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
+
+
+@router.get("/archives/{archive_id}/events")
+def retrieve_archive_events(
+    archive_id: str,
+    q: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user: UserModel = Depends(require_permission("VIEW_EVENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Retrieve and optionally filter events from a specific archived retention snapshot."""
+    try:
+        return {"archiveId": archive_id, **event_store.retrieve_archived_events(archive_id=archive_id, org_id=tenant_id, query=q, limit=limit)}
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
+
+
+@router.get("/scheduler")
+def get_scheduler_status(
+    current_user: UserModel = Depends(require_role(["SUPER_ADMIN", "ORG_ADMIN", "SOC_MANAGER", "AUDITOR"])),
+):
+    """Live status of the native stdlib asyncio background scheduler (zero APScheduler dependency)."""
+    from backend.engine.scheduler import scheduler
+
+    return scheduler.get_status()
+
+
+@router.post("/scheduler/run/{job_name}")
+async def trigger_scheduler_job(
+    job_name: str,
+    current_user: UserModel = Depends(require_role(["SUPER_ADMIN", "ORG_ADMIN"])),
+):
+    """Manually trigger an asynchronous background scheduler job for verification or immediate execution."""
+    from backend.engine.scheduler import scheduler
+
+    try:
+        return await scheduler.execute_job(job_name)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+

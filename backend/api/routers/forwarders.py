@@ -1316,12 +1316,24 @@ async def list_forwarders(
 @router.post("/{forwarder_id}/restart")
 async def restart_forwarder_agent(
     forwarder_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.restart_agent(forwarder_id)
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="FORWARDER_RESTARTED",
+            entity_type="FORWARDER",
+            entity_id=forwarder_id,
+            status="SUCCESS",
+            org_id=tenant_id,
+            metadata={"reason": "Administrative agent restart"},
+        )
         return {
             "restarted": True,
             "forwarderId": forwarder_id,
@@ -1329,6 +1341,17 @@ async def restart_forwarder_agent(
             "data": res.get("data"),
         }
     except Exception as exc:
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="FORWARDER_RESTART_FAILED",
+            entity_type="FORWARDER",
+            entity_id=forwarder_id,
+            status="FAILED",
+            org_id=tenant_id,
+            metadata={"reason": sanitize_engine_brand(exc)},
+        )
         return {
             "restarted": False,
             "forwarderId": forwarder_id,
@@ -1353,6 +1376,17 @@ async def delete_forwarder_agent(
     verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.remove_agents([forwarder_id])
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="FORWARDER_REMOVED",
+            entity_type="FORWARDER",
+            entity_id=forwarder_id,
+            status="SUCCESS",
+            org_id=tenant_id,
+            metadata={"reason": "Administrative agent removal"},
+        )
         return {
             "deleted": True,
             "forwarderId": forwarder_id,
@@ -1372,12 +1406,24 @@ async def delete_forwarder_agent(
 async def assign_forwarder_group(
     forwarder_id: str,
     group_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.assign_agent_to_group(forwarder_id, group_id)
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="FORWARDER_GROUP_ASSIGNED",
+            entity_type="FORWARDER",
+            entity_id=forwarder_id,
+            status="SUCCESS",
+            org_id=tenant_id,
+            metadata={"group": group_id, "reason": "Forwarder group assignment"},
+        )
         return {
             "assigned": True,
             "forwarderId": forwarder_id,
@@ -1399,19 +1445,24 @@ async def assign_forwarder_group(
 async def remove_forwarder_group(
     forwarder_id: str,
     group_id: str,
+    db: Session = Depends(get_db),
     current_user: UserModel = Depends(require_permission("MANAGE_FORWARDERS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     verify_tenant_access("ORG-CYBERSHARK", tenant_id)
     try:
         res = await wazuh_client.remove_agent_from_group(forwarder_id, group_id)
-        return {
-            "removed": True,
-            "forwarderId": forwarder_id,
-            "group": group_id,
-            "engine_connected": True,
-            "data": res.get("data"),
-        }
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="FORWARDER_GROUP_REMOVED",
+            entity_type="FORWARDER",
+            entity_id=forwarder_id,
+            status="SUCCESS",
+            org_id=tenant_id,
+            metadata={"group": group_id, "reason": "Forwarder group removal"},
+        )
     except Exception as exc:
         return {
             "removed": False,

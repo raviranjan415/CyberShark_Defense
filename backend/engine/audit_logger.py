@@ -5,6 +5,7 @@ For every security-relevant event, computes:
 linked strictly per tenant (org_id) via monotonic chain_seq.
 """
 
+import contextvars
 import datetime
 import hashlib
 import json
@@ -17,7 +18,65 @@ from backend.database.models import AuditEntryModel
 
 _ws_broadcaster = None
 _audit_chain_lock = threading.RLock()
+_TRACE_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "cybershark_trace_id", default=None
+)
 GENESIS_HASH = "0" * 64
+
+_SENSITIVE_AUDIT_KEYS = frozenset({
+    "password",
+    "newpassword",
+    "currentpassword",
+    "secret",
+    "secret_token",
+    "secrettoken",
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "api_key",
+    "apikey",
+    "authorization",
+    "private_key",
+    "password_hash",
+    "mfa_secret",
+    "enrollment_token",
+})
+
+
+def set_current_trace_id(trace_id: Optional[str]):
+    return _TRACE_ID_CTX.set(trace_id)
+
+
+def reset_current_trace_id(token) -> None:
+    _TRACE_ID_CTX.reset(token)
+
+
+def get_current_trace_id() -> Optional[str]:
+    return _TRACE_ID_CTX.get()
+
+
+def _sanitize_audit_metadata(value: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            key_low = key_str.lower()
+            if (
+                key_low in _SENSITIVE_AUDIT_KEYS
+                or key_low.endswith("_secret")
+                or key_low.endswith("_password")
+                or key_low.endswith("_apikey")
+            ):
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = _sanitize_audit_metadata(v, depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_audit_metadata(item, depth + 1) for item in value[:100]]
+    return value
 
 
 def set_audit_ws_broadcaster(callback):
@@ -68,24 +127,28 @@ def log_audit_event(
     org_id: str = "ORG-CYBERSHARK",
 ) -> AuditEntryModel:
     now = datetime.datetime.now(datetime.timezone.utc)
-    now_iso = now.isoformat()
+    now_iso = now.isoformat().replace("+00:00", "Z")
     target_org = org_id or "ORG-CYBERSHARK"
     entry_id = f"AUD-{uuid.uuid4().hex[:10].upper()}"
-    user_meta = dict(metadata or {})
+    user_meta = _sanitize_audit_metadata(dict(metadata or {}))
+    trace_id = get_current_trace_id()
+    if trace_id and "traceId" not in user_meta:
+        user_meta["traceId"] = trace_id
 
     with _audit_chain_lock:
-        last_entry = (
-            db.query(AuditEntryModel)
+        last_row = (
+            db.query(AuditEntryModel.chain_seq, AuditEntryModel.hash_sha256)
             .filter(AuditEntryModel.org_id == target_org)
             .order_by(
+                AuditEntryModel.chain_seq.is_(None).asc(),
                 AuditEntryModel.chain_seq.desc(),
                 AuditEntryModel.timestamp.desc(),
                 AuditEntryModel.id.desc(),
             )
             .first()
         )
-        prev_hash = last_entry.hash_sha256 if last_entry else GENESIS_HASH
-        next_seq = ((last_entry.chain_seq or 0) + 1) if last_entry else 1
+        prev_hash = last_row[1] if last_row else GENESIS_HASH
+        next_seq = ((last_row[0] or 0) + 1) if last_row else 1
 
         canonical = _canonical_entry_json(
             entry_id=entry_id,
@@ -149,6 +212,7 @@ def verify_audit_chain(db: Session, org_id: str) -> Dict[str, Any]:
         db.query(AuditEntryModel)
         .filter(AuditEntryModel.org_id == org_id)
         .order_by(
+            AuditEntryModel.chain_seq.is_(None).desc(),
             AuditEntryModel.chain_seq.asc(),
             AuditEntryModel.timestamp.asc(),
             AuditEntryModel.id.asc(),

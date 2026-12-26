@@ -19,11 +19,18 @@ htmlcov/
 
 # Local databases & operational buffers
 *.db
+*.db-shm
+*.db-wal
 *.sqlite3
 cybershark.db
+test_cybershark.db*
 forwarder_buffer/
 data/*.db
 data/*.fwd_offset
+data/datasets/
+data/models/
+data/chat_attachments/
+data/evidence_vault/
 archives/
 backups/
 

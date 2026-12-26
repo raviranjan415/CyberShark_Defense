@@ -408,6 +408,29 @@ export const AISoarPage: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2">
+                {(action.approvalStatus === 'DISPATCH_FAILED' || (action as any).lifecycleState === 'FAILED') && hasPermission('SOAR_REQUEST_ACTION') && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    isLoading={busyMode === `retry-${action.id}`}
+                    onClick={async () => {
+                      setBusyMode(`retry-${action.id}`);
+                      setQueueError(null);
+                      try {
+                        await soarApi.retryAction(action.id);
+                        setQueueMessage(`Re-staged failed action ${action.id} for fresh approval.`);
+                        await fetchActions();
+                      } catch (err: any) {
+                        setQueueError(String(err?.response?.data?.detail || err?.message || 'Retry failed'));
+                      } finally {
+                        setBusyMode(null);
+                      }
+                    }}
+                    leftIcon={<RefreshCw className="w-3 h-3" />}
+                  >
+                    Retry
+                  </Button>
+                )}
                 {action.approvalStatus === 'EXECUTED' && hasPermission('SOAR_APPROVE_ACTION') && (
                   <Button
                     variant="secondary"

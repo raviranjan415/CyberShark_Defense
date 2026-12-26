@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -295,42 +296,42 @@ class BoolExprParser:
         return expr
 
     def parse_or(self, depth: int = 0) -> Dict[str, Any]:
-        if depth > MAX_NESTING_DEPTH:
+        if depth >= MAX_NESTING_DEPTH:
             raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
-        left = self.parse_and(depth + 1)
+        left = self.parse_and(depth)
         while self.peek() and self.peek().kind == "BOOL" and self.peek().value == "OR":
             self.consume()
-            right = self.parse_and(depth + 1)
+            right = self.parse_and(depth)
             left = {"node": "OR", "left": left, "right": right}
         return left
 
     def parse_and(self, depth: int = 0) -> Dict[str, Any]:
-        if depth > MAX_NESTING_DEPTH:
+        if depth >= MAX_NESTING_DEPTH:
             raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
-        left = self.parse_not(depth + 1)
+        left = self.parse_not(depth)
         while self.peek():
             tok = self.peek()
             if tok.kind == "BOOL" and tok.value == "AND":
                 self.consume()
-                right = self.parse_not(depth + 1)
+                right = self.parse_not(depth)
                 left = {"node": "AND", "left": left, "right": right}
             elif tok.kind in ("IDENT", "STRING", "NUMBER", "LPAREN") or (tok.kind == "BOOL" and tok.value == "NOT"):
-                right = self.parse_not(depth + 1)
+                right = self.parse_not(depth)
                 left = {"node": "AND", "left": left, "right": right}
             else:
                 break
         return left
 
     def parse_not(self, depth: int = 0) -> Dict[str, Any]:
-        if depth > MAX_NESTING_DEPTH:
+        if depth >= MAX_NESTING_DEPTH:
             raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
         if self.peek() and self.peek().kind == "BOOL" and self.peek().value == "NOT":
             self.consume()
             return {"node": "NOT", "child": self.parse_not(depth + 1)}
-        return self.parse_primary(depth + 1)
+        return self.parse_primary(depth)
 
     def parse_primary(self, depth: int = 0) -> Dict[str, Any]:
-        if depth > MAX_NESTING_DEPTH:
+        if depth >= MAX_NESTING_DEPTH:
             raise ValueError(f"Maximum query nesting depth ({MAX_NESTING_DEPTH}) exceeded")
         tok = self.peek()
         if not tok:
@@ -404,6 +405,16 @@ class BoolExprParser:
         return {"node": "TEXT", "value": term_tok.value}
 
 
+def _get_nested_value_exact(row: Dict[str, Any], parts: Tuple[str, ...]) -> Any:
+    cur: Any = row
+    for part in parts:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
 def _get_nested_value(row: Dict[str, Any], path: str) -> Any:
     cur: Any = row
     for part in path.split("."):
@@ -412,13 +423,23 @@ def _get_nested_value(row: Dict[str, Any], path: str) -> Any:
                 cur = cur[part]
             else:
                 low = part.lower()
-                match = next((v for k, v in cur.items() if k.lower() == low), None)
-                if match is None:
+                found = False
+                for k, v in cur.items():
+                    if k.lower() == low:
+                        cur = v
+                        found = True
+                        break
+                if not found:
                     return None
-                cur = match
         else:
             return None
     return cur
+
+
+_PRE_ALIASES: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
+    k: tuple((cand, tuple(cand.split("."))) if "." in cand else (cand, ()) for cand in cands)
+    for k, cands in FIELD_ALIASES.items()
+}
 
 
 def _level_to_severity(level: Any) -> Optional[str]:
@@ -435,44 +456,67 @@ def _level_to_severity(level: Any) -> Optional[str]:
     return "low"
 
 
+def _resolve_field_fast(row: Dict[str, Any], field: str, f_lower: str) -> Any:
+    # Fast exact O(1) dictionary lookups covering 99% of normalized and engine documents without .lower() scans
+    if "." in field:
+        v = row.get(field)
+        if v is not None:
+            return v
+        v = _get_nested_value_exact(row, tuple(field.split(".")))
+        if v is not None:
+            return v
+
+    if f_lower == "rule":
+        for cand, parts in _PRE_ALIASES["rule"]:
+            val = _get_nested_value_exact(row, parts) if parts else row.get(cand)
+            if val is not None and not isinstance(val, dict):
+                return val
+
+    v_direct = row.get(field)
+    if v_direct is not None and not (f_lower == "rule" and isinstance(v_direct, dict)):
+        return v_direct
+
+    if f_lower == "severity":
+        raw_sev = row.get("severity") or row.get("severity_raw")
+        if raw_sev:
+            return raw_sev
+        r_obj = row.get("rule")
+        lvl = r_obj.get("level") if isinstance(r_obj, dict) else row.get("rule_level")
+        if lvl is not None:
+            return _level_to_severity(lvl)
+        return None
+
+    for cand, parts in _PRE_ALIASES.get(f_lower, ()):
+        if parts:
+            if parts[0] in row:
+                val = _get_nested_value_exact(row, parts)
+                if val is not None and not (cand == "rule" and isinstance(val, dict)):
+                    return val
+        else:
+            val = row.get(cand)
+            if val is not None and not (cand == "rule" and isinstance(val, dict)):
+                return val
+    return None
+
+
 def _resolve_field(row: Dict[str, Any], field: str) -> Any:
     if not field or not isinstance(row, dict):
         return None
     f_lower = field.lower()
 
-    # Exact dotted nested lookup (e.g., agent.name, rule.mitre.id, syscheck.path)
+    fast = _resolve_field_fast(row, field, f_lower)
+    if fast is not None:
+        return fast
+
+    # Rare mixed-case / dynamically nested fallback (zero cost when fast path resolves or field missing on flat schema)
     if "." in field:
-        if field in row and row[field] is not None:
-            return row[field]
         nested = _get_nested_value(row, field)
         if nested is not None:
             return nested
 
-    # Special handling when querying unified alias `rule` against raw nested `rule` dict
-    if f_lower == "rule":
-        for cand in FIELD_ALIASES["rule"]:
-            val = _get_nested_value(row, cand) if "." in cand else row.get(cand)
-            if val is not None and not isinstance(val, dict):
-                return val
-
-    # Direct flat scalar match (avoid returning nested dict for shadowed key like `rule`)
-    if field in row and row[field] is not None and not (f_lower == "rule" and isinstance(row[field], dict)):
-        return row[field]
     for k, v in row.items():
         if k.lower() == f_lower and v is not None and not (f_lower == "rule" and isinstance(v, dict)):
             return v
-
-    # Bidirectional severity <-> rule.level mapping
-    if f_lower == "severity":
-        raw_sev = row.get("severity") or row.get("severity_raw")
-        if raw_sev is not None and raw_sev != "":
-            return raw_sev
-        lvl = _get_nested_value(row, "rule.level")
-        if lvl is None:
-            lvl = row.get("rule_level")
-        if lvl is not None:
-            return _level_to_severity(lvl)
-        return None
 
     if f_lower in ("rule.level", "rule_level"):
         lvl = _get_nested_value(row, "rule.level")
@@ -484,9 +528,12 @@ def _resolve_field(row: Dict[str, Any], field: str) -> Any:
         return SEVERITY_LEVEL_MIDPOINTS.get(sev_val)
 
     for candidate in FIELD_ALIASES.get(f_lower, ()):
-        val = _get_nested_value(row, candidate) if "." in candidate else row.get(candidate)
-        if val is not None and not (candidate == "rule" and isinstance(val, dict)):
-            return val
+        if "." in candidate:
+            first_low = candidate.split(".", 1)[0].lower()
+            if any(rk.lower() == first_low for rk in row):
+                val = _get_nested_value(row, candidate)
+                if val is not None and not (candidate == "rule" and isinstance(val, dict)):
+                    return val
     return None
 
 
@@ -855,51 +902,72 @@ def _parse_span_seconds(span: str) -> int:
 
 
 def _compute_facets(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute top-10 value facets and coverage % per discovered normalized field."""
+    """Compute top-10 value facets and coverage % per discovered normalized field in a fast single pass."""
     total = len(rows)
     if total == 0:
         return {}
-    facets: Dict[str, Any] = {}
-    for field in FACET_FIELDS:
-        counts: Counter = Counter()
-        present = 0
-        for r in rows:
-            val = _resolve_field(r, field)
+    counters: Dict[str, Counter] = {f: Counter() for f in FACET_FIELDS}
+    present_counts: Dict[str, int] = {f: 0 for f in FACET_FIELDS}
+    facet_specs = tuple((f, f.lower()) for f in FACET_FIELDS)
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        for f, fl in facet_specs:
+            val = _resolve_field_fast(r, f, fl)
             if val is not None and val != "" and val != []:
-                present += 1
+                present_counts[f] += 1
+                c = counters[f]
                 if isinstance(val, list):
                     for item in val:
-                        counts[str(item)] += 1
+                        c[str(item)] += 1
                 else:
-                    counts[str(val)] += 1
+                    c[str(val)] += 1
+    facets: Dict[str, Any] = {}
+    for f in FACET_FIELDS:
+        present = present_counts[f]
         if present > 0:
-            facets[field] = {
+            facets[f] = {
                 "coverage": round((present / total) * 100.0, 1),
                 "totalWithField": present,
-                "topValues": [{"value": k, "count": v, "percent": round((v / total) * 100.0, 1)} for k, v in counts.most_common(10)],
+                "topValues": [{"value": k, "count": v, "percent": round((v / total) * 100.0, 1)} for k, v in counters[f].most_common(10)],
             }
     return facets
 
 
 def _compute_histogram(rows: List[Dict[str, Any]], span_seconds: int = 3600) -> List[Dict[str, Any]]:
     buckets: Dict[str, Dict[str, int]] = defaultdict(lambda: {"count": 0, "critical": 0, "high": 0})
+    now_fallback_label: Optional[str] = None
+    is_hourly = span_seconds == 3600
     for r in rows:
         ts_raw = r.get("@timestamp") or r.get("timestamp")
-        try:
-            dt = datetime.datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            ep = dt.timestamp()
-        except Exception:
-            ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
-        bucket_ep = math.floor(ep / span_seconds) * span_seconds
-        label = datetime.datetime.fromtimestamp(bucket_ep, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
-        buckets[label]["count"] += 1
+        label: Optional[str] = None
+        if is_hourly and isinstance(ts_raw, str) and len(ts_raw) >= 16 and ts_raw[10] in ("T", " "):
+            if ts_raw.endswith("Z") or ts_raw.endswith("+00:00"):
+                label = f"{ts_raw[:10]} {ts_raw[11:13]}:00"
+        if label is None:
+            try:
+                dt = datetime.datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                ep = dt.timestamp()
+            except Exception:
+                if now_fallback_label is None:
+                    now_ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
+                    now_fallback_label = datetime.datetime.fromtimestamp(
+                        math.floor(now_ep / span_seconds) * span_seconds,
+                        tz=datetime.timezone.utc,
+                    ).strftime("%Y-%m-%d %H:%M")
+                label = now_fallback_label
+            if label is None:
+                bucket_ep = math.floor(ep / span_seconds) * span_seconds
+                label = datetime.datetime.fromtimestamp(bucket_ep, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+        b = buckets[label]
+        b["count"] += 1
         sev = str(r.get("severity") or "").lower()
         if sev == "critical":
-            buckets[label]["critical"] += 1
+            b["critical"] += 1
         elif sev == "high":
-            buckets[label]["high"] += 1
+            b["high"] += 1
     return [{"start": k, "timestamp": k, **v} for k, v in sorted(buckets.items())]
 
 
@@ -1003,6 +1071,8 @@ class CSQLEngine:
     """Formal CSQL v2.1 Compiler -> OpenSearch DSL + Multi-Stage Analytics Engine."""
 
     def __init__(self):
+        self._agg_cache: Dict[Tuple[Any, ...], Tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
+        self._agg_cache_lock = threading.Lock()
         self._lookup_tables: Dict[str, Dict[str, Dict[str, Any]]] = {
             "severity_priority": {
                 "critical": {"priority": "P1", "sla_minutes": 15},
@@ -1387,12 +1457,16 @@ class CSQLEngine:
             _check_limits()
             # Compute base filter hits (for accurate total count, facets & histogram before aggregations)
             if first_stage["command"] == "search":
-                filtered_base = []
-                for idx_r, r in enumerate(rows):
-                    if idx_r % 250 == 0:
-                        _check_limits()
-                    if eval_bool_ast(first_stage["expr"], r):
-                        filtered_base.append(r)
+                expr = first_stage.get("expr")
+                if isinstance(expr, dict) and expr.get("node") == "MATCH_ALL":
+                    filtered_base = rows
+                else:
+                    filtered_base = []
+                    for idx_r, r in enumerate(rows):
+                        if idx_r % 250 == 0:
+                            _check_limits()
+                        if eval_bool_ast(expr, r):
+                            filtered_base.append(r)
                 remaining_stages = ast["stages"][1:]
             else:
                 filtered_base = rows
@@ -1421,8 +1495,35 @@ class CSQLEngine:
             }
 
         base_total = len(filtered_base)
-        facets = _compute_facets(filtered_base)
-        histogram = _compute_histogram(filtered_base)
+        first_eid = filtered_base[0].get("id") if filtered_base else None
+        last_eid = filtered_base[-1].get("id") if filtered_base else None
+        expr_cache_key = json.dumps(first_stage.get("expr"), sort_keys=True) if first_stage.get("command") == "search" else first_stage.get("command")
+        cache_key = (
+            id(event_store),
+            org_id,
+            expr_cache_key,
+            base_total,
+            first_eid,
+            last_eid,
+            getattr(event_store, "mutation_seq", 0),
+        ) if not indexer_connected else None
+
+        cached_agg = None
+        if cache_key is not None:
+            with self._agg_cache_lock:
+                cached_agg = self._agg_cache.get(cache_key)
+
+        if cached_agg is not None:
+            facets, histogram = cached_agg
+        else:
+            facets = _compute_facets(filtered_base)
+            histogram = _compute_histogram(filtered_base)
+            if cache_key is not None:
+                with self._agg_cache_lock:
+                    if len(self._agg_cache) >= 128:
+                        self._agg_cache.clear()
+                    self._agg_cache[cache_key] = (facets, histogram)
+
         working = list(filtered_base)
         transformed_shape = False
 

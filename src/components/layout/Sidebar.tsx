@@ -2,6 +2,7 @@ import React from 'react';
 import { NavLink } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
 import { useUIStore } from '../../store/uiStore';
+import { Permission } from '../../types';
 import { cn } from '../../utils/cn';
 import {
   LayoutDashboard,
@@ -16,6 +17,7 @@ import {
   Share2,
   Search,
   Bot,
+  Sparkles,
   Zap,
   BookOpen,
   Cog,
@@ -37,7 +39,8 @@ interface NavItemConfig {
   label: string;
   to: string;
   icon: React.ComponentType<{ className?: string }>;
-  permission?: string;
+  permission?: Permission;
+  anyPermissions?: Permission[];
   badge?: string | number;
 }
 
@@ -48,7 +51,7 @@ interface NavSection {
 
 export const Sidebar: React.FC = () => {
   const { user, hasPermission } = useAuthStore();
-  const { sidebarCollapsed, toggleSidebar } = useUIStore();
+  const { sidebarCollapsed, toggleSidebar, mobileMenuOpen, setMobileMenuOpen } = useUIStore();
 
   const navSections: NavSection[] = [
     {
@@ -56,10 +59,11 @@ export const Sidebar: React.FC = () => {
       items: [
         { label: 'Security Posture', to: '/posture', icon: LayoutDashboard, permission: 'VIEW_ALERTS' },
         { label: 'AI Triage', to: '/triage', icon: Bot, permission: 'BASIC_AI_QUERY' },
+        { label: 'AI Investigation', to: '/ai-analyst', icon: Sparkles, permission: 'BASIC_AI_QUERY' },
         { label: 'Search & Reporting', to: '/search', icon: Search, permission: 'SEARCH' },
         { label: 'Investigations', to: '/investigations', icon: Share2, permission: 'INVESTIGATE_INCIDENTS' },
         { label: 'SOC Chat & Sharing', to: '/soc-chat', icon: MessageSquare },
-        { label: 'Incidents', to: '/incidents', icon: Flame, permission: 'INVESTIGATE_INCIDENTS' },
+        { label: 'Incidents', to: '/incidents', icon: Flame, anyPermissions: ['INVESTIGATE_INCIDENTS', 'CREATE_INCIDENTS'] },
         { label: 'Threat Hunting', to: '/threat-hunting', icon: Compass, permission: 'THREAT_HUNTING' },
       ],
     },
@@ -68,8 +72,8 @@ export const Sidebar: React.FC = () => {
       items: [
         { label: 'Security Intelligence', to: '/threat-intelligence', icon: Globe2, permission: 'THREAT_HUNTING' },
         { label: 'Detection Engineering', to: '/detection-engineering', icon: ShieldAlert, permission: 'VIEW_ALERTS' },
-        { label: 'Assets & Vulnerabilities', to: '/assets-vulnerabilities', icon: Server },
-        { label: 'Evidence Intelligence', to: '/evidence', icon: FileCheck2, permission: 'VIEW_LOGS' },
+        { label: 'Assets & Vulnerabilities', to: '/assets-vulnerabilities', icon: Server, permission: 'VIEW_ALERTS' },
+        { label: 'Evidence Intelligence', to: '/evidence', icon: FileCheck2, anyPermissions: ['VIEW_PROVENANCE', 'INVESTIGATE_INCIDENTS'] },
       ],
     },
     {
@@ -82,7 +86,7 @@ export const Sidebar: React.FC = () => {
     {
       title: 'AUTOMATION & ADMIN',
       items: [
-        { label: 'Automation and SOAR', to: '/soar', icon: Zap, permission: 'SOAR_EXECUTE_ACTION' },
+        { label: 'Automation and SOAR', to: '/soar', icon: Zap, anyPermissions: ['SOAR_EXECUTE_ACTION', 'EXECUTE_PLAYBOOKS'] },
         { label: 'Reports', to: '/reports', icon: FileText, permission: 'GENERATE_REPORTS' },
         { label: 'Audit Trail', to: '/audit', icon: ScrollText, permission: 'VIEW_AUDIT' },
         { label: 'Administration', to: '/admin', icon: Users, permission: 'MANAGE_USERS' },
@@ -93,12 +97,26 @@ export const Sidebar: React.FC = () => {
   ];
 
   return (
-    <aside
-      className={cn(
-        'bg-[#080d17] border-r border-[#182235] flex flex-col transition-all duration-200 z-30 select-none sticky top-0 h-screen',
-        sidebarCollapsed ? 'w-16' : 'w-60'
+    <>
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 md:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
       )}
-    >
+      <aside
+        onClick={(e) => {
+          if (mobileMenuOpen && (e.target as HTMLElement).closest('a')) {
+            setMobileMenuOpen(false);
+          }
+        }}
+        className={cn(
+          'bg-[#080d17] border-r border-[#182235] flex-col transition-all duration-200 select-none',
+          mobileMenuOpen
+            ? 'fixed inset-y-0 left-0 z-50 flex w-60 shadow-2xl h-screen'
+            : cn('hidden md:flex z-30 sticky top-0 h-screen', sidebarCollapsed ? 'w-16' : 'w-60')
+        )}
+      >
       {/* Brand Header */}
       <div className="h-14 border-b border-[#182235] flex items-center justify-between px-3.5 bg-[#060a12]">
         <div className="flex items-center gap-2.5 overflow-hidden">
@@ -146,8 +164,11 @@ export const Sidebar: React.FC = () => {
           const visibleItems = sec.items.filter((item) => {
             if (item.to === '/triage' && !hasPermission('VIEW_ALERTS')) return false;
             if (item.to === '/search' && !hasPermission('VIEW_EVENTS')) return false;
+            if (item.anyPermissions && item.anyPermissions.length > 0) {
+              return item.anyPermissions.some((p) => hasPermission(p));
+            }
             if (!item.permission) return true;
-            return hasPermission(item.permission as never);
+            return hasPermission(item.permission);
           });
 
           if (visibleItems.length === 0) return null;
@@ -228,6 +249,7 @@ export const Sidebar: React.FC = () => {
           </div>
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   );
 };

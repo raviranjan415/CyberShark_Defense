@@ -65,6 +65,7 @@ class FeedbackSubmitRequest(BaseModel):
     incidentId: Optional[str] = None
     feedbackType: str
     comment: Optional[str] = ""
+    notes: Optional[str] = None
 
 
 @router.get("/detections")
@@ -178,6 +179,23 @@ def update_detection_rule(
     if req.ruleConfig is not None:
         rule.rule_config_json = json.dumps(req.ruleConfig)
 
+    # Bump semantic patch version & record change history (B08)
+    parts = (rule.version or "1.0.0").split(".")
+    try:
+        rule.version = f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}" if len(parts) == 3 else f"{rule.version or '1.0'}.1"
+    except Exception:
+        rule.version = f"{rule.version or '1.0.0'}.1"
+    try:
+        hist = json.loads(rule.approval_history or "[]")
+    except Exception:
+        hist = []
+    hist.append({
+        "version": rule.version,
+        "updatedBy": current_user.name or current_user.email,
+        "at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+    })
+    rule.approval_history = json.dumps(hist[-25:])
+
     db.commit()
     db.refresh(rule)
     log_audit_event(
@@ -188,7 +206,7 @@ def update_detection_rule(
         entity_type="DETECTION_RULE",
         entity_id=rule_id,
         org_id=tenant_id,
-        metadata={"status": rule.status, "severity": rule.severity},
+        metadata={"status": rule.status, "severity": rule.severity, "version": rule.version},
     )
     return rule.to_dict()
 
@@ -220,9 +238,32 @@ def toggle_detection_rule(
     return rule.to_dict()
 
 
+def _legacy_expr_to_csql(logic: str) -> str:
+    import re as _re
+    s = (logic or "search *").strip()
+    s = _re.sub(r"\b([A-Za-z0-9_.]+)\s+contains\s+'([^']*)'", r'\1="*\2*"', s, flags=_re.I)
+    s = _re.sub(r'\b([A-Za-z0-9_.]+)\s+contains\s+"([^"]*)"', r'\1="*\2*"', s, flags=_re.I)
+    s = s.replace(" == ", "=").replace("==", "=")
+    s = _re.sub(r"\band\b", "AND", s, flags=_re.I)
+    s = _re.sub(r"\bor\b", "OR", s, flags=_re.I)
+    s = _re.sub(r"\bnot\b", "NOT", s, flags=_re.I)
+    return s
+
+
 def _run_dry_run_query(logic: str, rule_type: str, tenant_id: str, time_range: str, allowlist: List[Any]) -> Dict[str, Any]:
     r_type = (rule_type or "CSQL").upper()
-    query_str = 'search exists(watchlist_hits)' if r_type == "WATCHLIST" else (logic or "search *")
+    raw_logic = logic or ""
+    if r_type == "SIGMA":
+        if "detection:" in raw_logic or "title:" in raw_logic:
+            from backend.engine.sigma_compiler import validate_and_compile_sigma
+            sig = validate_and_compile_sigma(raw_logic)
+            if not sig.get("valid"):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=sig.get("error", "Invalid Sigma rule YAML"))
+            query_str = sig["compiledCsql"]
+        else:
+            query_str = _legacy_expr_to_csql(raw_logic)
+    else:
+        query_str = 'search exists(watchlist_hits)' if r_type == "WATCHLIST" else (raw_logic or "search *")
     res = csql_engine.execute(query_str, org_id=tenant_id, time_range=time_range)
     if not res.get("success"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("error", "Invalid rule logic"))
@@ -282,6 +323,61 @@ def test_detection_rule(
     }
 
 
+class SigmaImportRequest(BaseModel):
+    yamlContent: str
+    autoActivate: bool = False  # Unvalidated external content MUST remain DISABLED unless validated & explicitly approved
+
+
+@router.post("/detection-engine/sigma/import")
+def import_sigma_rule(
+    req: SigmaImportRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Parse & validate Sigma YAML; quarantined as DISABLED unless validated AND caller holds APPROVE_RULES."""
+    from backend.engine.sigma_compiler import validate_and_compile_sigma
+    compiled = validate_and_compile_sigma(req.yamlContent)
+    if not compiled.get("valid"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=compiled.get("error", "Invalid Sigma rule"))
+    from backend.api.deps import effective_permissions
+    can_approve = "APPROVE_RULES" in effective_permissions(current_user)
+    desired_status = "ENABLED" if (req.autoActivate and can_approve) else "DISABLED"
+    rid = f"SIG-{uuid.uuid4().hex[:6].upper()}"
+    rule = DetectionRuleModel(
+        id=rid,
+        org_id=tenant_id,
+        name=compiled["title"][:256],
+        description=compiled["description"],
+        author=current_user.name or current_user.email,
+        severity=compiled["severity"],
+        rule_type="SIGMA",
+        logic=req.yamlContent,
+        technique_id=compiled["techniqueId"],
+        mitre_tactics=json.dumps(compiled["mitreTactics"]),
+        mitre_techniques=json.dumps(compiled["mitreTechniques"]),
+        rule_config_json=json.dumps({"compiledCsql": compiled["compiledCsql"], "validationState": "VALIDATED", "logsource": compiled["logsource"]}),
+        status=desired_status,
+        version="1.0.0",
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="SIGMA_RULE_IMPORTED",
+        entity_type="DETECTION_RULE",
+        entity_id=rid,
+        org_id=tenant_id,
+        metadata={"title": rule.name, "status": desired_status, "compiledCsql": compiled["compiledCsql"]},
+    )
+    out = rule.to_dict()
+    out["compiledCsql"] = compiled["compiledCsql"]
+    return out
+
+
 @router.post("/detection-engine/evaluate-scheduled")
 def run_scheduled_detections(
     current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
@@ -298,9 +394,15 @@ def submit_detection_feedback(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     fb_id = f"FB-{uuid.uuid4().hex[:6].upper()}"
+    rule = None
+    if req.ruleId:
+        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == req.ruleId, DetectionRuleModel.org_id == tenant_id).first()
+    fb_text = (req.comment if req.comment is not None and req.comment != "" else (req.notes or "")).strip()
     proposal = {
-        "suggestedFilter": "exclude benign administrative account",
-        "reasoning": f"Analyst {current_user.name} submitted {req.feedbackType} disposition.",
+        "suggestedFilter": f"review allowlist/threshold for rule {req.ruleId or 'general'}",
+        "targetRuleId": req.ruleId,
+        "allowlistCandidate": fb_text if req.feedbackType == "FALSE_POSITIVE" else "",
+        "reasoning": f"Analyst {current_user.name} submitted {req.feedbackType} disposition: {fb_text or 'manual review'}.",
     }
     fb = ModelFeedbackModel(
         id=fb_id,
@@ -311,21 +413,29 @@ def submit_detection_feedback(
         analyst_id=current_user.id,
         proposal_json=json.dumps(proposal),
         status="PENDING_REVIEW",
-        backtest_metrics_json=json.dumps({"recorded": True}),
+        backtest_metrics_json=json.dumps({"recorded": True, "backtestCompleted": False}),
     )
     db.add(fb)
-    if req.ruleId:
-        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == req.ruleId, DetectionRuleModel.org_id == tenant_id).first()
-        if rule:
-            if req.feedbackType == "TRUE_POSITIVE":
-                rule.true_positives = (rule.true_positives or 0) + 1
-            elif req.feedbackType == "FALSE_POSITIVE":
-                rule.false_positives = (rule.false_positives or 0) + 1
-            total = (rule.true_positives or 0) + (rule.false_positives or 0)
-            if total > 0:
-                rule.precision_score = round((rule.true_positives / total) * 100, 1)
+    if rule:
+        if req.feedbackType == "TRUE_POSITIVE":
+            rule.true_positives = (rule.true_positives or 0) + 1
+        elif req.feedbackType == "FALSE_POSITIVE":
+            rule.false_positives = (rule.false_positives or 0) + 1
+        total = (rule.true_positives or 0) + (rule.false_positives or 0)
+        if total > 0:
+            rule.precision_score = round((rule.true_positives / total) * 100, 1)
     db.commit()
     db.refresh(fb)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_FEEDBACK_SUBMITTED",
+        entity_type="MODEL_FEEDBACK",
+        entity_id=fb_id,
+        org_id=tenant_id,
+        metadata={"ruleId": req.ruleId, "feedbackType": req.feedbackType},
+    )
     return fb.to_dict()
 
 
@@ -342,6 +452,7 @@ def get_self_learning_proposals(
 def run_proposal_backtest(
     proposal_id: str,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     proposal = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.id == proposal_id).first()
@@ -349,9 +460,42 @@ def run_proposal_backtest(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal not found")
     verify_tenant_access(proposal.org_id, tenant_id)
     events, total_ev = event_store.query_events(org_id=tenant_id, limit=5000)
-    metrics = {"historicalEventsEvaluated": total_ev, "status": "BACKTEST_COMPLETED"}
+    prop_data = json.loads(proposal.proposal_json or "{}")
+    candidate = str(prop_data.get("allowlistCandidate") or "").strip().lower()
+    rule_id = proposal.rule_id
+    rule_obj = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == rule_id, DetectionRuleModel.org_id == tenant_id).first() if rule_id else None
+    all_alerts = db.query(AlertModel).filter(AlertModel.org_id == tenant_id).order_by(AlertModel.timestamp.desc()).limit(1000).all()
+    if rule_obj:
+        rname_l = (rule_obj.name or "").lower()
+        rule_alerts = [a for a in all_alerts if rname_l in (a.title or "").lower() or rname_l in (a.description or "").lower()]
+    else:
+        rule_alerts = all_alerts
+    suppressed = sum(
+        1 for a in rule_alerts
+        if candidate and candidate in f"{a.title or ''} {a.description or ''} {a.asset_hostname or ''} {a.source or ''}".lower()
+    )
+    fp_red = f"{round((suppressed / max(len(rule_alerts), 1)) * 100, 1)}%" if rule_alerts else "0.0%"
+    metrics = {
+        "historicalEventsEvaluated": total_ev,
+        "historicalEventsTested": len(events),
+        "baselineAlerts": len(rule_alerts),
+        "matchedSuppressed": suppressed,
+        "falsePositiveReduction": fp_red,
+        "backtestCompleted": True,
+        "status": "BACKTEST_COMPLETED",
+    }
     proposal.backtest_metrics_json = json.dumps(metrics)
     db.commit()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_PROPOSAL_BACKTESTED",
+        entity_type="MODEL_FEEDBACK",
+        entity_id=proposal_id,
+        org_id=tenant_id,
+        metadata=metrics,
+    )
     return metrics
 
 
@@ -359,15 +503,70 @@ def run_proposal_backtest(
 def apply_proposal(
     proposal_id: str,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("APPROVE_RULES")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     proposal = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.id == proposal_id).first()
     if not proposal:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal not found")
     verify_tenant_access(proposal.org_id, tenant_id)
+    bt = json.loads(proposal.backtest_metrics_json or "{}")
+    if bt.get("status") != "BACKTEST_COMPLETED":
+        raise HTTPException(status_code=400, detail="Run backtest evaluation before approving & deploying proposal.")
+    prop_data = json.loads(proposal.proposal_json or "{}")
+    if proposal.rule_id and prop_data.get("allowlistCandidate"):
+        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == proposal.rule_id, DetectionRuleModel.org_id == tenant_id).first()
+        if rule:
+            allow = json.loads(rule.allowlist_json or "[]")
+            prop_data["previousAllowlist"] = list(allow)
+            if prop_data["allowlistCandidate"] not in allow:
+                allow.append(prop_data["allowlistCandidate"])
+                rule.allowlist_json = json.dumps(allow)
+            proposal.proposal_json = json.dumps(prop_data)
     proposal.status = "APPLIED"
     db.commit()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_PROPOSAL_APPLIED",
+        entity_type="MODEL_FEEDBACK",
+        entity_id=proposal_id,
+        org_id=tenant_id,
+        metadata={"ruleId": proposal.rule_id},
+    )
     return {"success": True, "status": "APPLIED"}
+
+
+@router.post("/detection-engine/proposals/{proposal_id}/rollback", dependencies=[Depends(require_permission("APPROVE_RULES"))])
+def rollback_proposal(
+    proposal_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("APPROVE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    proposal = db.query(ModelFeedbackModel).filter(ModelFeedbackModel.id == proposal_id).first()
+    if not proposal:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal not found")
+    verify_tenant_access(proposal.org_id, tenant_id)
+    prop_data = json.loads(proposal.proposal_json or "{}")
+    if proposal.rule_id and "previousAllowlist" in prop_data:
+        rule = db.query(DetectionRuleModel).filter(DetectionRuleModel.id == proposal.rule_id, DetectionRuleModel.org_id == tenant_id).first()
+        if rule:
+            rule.allowlist_json = json.dumps(prop_data["previousAllowlist"])
+    proposal.status = "ROLLED_BACK"
+    db.commit()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="DETECTION_PROPOSAL_ROLLED_BACK",
+        entity_type="MODEL_FEEDBACK",
+        entity_id=proposal_id,
+        org_id=tenant_id,
+        metadata={"ruleId": proposal.rule_id},
+    )
+    return {"success": True, "status": "ROLLED_BACK"}
 
 
 @router.get("/detection-engine/entity-risk")

@@ -234,4 +234,142 @@ class EscalationEngine:
             "acknowledgedAt": now.isoformat(),
         }
 
+    @staticmethod
+    def return_escalation(
+        db: Session,
+        escalation_id: str,
+        org_id: str,
+        actor_id: str,
+        actor_role: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Return an escalated incident back to the previous tier/sender with explicit reason and audit."""
+        if not reason or len(reason.strip()) < 4:
+            raise ValueError("Return reason must be at least 4 characters.")
+        record = db.query(EscalationRecordModel).filter(
+            EscalationRecordModel.id == escalation_id,
+            EscalationRecordModel.org_id == org_id,
+        ).first()
+        if not record:
+            raise ValueError(f"Escalation record {escalation_id} not found.")
+        incident = db.query(IncidentModel).filter(
+            IncidentModel.id == record.incident_id,
+            IncidentModel.org_id == org_id,
+        ).first()
+        if not incident:
+            raise ValueError(f"Incident {record.incident_id} not found.")
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        record.status = "RETURNED"
+        incident.assigned_analyst = record.from_analyst_id
+        incident.escalation_level = record.from_role.replace("_ANALYST", "")
+
+        history = json.loads(getattr(incident, "escalation_history_json", "[]") or "[]")
+        history.append({
+            "escalationId": record.id,
+            "action": "RETURNED_WITH_REASON",
+            "returnedBy": f"{actor_id} ({actor_role})",
+            "returnedTo": f"{record.from_analyst_id} ({record.from_role})",
+            "reason": reason.strip(),
+            "timestamp": now.isoformat(),
+        })
+        incident.escalation_history_json = json.dumps(history)
+        tl = json.loads(incident.timeline or "[]")
+        tl.append({
+            "timestamp": now.isoformat(),
+            "event": f"Escalation returned to {record.from_analyst_id} ({record.from_role})",
+            "actor": actor_id,
+            "notes": reason.strip(),
+        })
+        incident.timeline = json.dumps(tl)
+
+        db.add(NotificationModel(
+            id=f"NTF-{uuid.uuid4().hex[:10].upper()}",
+            org_id=org_id,
+            recipient_id=record.from_analyst_id,
+            recipient_role=record.from_role,
+            event_type="ESCALATION_RETURNED",
+            entity_type="ESCALATION",
+            entity_id=record.id,
+            priority="HIGH",
+            message=f"Incident {incident.id} returned by {actor_id}: {reason.strip()}",
+            deep_link=f"/incidents/{incident.id}",
+            delivery_status="PERSISTED",
+            delivered_at=now,
+        ))
+        db.commit()
+        log_audit_event(
+            db,
+            actor=actor_id,
+            actor_role=actor_role,
+            action="INCIDENT_ESCALATION_RETURNED",
+            entity_type="INCIDENT",
+            entity_id=incident.id,
+            status="SUCCESS",
+            org_id=org_id,
+            metadata={"escalationId": record.id, "returnedTo": record.from_analyst_id, "reason": reason.strip()},
+        )
+        return {
+            "escalationId": record.id,
+            "incidentId": incident.id,
+            "status": "RETURNED",
+            "returnedTo": record.from_analyst_id,
+            "returnedToRole": record.from_role,
+            "reason": reason.strip(),
+            "returnedAt": now.isoformat(),
+        }
+
+    @staticmethod
+    def send_sla_reminder(
+        db: Session,
+        escalation_id: str,
+        org_id: str,
+        actor_id: str,
+        actor_role: str,
+    ) -> Dict[str, Any]:
+        """Dispatch an auditable SLA reminder notification for a pending escalation or nearing SLA incident."""
+        record = db.query(EscalationRecordModel).filter(
+            EscalationRecordModel.id == escalation_id,
+            EscalationRecordModel.org_id == org_id,
+        ).first()
+        if not record:
+            raise ValueError(f"Escalation record {escalation_id} not found.")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        created = record.created_at.replace(tzinfo=datetime.timezone.utc) if record.created_at and record.created_at.tzinfo is None else record.created_at
+        age_minutes = round(((now - created).total_seconds() / 60.0), 1) if created else 0.0
+        recipient = record.to_analyst_id or record.to_role
+        db.add(NotificationModel(
+            id=f"NTF-{uuid.uuid4().hex[:10].upper()}",
+            org_id=org_id,
+            recipient_id=recipient,
+            recipient_role=record.to_role,
+            event_type="ESCALATION_SLA_REMINDER",
+            entity_type="ESCALATION",
+            entity_id=record.id,
+            priority="HIGH",
+            message=f"SLA Reminder: Escalation {record.id} for incident {record.incident_id} pending {age_minutes}m",
+            deep_link=f"/incidents/{record.incident_id}",
+            delivery_status="PERSISTED",
+            delivered_at=now,
+        ))
+        db.commit()
+        log_audit_event(
+            db,
+            actor=actor_id,
+            actor_role=actor_role,
+            action="ESCALATION_SLA_REMINDER_SENT",
+            entity_type="INCIDENT",
+            entity_id=record.incident_id,
+            status="SUCCESS",
+            org_id=org_id,
+            metadata={"escalationId": record.id, "ageMinutes": age_minutes, "targetRole": record.to_role},
+        )
+        return {
+            "escalationId": record.id,
+            "incidentId": record.incident_id,
+            "recipient": recipient,
+            "ageMinutes": age_minutes,
+            "reminderSentAt": now.isoformat(),
+        }
+
 escalation_engine = EscalationEngine()

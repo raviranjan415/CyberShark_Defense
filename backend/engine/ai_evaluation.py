@@ -9,6 +9,7 @@ and exact confusion-matrix rates (N/A when denominator is zero).
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
@@ -16,7 +17,9 @@ from sqlalchemy.orm import Session
 from backend.database.models import (
     AIUsageMetricModel,
     AlertModel,
+    EvaluationDatasetModel,
     EvaluationSampleModel,
+    ModelPromotionModel,
     TriageReviewModel,
 )
 
@@ -54,6 +57,8 @@ def compute_confusion_metrics(counts: Dict[str, int]) -> Dict[str, Any]:
     else:
         f1 = "N/A"
     accuracy = _safe_rate(tp + tn, tp + tn + fp + fn)
+    total_all = tp + fp + tn + fn + insuff + review
+    abstention_rate = _safe_rate(insuff + review, total_all)
 
     return {
         "counts": {
@@ -71,6 +76,7 @@ def compute_confusion_metrics(counts: Dict[str, int]) -> Dict[str, Any]:
         "falseNegativeRate": fnr,
         "f1Score": f1,
         "accuracy": accuracy,
+        "abstentionRate": abstention_rate,
     }
 
 
@@ -249,6 +255,7 @@ def compute_ai_performance_dashboard(
         "falseNegativeRate": metrics["falseNegativeRate"],
         "f1Score": metrics["f1Score"],
         "accuracy": metrics["accuracy"],
+        "abstentionRate": metrics["abstentionRate"],
         "analystInvestigationTimeSeconds": avg_analyst_sec,
         "aiAssistedInvestigationTimeSeconds": avg_ai_sec,
         "estimatedTimeSavedSeconds": saved_sec,
@@ -268,3 +275,125 @@ def compute_ai_performance_dashboard(
         },
         "note": "Model agreement is advisory telemetry only and is never treated as ground truth.",
     }
+
+
+def create_versioned_dataset(
+    db: Session,
+    org_id: str,
+    *,
+    name: str,
+    version: str,
+    dataset_split: str,
+    created_by: str,
+) -> Dict[str, Any]:
+    import hashlib, json as _json
+    split_val = (dataset_split or "holdout").strip().lower()
+    if split_val not in ("tuning", "holdout", "all"):
+        raise ValueError("dataset_split must be 'tuning', 'holdout', or 'all'")
+    q = db.query(EvaluationSampleModel).filter(EvaluationSampleModel.org_id == org_id)
+    if split_val != "all":
+        q = q.filter(EvaluationSampleModel.dataset_split == split_val)
+    rows = q.order_by(EvaluationSampleModel.id.asc()).all()
+    sample_ids = [r.id for r in rows]
+    manifest = hashlib.sha256(_json.dumps({"orgId": org_id, "split": split_val, "sampleIds": sample_ids}, sort_keys=True).encode()).hexdigest()
+    ds = EvaluationDatasetModel(
+        org_id=org_id,
+        name=name.strip(),
+        version=version.strip() or "1.0.0",
+        dataset_split=split_val,
+        sample_count=len(sample_ids),
+        sha256_manifest=manifest,
+        sample_ids_json=_json.dumps(sample_ids),
+        created_by=created_by,
+    )
+    db.add(ds)
+    db.commit()
+    db.refresh(ds)
+    return ds.to_dict()
+
+
+def evaluate_candidate_vs_baseline(
+    db: Session,
+    org_id: str,
+    *,
+    candidate_version: str,
+    baseline_version: str,
+    dataset_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    import json as _json
+    samples_q = db.query(EvaluationSampleModel).filter(EvaluationSampleModel.org_id == org_id)
+    if dataset_id:
+        ds = db.query(EvaluationDatasetModel).filter(EvaluationDatasetModel.id == dataset_id, EvaluationDatasetModel.org_id == org_id).first()
+        if not ds:
+            raise ValueError("Evaluation dataset not found in organization")
+        allowed_ids = set(_json.loads(ds.sample_ids_json or "[]"))
+        all_rows = [r for r in samples_q.all() if r.id in allowed_ids]
+    else:
+        all_rows = samples_q.all()
+
+    def _counts_for(ver: str) -> Dict[str, Any]:
+        subset = [r for r in all_rows if (r.model_version or "2.0.0") == ver]
+        c = {k: 0 for k in CANONICAL_EVAL_CATEGORIES}
+        for r in subset:
+            c[r.evaluation_category] = c.get(r.evaluation_category, 0) + 1
+        m = compute_confusion_metrics(c)
+        m["sampleCount"] = len(subset)
+        return m
+
+    cand = _counts_for(candidate_version)
+    base = _counts_for(baseline_version)
+    cand_f1 = cand["f1Score"] if isinstance(cand["f1Score"], float) else 0.0
+    base_f1 = base["f1Score"] if isinstance(base["f1Score"], float) else 0.0
+    eligible = cand["sampleCount"] > 0 and cand_f1 >= base_f1
+    promo = ModelPromotionModel(
+        org_id=org_id,
+        candidate_version=candidate_version,
+        baseline_version=baseline_version,
+        dataset_id=dataset_id,
+        status="PENDING_APPROVAL" if eligible else "CANDIDATE_EVALUATED",
+        candidate_metrics_json=_json.dumps(cand),
+        baseline_metrics_json=_json.dumps(base),
+        decision_note=(
+            "Candidate met or exceeded baseline on held-out/org evaluation dataset; awaiting human approval."
+            if eligible
+            else "Candidate kept disabled: insufficient labelled samples or F1 did not improve baseline."
+        ),
+    )
+    db.add(promo)
+    db.commit()
+    db.refresh(promo)
+    return promo.to_dict()
+
+
+def transition_model_promotion(
+    db: Session,
+    org_id: str,
+    promotion_id: str,
+    *,
+    action: str,
+    actor: str,
+    note: str = "",
+) -> Optional[Dict[str, Any]]:
+    promo = db.query(ModelPromotionModel).filter(ModelPromotionModel.id == promotion_id, ModelPromotionModel.org_id == org_id).first()
+    if not promo:
+        return None
+    act = (action or "").strip().lower()
+    if act == "approve":
+        cand_m = json.loads(promo.candidate_metrics_json or "{}")
+        if int(cand_m.get("sampleCount") or 0) <= 0:
+            raise ValueError("Cannot promote candidate without evaluated samples on this tenant dataset.")
+        promo.status = "APPROVED_PROMOTED"
+        promo.approved_by = actor
+    elif act == "rollback":
+        promo.status = "ROLLED_BACK"
+        promo.approved_by = actor
+    elif act == "reject":
+        promo.status = "REJECTED"
+        promo.approved_by = actor
+    else:
+        raise ValueError("Unsupported promotion transition")
+    if note:
+        promo.decision_note = note.strip()
+    db.commit()
+    db.refresh(promo)
+    return promo.to_dict()

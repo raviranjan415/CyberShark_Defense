@@ -1,0 +1,127 @@
+{
+  "tiers": [
+    {
+      "concurrentAnalysts": 1,
+      "totalRequests": 4,
+      "durationSeconds": 0.066,
+      "throughputRps": 60.52,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 13.36,
+      "p95Ms": 17.74,
+      "p99Ms": 17.74,
+      "serverRssMb": 138.57,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 5,
+      "totalRequests": 20,
+      "durationSeconds": 0.145,
+      "throughputRps": 138.41,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 28.94,
+      "p95Ms": 49.38,
+      "p99Ms": 49.38,
+      "serverRssMb": 141.25,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 10,
+      "totalRequests": 40,
+      "durationSeconds": 0.293,
+      "throughputRps": 136.69,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 62.03,
+      "p95Ms": 107.2,
+      "p99Ms": 112.72,
+      "serverRssMb": 145.11,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 25,
+      "totalRequests": 100,
+      "durationSeconds": 0.795,
+      "throughputRps": 125.76,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 180.02,
+      "p95Ms": 248.53,
+      "p99Ms": 346.19,
+      "serverRssMb": 153.39,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 50,
+      "totalRequests": 200,
+      "durationSeconds": 1.964,
+      "throughputRps": 101.83,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 410.07,
+      "p95Ms": 766.51,
+      "p99Ms": 1100.54,
+      "serverRssMb": 168.65,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 100,
+      "totalRequests": 400,
+      "durationSeconds": 3.266,
+      "throughputRps": 122.47,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 581.91,
+      "p95Ms": 1571.81,
+      "p99Ms": 1974.01,
+      "serverRssMb": 184.97,
+      "perEndpointN250": null
+    },
+    {
+      "concurrentAnalysts": 250,
+      "totalRequests": 1000,
+      "durationSeconds": 3.881,
+      "throughputRps": 257.68,
+      "errorCount": 0,
+      "errorRatePct": 0.0,
+      "p50Ms": 306.2,
+      "p95Ms": 1475.47,
+      "p99Ms": 2462.9,
+      "serverRssMb": 207.1,
+      "perEndpointN250": {
+        "/ai/triage": {
+          "p50Ms": 312.79,
+          "p95Ms": 1552.87,
+          "maxMs": 2647.35
+        },
+        "/audit?limit=20": {
+          "p50Ms": 335.2,
+          "p95Ms": 1478.89,
+          "maxMs": 2617.36
+        },
+        "/events?limit=25": {
+          "p50Ms": 242.13,
+          "p95Ms": 1342.14,
+          "maxMs": 2467.61
+        },
+        "/incidents": {
+          "p50Ms": 306.89,
+          "p95Ms": 1472.55,
+          "maxMs": 2577.56
+        },
+        "/reports/compliance": {
+          "p50Ms": 288.63,
+          "p95Ms": 1448.01,
+          "maxMs": 2580.64
+        },
+        "/search/query": {
+          "p50Ms": 395.91,
+          "p95Ms": 1572.7,
+          "maxMs": 2810.15
+        }
+      }
+    }
+  ],
+  "measuredAt": "2026-12-26T14:11:08.226082+00:00"
+}

@@ -91,7 +91,15 @@ class EvidenceBeforeActionRequest(BaseModel):
 @router.get("/soar/actions")
 def get_action_requests(
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    current_user: UserModel = Depends(
+        require_any_permission(
+            "SOAR_EXECUTE_ACTION",
+            "SOAR_APPROVE_ACTION",
+            "SOAR_REQUEST_ACTION",
+            "EXECUTE_PLAYBOOKS",
+            "MANAGE_POLICIES",
+        )
+    ),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     actions = db.query(SOARActionModel).filter(SOARActionModel.org_id == tenant_id).all()
@@ -360,12 +368,32 @@ def execute_evidence_before_action(
 
 
 @router.get("/soar/playbooks")
-def get_playbooks(current_user: UserModel = Depends(get_current_user)):
+def get_playbooks(
+    current_user: UserModel = Depends(
+        require_any_permission(
+            "SOAR_EXECUTE_ACTION",
+            "SOAR_APPROVE_ACTION",
+            "SOAR_REQUEST_ACTION",
+            "EXECUTE_PLAYBOOKS",
+            "MANAGE_POLICIES",
+        )
+    )
+):
     return soar_engine.get_playbooks()
 
 
 @router.get("/policies")
-def get_policies(current_user: UserModel = Depends(get_current_user)):
+def get_policies(
+    current_user: UserModel = Depends(
+        require_any_permission(
+            "SOAR_EXECUTE_ACTION",
+            "SOAR_APPROVE_ACTION",
+            "SOAR_REQUEST_ACTION",
+            "EXECUTE_PLAYBOOKS",
+            "MANAGE_POLICIES",
+        )
+    )
+):
     return soar_engine.get_policies()
 
 
@@ -703,3 +731,333 @@ def execute_playbook_definition(
         "queuedActions": queued_actions,
         "stepsEvaluated": len(nodes),
     }
+
+
+class StartPlaybookRunRequest(BaseModel):
+    playbookId: str = "PB-DEFAULT"
+    incidentId: str
+    targetEntity: str
+    mode: str = "MANUAL"  # MANUAL | AI_ASSISTED | AUTO_EXECUTE
+    steps: Optional[List[Dict[str, Any]]] = None
+    pauseAfterStep: Optional[int] = None
+    simulateFailureStep: Optional[int] = None
+    simulateInFlightStep: Optional[int] = None
+    simulateAiUnavailable: bool = False
+
+
+class RunStepRequest(BaseModel):
+    manualNote: Optional[str] = None
+    simulateFailure: bool = False
+
+
+class RunAIDecisionRequest(BaseModel):
+    decision: str  # accept | reject | edit | skip
+    reason: str = ""
+    editedNote: str = ""
+
+
+class RunSkipStopRequest(BaseModel):
+    reason: str = "Analyst decision"
+
+
+class RunRollbackRequest(BaseModel):
+    simulateCompensationFailure: bool = False
+
+
+@router.post("/soar/actions/{action_id}/retry")
+def retry_soar_action(
+    action_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("SOAR_REQUEST_ACTION")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        res = soar_engine.retry_action(
+            db, tenant_id, action_id, current_user.name or current_user.email, current_user.role
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SOAR Action not found")
+    return res
+
+
+@router.get("/soar/runs")
+def list_playbook_runs(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import PlaybookRunModel
+    rows = (
+        db.query(PlaybookRunModel)
+        .filter(PlaybookRunModel.org_id == tenant_id)
+        .order_by(PlaybookRunModel.created_at.desc())
+        .all()
+    )
+    return [r.to_dict() for r in rows]
+
+
+@router.get("/soar/runs/{run_id}")
+def get_playbook_run(
+    run_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import PlaybookRunModel
+    row = db.query(PlaybookRunModel).filter(PlaybookRunModel.id == run_id, PlaybookRunModel.org_id == tenant_id).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Playbook run not found")
+    return row.to_dict()
+
+
+@router.post("/soar/runs")
+def start_playbook_run(
+    req: StartPlaybookRunRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    try:
+        return playbook_orchestrator.start_run(
+            db,
+            tenant_id,
+            playbook_id=req.playbookId,
+            incident_id=req.incidentId,
+            target_entity=req.targetEntity,
+            mode=req.mode,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            steps_override=req.steps,
+            pause_after_step=req.pauseAfterStep,
+            simulate_failure_step=req.simulateFailureStep,
+            simulate_in_flight_step=req.simulateInFlightStep,
+            simulate_ai_unavailable=req.simulateAiUnavailable,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
+@router.post("/soar/runs/{run_id}/ask-ai")
+def ask_ai_on_run(
+    run_id: str,
+    stepIndex: Optional[int] = None,
+    simulateAiUnavailable: bool = False,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    try:
+        res = playbook_orchestrator.ask_ai(
+            db, tenant_id, run_id, current_user.name or current_user.email, current_user.role,
+            step_index=stepIndex, simulate_ai_unavailable=simulateAiUnavailable,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/steps/{step_index}/run")
+def run_playbook_step(
+    run_id: str,
+    step_index: int,
+    req: Optional[RunStepRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    body = req or RunStepRequest()
+    try:
+        res = playbook_orchestrator.run_step(
+            db, tenant_id, run_id, step_index, current_user.name or current_user.email, current_user.role,
+            manual_note=body.manualNote, simulate_failure=body.simulateFailure,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/steps/{step_index}/ai-decision")
+def ai_decision_on_step(
+    run_id: str,
+    step_index: int,
+    req: RunAIDecisionRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    try:
+        res = playbook_orchestrator.ai_decision(
+            db, tenant_id, run_id, step_index, req.decision,
+            current_user.name or current_user.email, current_user.role,
+            reason=req.reason, edited_note=req.editedNote,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/steps/{step_index}/skip")
+def skip_playbook_step(
+    run_id: str,
+    step_index: int,
+    req: RunSkipStopRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    try:
+        res = playbook_orchestrator.skip_step(
+            db, tenant_id, run_id, step_index, req.reason, current_user.name or current_user.email, current_user.role
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/steps/{step_index}/retry")
+def retry_playbook_step(
+    run_id: str,
+    step_index: int,
+    req: Optional[RunStepRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    body = req or RunStepRequest()
+    try:
+        res = playbook_orchestrator.retry_step(
+            db, tenant_id, run_id, step_index, current_user.name or current_user.email, current_user.role,
+            simulate_failure=body.simulateFailure,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/pause")
+def pause_playbook_run(
+    run_id: str,
+    req: Optional[RunSkipStopRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    res = playbook_orchestrator.pause_run(
+        db, tenant_id, run_id, current_user.name or current_user.email, current_user.role,
+        reason=(req.reason if req else "Operator paused run"),
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/resume")
+def resume_playbook_run(
+    run_id: str,
+    req: Optional[RunSkipStopRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    try:
+        res = playbook_orchestrator.resume_or_automate_remaining(
+            db, tenant_id, run_id, current_user.name or current_user.email, current_user.role,
+            reason=(req.reason if req else "Resumed automation for remaining steps"),
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=409, detail=str(ve))
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/takeover")
+def take_manual_control_of_run(
+    run_id: str,
+    req: Optional[RunSkipStopRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    res = playbook_orchestrator.take_manual_control(
+        db, tenant_id, run_id, current_user.name or current_user.email, current_user.role,
+        reason=(req.reason if req else "Operator took manual control"),
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/investigate-manually")
+def investigate_run_manually(
+    run_id: str,
+    req: Optional[RunSkipStopRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    res = playbook_orchestrator.investigate_manually(
+        db, tenant_id, run_id, (req.reason if req else "Manual analyst investigation started"),
+        current_user.name or current_user.email, current_user.role,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/rollback")
+def rollback_playbook_run(
+    run_id: str,
+    req: Optional[RunRollbackRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("SOAR_APPROVE_ACTION")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    res = playbook_orchestrator.rollback_run(
+        db, tenant_id, run_id, current_user.name or current_user.email, current_user.role,
+        simulate_compensation_failure=bool(req and req.simulateCompensationFailure),
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res
+
+
+@router.post("/soar/runs/{run_id}/stop")
+def stop_playbook_run(
+    run_id: str,
+    req: Optional[RunSkipStopRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("EXECUTE_PLAYBOOKS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.playbook_orchestrator import playbook_orchestrator
+    res = playbook_orchestrator.stop_run(
+        db, tenant_id, run_id, (req.reason if req else "Emergency run stop"),
+        current_user.name or current_user.email, current_user.role,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Playbook run not found")
+    return res

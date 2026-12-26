@@ -71,7 +71,7 @@ export const AIInvestigationCard: React.FC<AIInvestigationCardProps> = ({
                 CYBERSHARK AI INVESTIGATION REPORT
               </span>
               <span className="text-[9px] font-mono px-1.5 py-0.2 bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 rounded">
-                MOCK GROUNDED
+                {report.evidenceIds?.length ? 'EVIDENCE GROUNDED' : 'ADVISORY SUMMARY'}
               </span>
             </div>
             <h3 className="text-sm font-semibold text-slate-100 mt-0.5">{report.query}</h3>

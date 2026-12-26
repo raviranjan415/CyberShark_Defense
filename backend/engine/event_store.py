@@ -13,8 +13,8 @@ from backend.config import settings
 
 logger = logging.getLogger("cybershark.event_store")
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_\.\-]+")
-
-logger = logging.getLogger("cybershark.event_store")
+DEFAULT_RETENTION_DAYS = max(1, int(os.getenv("CYBERSHARK_RETENTION_DAYS", "7")))
+ARCHIVE_DIR = os.getenv("CYBERSHARK_ARCHIVE_DIR", "./archives")
 
 VALID_SOURCE_TYPES = (
     "ENDPOINT_FORWARDER",
@@ -72,6 +72,10 @@ class EventStore:
         self._recent_ingestion_timestamps: deque = deque()
         
         # Ensure data directory exists
+        self.retention_days = DEFAULT_RETENTION_DAYS
+        self.archive_dir = ARCHIVE_DIR
+        self.last_retention_summary: Dict[str, Any] = {}
+        self.mutation_seq: int = 0
         os.makedirs(os.path.dirname(self.persist_path), exist_ok=True)
         self._load_persisted()
 
@@ -266,6 +270,8 @@ class EventStore:
         # Full-text token indexing (include id, agent/forwarder id, and core text fields)
         for token in self._tokenize(self._event_text_corpus(event)):
             self._token_index[token].add(event_id)
+
+        self.mutation_seq += 1
 
         # Evict oldest in O(1) via insertion-ordered dict pop + amortized lazy _timeline compaction
         while len(self._events) > self.max_events:
@@ -554,6 +560,272 @@ class EventStore:
     def count(self) -> int:
         with self.lock:
             return len(self._events)
+
+    def _compact_persist_file_locked(self) -> None:
+        if not self.persist_path or settings.OPENSEARCH_ENABLED or settings.WAZUH_INDEXER_URL.strip():
+            return
+        os.makedirs(os.path.dirname(self.persist_path), exist_ok=True)
+        tmp_path = f"{self.persist_path}.compact.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            for _ep, eid in self._timeline:
+                ev = self._events.get(eid)
+                if ev:
+                    fh.write(json.dumps(ev) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, self.persist_path)
+
+    def prune_expired_events(
+        self,
+        retention_days: Optional[int] = None,
+        *,
+        now: Optional[datetime.datetime] = None,
+        archive: bool = True,
+        archive_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Enforce lightweight searchable retention (default 7 days).
+        Preserves every event with timestamp >= (now - retention_days); archives older events
+        out of hot search/CSQL storage into SHA-256 archived JSONL without touching DB evidence/audit.
+        """
+        days = int(retention_days if retention_days is not None else self.retention_days)
+        now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+        cutoff_epoch = now_dt.timestamp() - (max(1, days) * 86400)
+
+        archived_events: List[Dict[str, Any]] = []
+        with self.lock:
+            kept_timeline: List[Tuple[float, str]] = []
+            for ep, eid in self._timeline:
+                if ep < cutoff_epoch and eid in self._events:
+                    ev_copy = self._events.get(eid)
+                    if ev_copy:
+                        archived_events.append(ev_copy)
+                    self._evict_event_internal(eid)
+                elif eid in self._events:
+                    kept_timeline.append((ep, eid))
+            self._timeline = kept_timeline
+            if archived_events:
+                self.mutation_seq += 1
+                self._compact_persist_file_locked()
+
+        archive_path = None
+        archive_sha256 = None
+        if archive and archived_events:
+            out_dir = archive_dir or self.archive_dir
+            os.makedirs(out_dir, exist_ok=True)
+            archive_id = f"ARCH-{now_dt.strftime('%Y%m%d%H%M%S')}"
+            archive_path = os.path.join(out_dir, f"{archive_id}.jsonl")
+            h = hashlib.sha256()
+            with open(archive_path, "wb") as af:
+                for ev in archived_events:
+                    line = (json.dumps(ev) + "\n").encode("utf-8")
+                    h.update(line)
+                    af.write(line)
+            archive_sha256 = h.hexdigest()
+            with open(f"{archive_path}.sha256", "w", encoding="utf-8") as sf:
+                sf.write(f"{archive_sha256}  {os.path.basename(archive_path)}\n")
+
+        storage_health = self.get_storage_health()
+        summary = {
+            "retentionDays": days,
+            "cutoffIso": datetime.datetime.fromtimestamp(cutoff_epoch, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "archivedCount": len(archived_events),
+            "remainingActiveCount": self.count(),
+            "archivePath": archive_path,
+            "archiveSha256": archive_sha256,
+            "storageHealth": storage_health,
+        }
+        self.last_retention_summary = summary
+        return summary
+
+    def list_archives(self, archive_dir: Optional[str] = None, org_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Enumerate archived JSONL retention snapshots with SHA-256 verification."""
+        out_dir = archive_dir or self.archive_dir
+        if not os.path.isdir(out_dir):
+            return []
+        items: List[Dict[str, Any]] = []
+        for fn in sorted(os.listdir(out_dir), reverse=True):
+            if not fn.endswith(".jsonl"):
+                continue
+            fp = os.path.join(out_dir, fn)
+            if not os.path.isfile(fp):
+                continue
+            h = hashlib.sha256()
+            ev_count = 0
+            oldest: Optional[str] = None
+            newest: Optional[str] = None
+            with open(fp, "rb") as rf:
+                for raw_line in rf:
+                    h.update(raw_line)
+                    txt = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not txt:
+                        continue
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError:
+                        continue
+                    if org_id and (obj.get("orgId") or obj.get("org_id") or "ORG-CYBERSHARK") != org_id:
+                        continue
+                    ev_count += 1
+                    ts = str(obj.get("timestamp") or obj.get("@timestamp") or "")
+                    if ts:
+                        if oldest is None or ts < oldest:
+                            oldest = ts
+                        if newest is None or ts > newest:
+                            newest = ts
+            actual_sha = h.hexdigest()
+            sidecar_path = f"{fp}.sha256"
+            expected_sha: Optional[str] = None
+            if os.path.isfile(sidecar_path):
+                with open(sidecar_path, "r", encoding="utf-8", errors="ignore") as sf:
+                    expected_sha = sf.read().strip().split()[0].lower()
+            elif isinstance(self.last_retention_summary, dict) and self.last_retention_summary.get("archivePath") == fp:
+                expected_sha = (self.last_retention_summary.get("archiveSha256") or "").lower() or None
+            integrity_valid = (actual_sha == expected_sha) if expected_sha else True
+            st = os.stat(fp)
+            items.append({
+                "archiveId": fn[:-6],
+                "filename": fn,
+                "path": fp,
+                "bytes": st.st_size,
+                "eventCount": ev_count,
+                "sha256": actual_sha,
+                "expectedSha256": expected_sha,
+                "integrityValid": integrity_valid,
+                "oldestEventAt": oldest,
+                "newestEventAt": newest,
+                "createdAt": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            })
+        return items
+
+    def retrieve_archived_events(
+        self,
+        archive_id: Optional[str] = None,
+        *,
+        org_id: Optional[str] = None,
+        query: Optional[str] = None,
+        start_epoch: Optional[float] = None,
+        end_epoch: Optional[float] = None,
+        limit: int = 100,
+        verify_integrity: bool = True,
+        archive_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Search and retrieve tenant-isolated events from SHA-256 archived retention files."""
+        out_dir = archive_dir or self.archive_dir
+        if not os.path.isdir(out_dir):
+            return {"archivesChecked": 0, "integrityValid": True, "totalMatched": 0, "events": []}
+
+        if archive_id:
+            clean_id = os.path.basename(archive_id).replace(".jsonl", "")
+            targets = [os.path.join(out_dir, f"{clean_id}.jsonl")]
+            if not os.path.isfile(targets[0]):
+                raise FileNotFoundError(f"Archive '{clean_id}' not found")
+        else:
+            targets = [
+                os.path.join(out_dir, fn)
+                for fn in sorted(os.listdir(out_dir), reverse=True)
+                if fn.endswith(".jsonl")
+            ]
+
+        needle = (query or "").strip().lower()
+        matched: List[Dict[str, Any]] = []
+        all_valid = True
+        archives_checked = 0
+
+        for fp in targets:
+            if not os.path.isfile(fp):
+                continue
+            archives_checked += 1
+            h = hashlib.sha256()
+            file_rows: List[Dict[str, Any]] = []
+            with open(fp, "rb") as rf:
+                for raw_line in rf:
+                    h.update(raw_line)
+                    txt = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not txt:
+                        continue
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError:
+                        continue
+                    if org_id and (obj.get("orgId") or obj.get("org_id") or "ORG-CYBERSHARK") != org_id:
+                        continue
+                    if start_epoch is not None or end_epoch is not None:
+                        try:
+                            ts_s = str(obj.get("timestamp") or obj.get("@timestamp") or "")
+                            ep = datetime.datetime.fromisoformat(ts_s.replace("Z", "+00:00")).timestamp()
+                        except Exception:
+                            ep = 0.0
+                        if start_epoch is not None and ep < start_epoch:
+                            continue
+                        if end_epoch is not None and ep > end_epoch:
+                            continue
+                    if needle and needle not in json.dumps(obj).lower():
+                        continue
+                    file_rows.append(obj)
+
+            actual_sha = h.hexdigest()
+            sidecar_path = f"{fp}.sha256"
+            if verify_integrity and os.path.isfile(sidecar_path):
+                with open(sidecar_path, "r", encoding="utf-8", errors="ignore") as sf:
+                    expected_sha = sf.read().strip().split()[0].lower()
+                if actual_sha != expected_sha:
+                    all_valid = False
+                    raise RuntimeError(f"Archive integrity check failed for {os.path.basename(fp)}")
+
+            matched.extend(file_rows)
+
+        matched.sort(key=lambda r: str(r.get("timestamp") or r.get("@timestamp") or ""), reverse=True)
+        lim = max(1, min(1000, int(limit)))
+        return {
+            "archivesChecked": archives_checked,
+            "integrityValid": all_valid,
+            "totalMatched": len(matched),
+            "events": matched[:lim],
+        }
+
+    def get_storage_health(self, disk_warning_pct: float = 85.0) -> Dict[str, Any]:
+        import shutil
+        with self.lock:
+            total = len(self._events)
+            oldest_iso = None
+            newest_iso = None
+            if self._timeline:
+                valid_epochs = [ep for ep, eid in self._timeline if eid in self._events]
+                if valid_epochs:
+                    oldest_iso = datetime.datetime.fromtimestamp(valid_epochs[0], tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                    newest_iso = datetime.datetime.fromtimestamp(valid_epochs[-1], tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        jsonl_bytes = os.path.getsize(self.persist_path) if self.persist_path and os.path.exists(self.persist_path) else 0
+        arch_bytes = 0
+        arch_files = 0
+        if os.path.isdir(self.archive_dir):
+            for fn in os.listdir(self.archive_dir):
+                fp = os.path.join(self.archive_dir, fn)
+                if os.path.isfile(fp):
+                    arch_files += 1
+                    arch_bytes += os.path.getsize(fp)
+        check_path = os.path.dirname(os.path.abspath(self.persist_path)) if self.persist_path else "."
+        disk = shutil.disk_usage(check_path)
+        used_pct = round((disk.used / max(disk.total, 1)) * 100.0, 2)
+        avg_event_bytes = round(jsonl_bytes / total, 1) if total > 0 else 0.0
+        return {
+            "retentionDays": self.retention_days,
+            "activeEvents": total,
+            "oldestEventAt": oldest_iso,
+            "newestEventAt": newest_iso,
+            "eventsJsonlBytes": jsonl_bytes,
+            "eventsJsonlMb": round(jsonl_bytes / (1024 * 1024), 2),
+            "avgBytesPerEvent": avg_event_bytes,
+            "archiveFiles": arch_files,
+            "archiveBytes": arch_bytes,
+            "diskFreeGb": round(disk.free / (1024 ** 3), 2),
+            "diskTotalGb": round(disk.total / (1024 ** 3), 2),
+            "diskUsedPercent": used_pct,
+            "diskWarning": used_pct >= disk_warning_pct,
+            "warningThresholdPercent": disk_warning_pct,
+        }
 
 # Global singleton event store instance
 event_store = EventStore()

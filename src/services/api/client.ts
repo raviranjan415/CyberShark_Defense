@@ -97,6 +97,10 @@ apiClient.interceptors.response.use(
       reqUrl.includes('/auth/register') ||
       reqUrl.includes('/auth/refresh');
 
+    if (statusCode === 403 && !isAuthMutation) {
+      window.dispatchEvent(new CustomEvent('cybershark:permission_sync_required'));
+    }
+
     if (statusCode === 401 && originalRequest && !originalRequest._retry && !isAuthMutation) {
       const refreshToken = getStoredRefreshToken();
       if (!refreshToken) {

@@ -9,12 +9,15 @@ import datetime
 from typing import Dict, List, Any, Optional
 from sqlalchemy.orm import Session
 from backend.database.models import (
+    DetectionRuleModel,
     MITRETechniqueModel,
     MITREMappingModel,
     IncidentModel,
     EvidenceModel,
+    AlertModel,
     DetectionAlertModel,
 )
+from backend.dfir.frameworks_catalog import CATALOG_PROVENANCE
 
 CORE_ATTACK_TECHNIQUES = [
     {
@@ -145,32 +148,67 @@ class MITREService:
 
     @staticmethod
     def get_coverage_metrics(db: Session, org_id: str) -> Dict[str, Any]:
-        """Calculates defensive coverage and visibility gaps across ATT&CK tactics."""
+        """Calculates defensive coverage separating mapped, tested, available telemetry, and observed detections."""
         techniques = db.query(MITRETechniqueModel).all()
         mappings = db.query(MITREMappingModel).filter(MITREMappingModel.org_id == org_id).all()
+        rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == org_id).all()
+        alerts = db.query(AlertModel).filter(AlertModel.org_id == org_id).all()
 
         mapped_technique_ids = set(m.technique_id for m in mappings)
+        for r in rules:
+            for m_id in json.loads(r.mitre_techniques or "[]"):
+                mapped_technique_ids.add(str(m_id))
+
+        tested_technique_ids = set()
+        for r in rules:
+            if (r.true_positives or 0) > 0 or (r.false_positives or 0) > 0:
+                for m_id in json.loads(r.mitre_techniques or "[]"):
+                    tested_technique_ids.add(str(m_id))
+
+        observed_technique_ids = set(a.technique_id for a in alerts if a.technique_id)
+        unclassified_alerts = sum(1 for a in alerts if not a.technique_id)
 
         tactic_coverage: Dict[str, Dict[str, int]] = {}
         for t in techniques:
             if t.tactic not in tactic_coverage:
-                tactic_coverage[t.tactic] = {"total": 0, "covered": 0}
+                tactic_coverage[t.tactic] = {"total": 0, "covered": 0, "tested": 0, "observed": 0}
             tactic_coverage[t.tactic]["total"] += 1
             if t.id in mapped_technique_ids:
                 tactic_coverage[t.tactic]["covered"] += 1
+            if t.id in tested_technique_ids:
+                tactic_coverage[t.tactic]["tested"] += 1
+            if t.id in observed_technique_ids:
+                tactic_coverage[t.tactic]["observed"] += 1
 
         visibility_gaps = [
             {"techniqueId": t.id, "name": t.name, "tactic": t.tactic, "status": "NO_EVIDENCE_OBSERVED"}
             for t in techniques if t.id not in mapped_technique_ids
         ]
 
+        from backend.database.models import MITRECatalogSnapshotModel
+        active_snap = (
+            db.query(MITRECatalogSnapshotModel)
+            .filter(MITRECatalogSnapshotModel.is_active.is_(True))
+            .order_by(MITRECatalogSnapshotModel.activated_at.desc())
+            .first()
+        )
+        if active_snap:
+            CATALOG_PROVENANCE["mitre_attack"]["releaseVersion"] = active_snap.version
+            if active_snap.source_url:
+                CATALOG_PROVENANCE["mitre_attack"]["sourceUrl"] = active_snap.source_url
+
         return {
             "totalCatalogTechniques": len(techniques),
-            "activelyMappedTechniques": len(mapped_technique_ids),
-            "coveragePercentage": round((len(mapped_technique_ids) / len(techniques) * 100) if techniques else 0, 1),
+            "activelyMappedTechniques": len(mapped_technique_ids & {t.id for t in techniques}),
+            "testedTechniques": len(tested_technique_ids & {t.id for t in techniques}),
+            "availableTelemetryTechniques": len([t for t in techniques if json.loads(t.data_components_json or "[]")]),
+            "observedDetectionsCount": len(observed_technique_ids & {t.id for t in techniques}),
+            "unclassifiedFindings": unclassified_alerts,
+            "coveragePercentage": round((len(mapped_technique_ids & {t.id for t in techniques}) / len(techniques) * 100) if techniques else 0, 1),
             "tacticBreakdown": tactic_coverage,
             "visibilityGaps": visibility_gaps,
-            "frameworkVersion": "MITRE ATT&CK Enterprise v15.1",
+            "frameworkVersion": f"MITRE ATT&CK Enterprise {CATALOG_PROVENANCE['mitre_attack']['releaseVersion']}",
+            "provenance": CATALOG_PROVENANCE["mitre_attack"],
         }
 
 mitre_service = MITREService()

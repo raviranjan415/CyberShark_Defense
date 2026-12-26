@@ -58,6 +58,7 @@ class UserModel(Base):
     password_changed_at = Column(DateTime, default=utc_now)
     mfa_enabled = Column(Boolean, default=False)
     mfa_secret = Column(String(128), nullable=True)
+    mfa_recovery_codes_json = Column(Text, default="[]")
     failed_login_attempts = Column(Integer, default=0)
     locked_until = Column(DateTime, nullable=True)
     last_login = Column(DateTime, nullable=True)
@@ -705,6 +706,22 @@ class EvidenceModel(Base):
             "workingCopyParentId": getattr(self, "working_copy_parent_id", None) or getattr(self, "parent_evidence_id", None),
         }
 
+_ACTION_LIFECYCLE_MAP = {
+    "PENDING_APPROVAL": "REQUESTED",
+    "PENDING_SUPERVISOR_APPROVAL": "APPROVED",
+    "DISPATCHING": "RUNNING",
+    "ACCEPTED": "ACCEPTED",
+    "EXECUTED": "COMPLETED",
+    "VERIFIED": "VERIFIED",
+    "DISPATCH_FAILED": "FAILED",
+    "FAILED": "FAILED",
+    "EXPIRED": "FAILED",
+    "REJECTED": "FAILED",
+    "PARTIALLY_COMPLETED": "PARTIALLY_COMPLETED",
+    "ROLLED_BACK": "ROLLED_BACK",
+}
+
+
 class SOARActionModel(Base):
     __tablename__ = "soar_actions"
 
@@ -793,6 +810,11 @@ class SOARActionModel(Base):
             "verificationStatus": getattr(self, "verification_status", None) or "UNVERIFIED",
             "verifiedAt": self.verified_at.isoformat() if getattr(self, "verified_at", None) else None,
             "compensationStatus": getattr(self, "compensation_status", None) or "NONE",
+            "lifecycleState": (
+                "VERIFIED"
+                if getattr(self, "verification_status", None) == "VERIFIED_EFFECTIVE" and self.approval_status == "EXECUTED"
+                else _ACTION_LIFECYCLE_MAP.get(self.approval_status or "", self.approval_status or "REQUESTED")
+            ),
         }
 
 class AuditEntryModel(Base):
@@ -839,11 +861,18 @@ class AuditEntryModel(Base):
         super().__init__(**kwargs)
 
     def to_dict(self):
+        ts_val = None
+        if self.timestamp:
+            ts_str = self.timestamp.isoformat().replace("+00:00", "Z")
+            if "T" in ts_str and not ts_str.endswith("Z") and "+" not in ts_str and "-" not in ts_str[10:]:
+                ts_str += "Z"
+            ts_val = ts_str
+        meta = json.loads(self.metadata_json) if self.metadata_json else {}
         return {
             "id": self.id,
             "orgId": self.org_id,
             "chainSeq": getattr(self, "chain_seq", None),
-            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "timestamp": ts_val,
             "actor": self.actor,
             "actorRole": self.actor_role,
             "action": self.action,
@@ -852,7 +881,11 @@ class AuditEntryModel(Base):
             "evidenceId": self.evidence_id or "",
             "hashSha256": self.hash_sha256,
             "status": self.status,
-            "metadata": json.loads(self.metadata_json) if self.metadata_json else {},
+            "traceId": meta.get("traceId", ""),
+            "reason": meta.get("reason", ""),
+            "before": meta.get("before"),
+            "after": meta.get("after"),
+            "metadata": meta,
         }
 
 class ConnectorModel(Base):
@@ -2334,6 +2367,123 @@ class ChatPresenceModel(Base):
     last_seen_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
 
+class PlaybookRunModel(Base):
+    __tablename__ = "playbook_runs"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"RUN-{uuid.uuid4().hex[:8].upper()}", index=True)
+    org_id = Column(String(64), nullable=False, index=True)
+    playbook_id = Column(String(64), nullable=False, index=True)
+    playbook_name = Column(String(256), nullable=False)
+    playbook_version = Column(String(32), default="1.0.0")
+    incident_id = Column(String(64), nullable=False, index=True)
+    target_entity = Column(String(128), nullable=False)
+    mode = Column(String(32), default="MANUAL")  # MANUAL, AI_ASSISTED, AUTO_EXECUTE
+    status = Column(String(32), default="REQUESTED")  # REQUESTED, APPROVED, RUNNING, PAUSED, MANUAL_TAKEOVER, ACCEPTED, COMPLETED, VERIFIED, FAILED, PARTIALLY_COMPLETED, ROLLED_BACK, STOPPED
+    current_step_index = Column(Integer, default=0)
+    active_step_in_flight = Column(Integer, nullable=True)
+    takeover_requested = Column(Boolean, default=False)
+    owner_type = Column(String(32), default="HUMAN")  # HUMAN | AUTOMATION
+    owner_actor = Column(String(128), nullable=False)
+    ownership_history_json = Column(Text, default="[]")
+    steps_state_json = Column(Text, default="[]")
+    ai_suggestions_json = Column(Text, default="{}")
+    manual_notes_json = Column(Text, default="[]")
+    error_message = Column(Text, nullable=True)
+    started_by = Column(String(128), nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+    completed_at = Column(DateTime, nullable=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "playbookId": self.playbook_id,
+            "playbookName": self.playbook_name,
+            "playbookVersion": self.playbook_version,
+            "incidentId": self.incident_id,
+            "targetEntity": self.target_entity,
+            "mode": self.mode,
+            "status": self.status,
+            "currentStepIndex": self.current_step_index,
+            "activeStepInFlight": self.active_step_in_flight,
+            "takeoverRequested": bool(self.takeover_requested),
+            "ownerType": self.owner_type,
+            "ownerActor": self.owner_actor,
+            "ownershipHistory": json.loads(self.ownership_history_json) if self.ownership_history_json else [],
+            "steps": json.loads(self.steps_state_json) if self.steps_state_json else [],
+            "aiSuggestions": json.loads(self.ai_suggestions_json) if self.ai_suggestions_json else {},
+            "manualNotes": json.loads(self.manual_notes_json) if self.manual_notes_json else [],
+            "errorMessage": self.error_message,
+            "startedBy": self.started_by,
+            "createdAt": self.created_at.isoformat() + "Z" if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() + "Z" if self.updated_at else None,
+            "completedAt": self.completed_at.isoformat() + "Z" if self.completed_at else None,
+        }
+
+
+class EvaluationDatasetModel(Base):
+    __tablename__ = "evaluation_datasets"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"DS-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, index=True)
+    name = Column(String(128), nullable=False)
+    version = Column(String(32), default="1.0.0")
+    dataset_split = Column(String(32), default="holdout")
+    sample_count = Column(Integer, default=0)
+    sha256_manifest = Column(String(64), nullable=False)
+    sample_ids_json = Column(Text, default="[]")
+    created_by = Column(String(128), default="SYSTEM")
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "name": self.name,
+            "version": self.version,
+            "datasetSplit": self.dataset_split,
+            "sampleCount": self.sample_count,
+            "sha256Manifest": self.sha256_manifest,
+            "sampleIds": json.loads(self.sample_ids_json) if self.sample_ids_json else [],
+            "createdBy": self.created_by,
+            "createdAt": self.created_at.isoformat() + "Z" if self.created_at else None,
+        }
+
+
+class ModelPromotionModel(Base):
+    __tablename__ = "model_promotions"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"PROMO-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, index=True)
+    candidate_version = Column(String(64), nullable=False)
+    baseline_version = Column(String(64), nullable=False)
+    dataset_id = Column(String(64), nullable=True)
+    status = Column(String(32), default="CANDIDATE_EVALUATED")  # CANDIDATE_EVALUATED | PENDING_APPROVAL | APPROVED_PROMOTED | ROLLED_BACK | REJECTED
+    candidate_metrics_json = Column(Text, default="{}")
+    baseline_metrics_json = Column(Text, default="{}")
+    approved_by = Column(String(128), nullable=True)
+    decision_note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "candidateVersion": self.candidate_version,
+            "baselineVersion": self.baseline_version,
+            "datasetId": self.dataset_id,
+            "status": self.status,
+            "candidateMetrics": json.loads(self.candidate_metrics_json) if self.candidate_metrics_json else {},
+            "baselineMetrics": json.loads(self.baseline_metrics_json) if self.baseline_metrics_json else {},
+            "approvedBy": self.approved_by,
+            "decisionNote": self.decision_note,
+            "createdAt": self.created_at.isoformat() + "Z" if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() + "Z" if self.updated_at else None,
+        }
+
+
 class NotificationPreferenceModel(Base):
     __tablename__ = "notification_preferences"
 
@@ -2344,3 +2494,147 @@ class NotificationPreferenceModel(Base):
     war_room_alerts = Column(Boolean, default=True)
     email_digest = Column(Boolean, default=False)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class CTIFeedSyncModel(Base):
+    __tablename__ = "cti_feed_syncs"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"CTI-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    provider = Column(String(64), nullable=False, index=True)  # CISA_KEV | FIRST_EPSS | MITRE_ATTACK | TAXII_STIX | SIGMA_HQ
+    feed_version = Column(String(128), nullable=False)
+    source_url = Column(String(512), nullable=True)
+    record_count = Column(Integer, default=0)
+    new_count = Column(Integer, default=0)
+    expired_count = Column(Integer, default=0)
+    payload_sha256 = Column(String(64), nullable=False)
+    status = Column(String(32), default="SYNCED")  # SYNCED | FAILED_FALLBACK_LKG | ROLLED_BACK
+    snapshot_json = Column(Text, default="{}")
+    error_message = Column(Text, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    synced_at = Column(DateTime, default=utc_now, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "provider": self.provider,
+            "feedVersion": self.feed_version,
+            "sourceUrl": self.source_url,
+            "recordCount": self.record_count,
+            "newCount": self.new_count,
+            "expiredCount": self.expired_count,
+            "payloadSha256": self.payload_sha256,
+            "status": self.status,
+            "errorMessage": self.error_message,
+            "expiresAt": self.expires_at.isoformat() + "Z" if self.expires_at else None,
+            "syncedAt": self.synced_at.isoformat() + "Z" if self.synced_at else None,
+        }
+
+
+class MITRECatalogSnapshotModel(Base):
+    __tablename__ = "mitre_catalog_snapshots"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"MATCK-{uuid.uuid4().hex[:8].upper()}")
+    version = Column(String(32), nullable=False, index=True)
+    source_url = Column(String(512), nullable=True)
+    technique_count = Column(Integer, default=0)
+    techniques_json = Column(Text, default="[]")
+    is_active = Column(Boolean, default=False, index=True)
+    rolled_back_from = Column(String(64), nullable=True)
+    activated_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "version": self.version,
+            "sourceUrl": self.source_url,
+            "techniqueCount": self.technique_count,
+            "isActive": bool(self.is_active),
+            "rolledBackFrom": self.rolled_back_from,
+            "activatedAt": self.activated_at.isoformat() + "Z" if self.activated_at else None,
+        }
+
+
+class DatasetRegistryModel(Base):
+    __tablename__ = "dataset_registry"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"DSREG-{uuid.uuid4().hex[:8].upper()}")
+    dataset_key = Column(String(64), nullable=False, index=True)  # OTRF_SECURITY | SPLUNK_BOTS | MICROSOFT_GUIDE | LANL_CYBER | INTERNAL_FEEDBACK | ORG_BASELINE
+    name = Column(String(128), nullable=False)
+    source_url = Column(String(512), nullable=True)
+    download_status = Column(String(64), nullable=False)  # VERIFIED_LOCAL | DOWNLOADED_LIVE | AUTH_REQUIRED | BLOCKED | NOT_DOWNLOADED
+    record_count = Column(Integer, default=0)
+    size_bytes = Column(Integer, default=0)
+    dataset_version = Column(String(64), nullable=False)
+    license_name = Column(String(128), nullable=False)
+    field_mapping_json = Column(Text, default="{}")
+    label_distribution_json = Column(Text, default="{}")
+    training_eligible = Column(Boolean, default=False)
+    evaluation_eligible = Column(Boolean, default=False)
+    local_path = Column(String(512), nullable=True)
+    last_synced_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "datasetKey": self.dataset_key,
+            "name": self.name,
+            "sourceUrl": self.source_url,
+            "downloadStatus": self.download_status,
+            "recordCount": self.record_count,
+            "sizeBytes": self.size_bytes,
+            "datasetVersion": self.dataset_version,
+            "license": self.license_name,
+            "fieldMapping": json.loads(self.field_mapping_json or "{}"),
+            "labelDistribution": json.loads(self.label_distribution_json or "{}"),
+            "trainingEligible": bool(self.training_eligible),
+            "evaluationEligible": bool(self.evaluation_eligible),
+            "localPath": self.local_path,
+            "lastSyncedAt": self.last_synced_at.isoformat() + "Z" if self.last_synced_at else None,
+        }
+
+
+class MLModelArtifactModel(Base):
+    __tablename__ = "ml_model_artifacts"
+
+    id = Column(String(64), primary_key=True, default=lambda: f"MDL-{uuid.uuid4().hex[:8].upper()}")
+    org_id = Column(String(64), nullable=False, default="ORG-CYBERSHARK", index=True)
+    model_name = Column(String(64), nullable=False, index=True)  # logistic_regression | hist_gradient_boosting | isolation_forest | mlp_neural | autoencoder
+    model_family = Column(String(64), nullable=False)
+    dataset_version = Column(String(64), nullable=False)
+    artifact_path = Column(String(512), nullable=False)
+    artifact_size_bytes = Column(Integer, default=0)
+    artifact_sha256 = Column(String(64), nullable=False)
+    train_command = Column(Text, nullable=False)
+    train_count = Column(Integer, default=0)
+    val_count = Column(Integer, default=0)
+    eval_count = Column(Integer, default=0)
+    duration_seconds = Column(Float, default=0.0)
+    peak_memory_mb = Column(Float, default=0.0)
+    metrics_json = Column(Text, default="{}")
+    inference_latency_ms = Column(Float, default=0.0)
+    status = Column(String(32), default="TRAINED")  # TRAINED | ACTIVE | ROLLED_BACK
+    created_at = Column(DateTime, default=utc_now)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "orgId": self.org_id,
+            "modelName": self.model_name,
+            "modelFamily": self.model_family,
+            "datasetVersion": self.dataset_version,
+            "artifactPath": self.artifact_path,
+            "artifactSizeBytes": self.artifact_size_bytes,
+            "artifactSha256": self.artifact_sha256,
+            "trainCommand": self.train_command,
+            "trainCount": self.train_count,
+            "valCount": self.val_count,
+            "evalCount": self.eval_count,
+            "durationSeconds": self.duration_seconds,
+            "peakMemoryMb": self.peak_memory_mb,
+            "metrics": json.loads(self.metrics_json or "{}"),
+            "inferenceLatencyMs": self.inference_latency_ms,
+            "status": self.status,
+            "createdAt": self.created_at.isoformat() + "Z" if self.created_at else None,
+        }

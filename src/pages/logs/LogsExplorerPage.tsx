@@ -4,6 +4,7 @@ import { useSearchParams, Link } from 'react-router-dom';
 import { eventsApi, NormalizedLogEvent } from '../../services/api/events';
 import { aiApi, AISearchResponse } from '../../services/api/ai';
 import { searchApi } from '../../services/api/search';
+import { useAuthStore } from '../../store/authStore';
 import { Severity } from '../../types';
 import { SeverityBadge } from '../../components/security/SeverityBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
@@ -69,6 +70,7 @@ function normalizeDisplayEvent(evt: NormalizedLogEvent) {
 }
 
 export const LogsExplorerPage: React.FC = () => {
+  const canSearchOrViewLogs = useAuthStore((s) => s.hasPermission('SEARCH') || s.hasPermission('VIEW_LOGS'));
   const [searchParams, setSearchParams] = useSearchParams();
   const initialSeverity = searchParams.get('severity') || 'all';
   const initialQuery = searchParams.get('q') || searchParams.get('query') || '';
@@ -119,6 +121,17 @@ export const LogsExplorerPage: React.FC = () => {
   const [copied, setCopied] = useState(false);
   const [bookmarkNotice, setBookmarkNotice] = useState<string | null>(null);
   const [bookmarkError, setBookmarkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const clearRestricted = () => {
+      setNlResult(null);
+      setSelectedEvent(null);
+      setDrawerOpen(false);
+    };
+    if (!canSearchOrViewLogs) clearRestricted();
+    window.addEventListener('cybershark:clear_restricted_cache', clearRestricted);
+    return () => window.removeEventListener('cybershark:clear_restricted_cache', clearRestricted);
+  }, [canSearchOrViewLogs]);
 
   // Derive active filter overrides
   const effectiveSeverity = activeFilters.find((f) => f.field === 'severity')?.value || severity;
@@ -183,7 +196,7 @@ export const LogsExplorerPage: React.FC = () => {
         ? eventsApi.searchLogs(sharedParams)
         : eventsApi.getLogsGet(sharedParams);
     },
-    enabled: searchMode === 'structured',
+    enabled: searchMode === 'structured' && canSearchOrViewLogs,
   });
 
   // Query stats for frequency timeline
@@ -840,10 +853,17 @@ export const LogsExplorerPage: React.FC = () => {
             {!data?.facets || Object.keys(data.facets).length === 0 ? (
               <div className="text-[11px] text-slate-500">Run a search to populate field facets.</div>
             ) : (
-              Object.entries(data.facets).map(([fieldName, buckets]) => (
+              Object.entries(data.facets).map(([fieldName, buckets]) => {
+                const bucketList: any[] = Array.isArray(buckets)
+                  ? buckets
+                  : Array.isArray((buckets as any)?.topValues)
+                    ? (buckets as any).topValues
+                    : [];
+                if (bucketList.length === 0) return null;
+                return (
                 <div key={fieldName} className="space-y-1">
                   <div className="text-[10px] uppercase text-cyan-400 font-semibold">{fieldName}</div>
-                  {(buckets || []).slice(0, 6).map((b: any) => {
+                  {bucketList.slice(0, 6).map((b: any) => {
                     const valStr = String(b.value ?? b.key ?? '');
                     if (!valStr) return null;
                     return (
@@ -880,7 +900,8 @@ export const LogsExplorerPage: React.FC = () => {
                     );
                   })}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

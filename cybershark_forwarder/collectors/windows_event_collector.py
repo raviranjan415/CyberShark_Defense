@@ -129,11 +129,13 @@ class WindowsEventLogCollector(BaseCollector):
         max_events_per_poll: int = 50,
         auto_discover_channels: bool = True,
         queue=None,
+        initial_backfill: Optional[int] = 5,
     ):
         self.channels = list(channels) if channels else list(DEFAULT_WINDOWS_CHANNELS)
         self.bookmark_file = bookmark_file
         self.max_events_per_poll = max_events_per_poll
         self.auto_discover_channels = auto_discover_channels
+        self.initial_backfill = initial_backfill
         self.hostname = socket.gethostname()
         self.queue = queue
         self.bookmarks: Dict[str, int] = self._load_bookmarks()
@@ -630,12 +632,19 @@ class WindowsEventLogCollector(BaseCollector):
             canonical_channel = discovered_low.get(channel.lower(), channel)
             last_rec_id = int(self.bookmarks.get(canonical_channel, self.bookmarks.get(channel, 0)))
 
+            latest_id = self._get_latest_record_id(canonical_channel)
             if last_rec_id > 0:
-                latest_id = self._get_latest_record_id(canonical_channel)
                 if latest_id is not None and latest_id < last_rec_id:
                     # Event log cleared or wrapped: reset stale bookmark so collection resumes immediately
                     last_rec_id = 0
                     self.bookmarks[canonical_channel] = 0
+                    if self.queue is None:
+                        self._save_bookmarks()
+            elif self.initial_backfill is not None and self.initial_backfill >= 0 and latest_id is not None:
+                # Fresh install without bookmark: tail near current end instead of flooding historical backlog
+                last_rec_id = max(0, latest_id - int(self.initial_backfill))
+                if last_rec_id > 0:
+                    self.bookmarks[canonical_channel] = last_rec_id
                     if self.queue is None:
                         self._save_bookmarks()
 

@@ -127,6 +127,7 @@ def run_pending_migrations(target_engine=None) -> Dict[str, Any]:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_pending_detections_due_attempts ON pending_detections (due_at, attempts)"))
         if "audit_entries" in db_tables:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_org_ts ON audit_entries (org_id, timestamp)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_org_seq ON audit_entries (org_id, chain_seq DESC, timestamp DESC)"))
 
         existing_ver = conn.execute(
             text("SELECT version FROM schema_migrations WHERE version = :v"),

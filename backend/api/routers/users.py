@@ -35,6 +35,7 @@ from backend.api.deps import (
     hash_password,
     policy,
     effective_permissions,
+    org_restricted_permissions,
 )
 from backend.engine.audit_logger import log_audit_event
 
@@ -81,6 +82,7 @@ class CreateUserRequest(Strict):
 class Change(Strict):
     revision: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=4, max_length=300)
+    permission: Optional[str] = None
 
 
 class AccessChange(Change):
@@ -105,7 +107,7 @@ def target(db, actor, tenant, uid, *, edit=True):
 def validate_role(actor, role, grant):
     if role not in ROLE_PERMISSIONS:
         raise HTTPException(400, "Unknown role")
-    if grant & ADMIN_ONLY:
+    if (grant & ADMIN_ONLY) and role not in ADMIN_ROLES:
         raise HTTPException(403, "Administrative authority requires an administrator role")
     if role in {"AUDITOR", "EMPLOYEE"}:
         from backend.api.deps import WRITE_PERMISSIONS
@@ -157,24 +159,52 @@ def audit(db, actor, user, action, **meta):
     )
 
 
+def _notify_user_permissions(user: UserModel) -> None:
+    try:
+        from backend.main import ws_manager
+        ws_manager.dispatch_threadsafe(
+            {
+                "type": "permissions_updated",
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+                "payload": {
+                    "userId": user.id,
+                    "role": canonical_role(user.role),
+                    "effective": sorted(effective_permissions(user)),
+                },
+            },
+            target_org_id=user.org_id,
+        )
+    except Exception:
+        pass
+
+
 def history(db, user):
     rows = (
         db.query(AuditEntryModel)
         .filter_by(org_id=user.org_id, entity_id=user.id, entity_type="USER")
-        .filter(AuditEntryModel.action.in_(["ACCESS_CHANGE", "ACCESS_RESTORE"]))
+        .filter(
+            AuditEntryModel.action.in_(
+                ["ACCESS_CHANGE", "ACCESS_RESTORE", "TEMPORARY_ACCESS_GRANTED", "TEMPORARY_ACCESS_REVOKED"]
+            )
+        )
         .order_by(AuditEntryModel.timestamp.desc())
-        .limit(30)
+        .limit(40)
     )
     for row in rows:
-        meta = json.loads(row.metadata_json)
+        meta = json.loads(row.metadata_json or "{}")
         if meta.get("userUuid") == user.user_uuid:
+            ts = row.timestamp.isoformat().replace("+00:00", "Z") if row.timestamp else ""
+            if "T" in ts and not ts.endswith("Z") and "+" not in ts and "-" not in ts[10:]:
+                ts += "Z"
+            default_snap = {"role": user.role, "status": user.status, "grant": [], "deny": [], "revision": ""}
             yield dict(
                 id=row.id,
-                at=row.timestamp.isoformat() + "Z",
-                actor=meta["actorId"],
-                reason=meta["reason"],
-                before=meta["before"],
-                after=meta["after"],
+                at=ts,
+                actor=meta.get("actorId") or row.actor,
+                actorName=row.actor,
+                reason=meta.get("reason", row.action.replace("_", " ")),
+                before=meta.get("before", default_snap),
+                after=meta.get("after", default_snap),
                 action=row.action,
             )
 
@@ -182,13 +212,19 @@ def history(db, user):
 def describe(db, user, actor):
     from backend.api.deps import WRITE_PERMISSIONS
 
+    is_super_on_admin = (
+        canonical_role(actor.role) == "SUPER_ADMIN"
+        and canonical_role(user.role) in ADMIN_ROLES
+    )
+    delegable_set = effective_permissions(actor) if is_super_on_admin else (effective_permissions(actor) - ADMIN_ONLY)
     return {
         **policy(user),
         "effective": sorted(effective_permissions(user)),
         "writePermissions": sorted(set(WRITE_PERMISSIONS) | {"SOAR_REQUEST_ACTION", "REVIEW_ALERTS"}),
         "catalog": sorted(ALL_PERMISSIONS),
         "defaults": ROLE_PERMISSIONS,
-        "delegable": sorted(effective_permissions(actor) - ADMIN_ONLY),
+        "delegable": sorted(delegable_set),
+        "locked": sorted(org_restricted_permissions(user.org_id)) if canonical_role(user.role) != "SUPER_ADMIN" else [],
         "history": list(history(db, user)),
     }
 
@@ -208,6 +244,10 @@ def apply_access(db, actor, user, change, restore_id=None):
         raise HTTPException(
             400, "Change this super administrator's role before restricting individual permissions"
         )
+    if role != "SUPER_ADMIN":
+        locked = org_restricted_permissions(user.org_id)
+        if grant & locked:
+            raise HTTPException(403, f"Restricted by organization policy: {', '.join(sorted(grant & locked))}")
     validate_role(actor, role, grant)
     if canonical_role(actor.role) != "SUPER_ADMIN" and (
         set(before["deny"]) - deny
@@ -255,6 +295,7 @@ def apply_access(db, actor, user, change, restore_id=None):
         after=policy(user),
         restoredFrom=restore_id,
     )
+    _notify_user_permissions(user)
 
 
 @router.get("/users")
@@ -323,6 +364,29 @@ def put_access(
     return describe(db, user, actor)
 
 
+@router.post("/users/{user_id}/access/reset")
+def reset_access_defaults(
+    user_id: str,
+    req: Change,
+    db: Session = DB,
+    actor: UserModel = ADMIN,
+    tenant: str = TENANT,
+):
+    """Reset all per-user explicit grants and denies back to role defaults."""
+    user = target(db, actor, tenant, user_id)
+    cur = policy(user)
+    change = AccessChange(
+        revision=req.revision,
+        reason=req.reason,
+        grant=set(),
+        deny=set(),
+        role=cur["role"],
+        status=cur["status"],
+    )
+    apply_access(db, actor, user, change, restore_id="ROLE_DEFAULT_RESET")
+    return describe(db, user, actor)
+
+
 @router.post("/users/{user_id}/access/{entry_id}/rollback")
 def rollback(
     user_id: str,
@@ -336,7 +400,58 @@ def rollback(
     entry = next((h for h in history(db, user) if h["id"] == entry_id), None)
     if not entry:
         raise HTTPException(404, "No matching access change in recent history")
-    change = AccessChange(**{**entry["before"], **req.model_dump()})
+    cur = policy(user)
+    before = entry.get("before") or {}
+    after = entry.get("after") or {}
+
+    b_grant = set(before.get("grant") or [])
+    a_grant = set(after.get("grant") or [])
+    b_deny = set(before.get("deny") or [])
+    a_deny = set(after.get("deny") or [])
+
+    added_g = a_grant - b_grant
+    removed_g = b_grant - a_grant
+    added_d = a_deny - b_deny
+    removed_d = b_deny - a_deny
+
+    if req.permission:
+        target_perm = req.permission.strip().upper()
+        if target_perm not in ALL_PERMISSIONS:
+            raise HTTPException(400, f"Unknown permission code: {target_perm}")
+        scope = {target_perm}
+        added_g &= scope
+        removed_g &= scope
+        added_d &= scope
+        removed_d &= scope
+        if not (added_g or removed_g or added_d or removed_d):
+            raise HTTPException(400, f"Permission '{target_perm}' was not modified in entry {entry_id}")
+
+    cur_grant = set(cur["grant"])
+    cur_deny = set(cur["deny"])
+    new_grant = (cur_grant - added_g) | removed_g
+    new_deny = (cur_deny - added_d) | removed_d
+    # Keep restored grants/denies non-conflicting
+    new_deny -= removed_g
+    new_grant -= removed_d
+
+    new_role = cur["role"]
+    if not req.permission and before.get("role") and before.get("role") != after.get("role"):
+        if cur["role"] == after.get("role"):
+            new_role = before["role"]
+
+    new_status = cur["status"]
+    if not req.permission and before.get("status") and before.get("status") != after.get("status"):
+        if cur["status"] == after.get("status"):
+            new_status = before["status"]
+
+    change = AccessChange(
+        revision=req.revision,
+        reason=req.reason,
+        grant=new_grant,
+        deny=new_deny,
+        role=new_role,
+        status=new_status,
+    )
     apply_access(db, actor, user, change, entry_id)
     return describe(db, user, actor)
 
@@ -358,6 +473,7 @@ def modify(
     tenant: str = TENANT,
 ):
     user = target(db, actor, tenant, user_id)
+    before_profile = {"name": user.name, "department": user.department, "email": user.email, "role": user.role, "status": user.status}
     if req.newUserId and req.newUserId.strip() != user.id:
         raise HTTPException(400, "User IDs are permanent to preserve audit and ownership records")
     if req.name and req.name.strip():
@@ -391,7 +507,17 @@ def modify(
             ),
         )
     else:
-        audit(db, actor, user, "ADMIN_UPDATE_USER", fields=sorted(req.model_fields_set))
+        after_profile = {"name": user.name, "department": user.department, "email": user.email, "role": user.role, "status": user.status}
+        audit(
+            db,
+            actor,
+            user,
+            "ADMIN_UPDATE_USER",
+            fields=sorted(req.model_fields_set),
+            before=before_profile,
+            after=after_profile,
+            reason="Administrative user profile update",
+        )
     return user.to_dict()
 
 
@@ -457,7 +583,7 @@ def revoke_device(
 @router.delete("/users/{user_id}")
 def delete_user(user_id: str, db: Session = DB, actor: UserModel = ADMIN, tenant: str = TENANT):
     user = target(db, actor, tenant, user_id)
-    if actor.role != "SUPER_ADMIN":
+    if canonical_role(actor.role) != "SUPER_ADMIN":
         raise HTTPException(403, "Only a super administrator may delete users")
     for model in (
         SessionModel,
@@ -564,6 +690,7 @@ def grant_temporary_access(
         expiresAt=grant.expires_at.isoformat(),
         reason=grant.reason,
     )
+    _notify_user_permissions(user)
     out = grant.to_dict()
     out["active"] = True
     return out
@@ -587,6 +714,7 @@ def revoke_temporary_access(
     db.commit()
     db.refresh(grant)
     audit(db, actor, user, "TEMPORARY_ACCESS_REVOKED", grantId=grant.id, permissionCode=grant.permission_code)
+    _notify_user_permissions(user)
     out = grant.to_dict()
     out["active"] = False
     return out

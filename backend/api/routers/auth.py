@@ -43,6 +43,7 @@ class LoginRequest(BaseModel):
     identifier: Optional[str] = None
     password: str
     mfaCode: Optional[str] = None
+    recoveryCode: Optional[str] = None
     rememberDevice: Optional[bool] = False
 
 class RegisterRequest(BaseModel):
@@ -113,6 +114,7 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
         if not user:
             record_failed_login(client_ip)
             try:
+                from backend.engine.audit_logger import log_audit_event
                 db.add(LoginAttemptModel(
                     ip_address=client_ip,
                     identifier=id_clean,
@@ -120,6 +122,17 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                     failure_reason="USER_NOT_FOUND",
                 ))
                 db.commit()
+                log_audit_event(
+                    db,
+                    actor=id_clean[:64] or "UNKNOWN",
+                    actor_role="UNKNOWN",
+                    action="USER_LOGIN_FAILED",
+                    entity_type="USER_SESSION",
+                    entity_id="UNKNOWN",
+                    status="FAILED",
+                    org_id="ORG-CYBERSHARK",
+                    metadata={"ip": client_ip, "reason": "USER_NOT_FOUND"},
+                )
             except Exception:
                 db.rollback()
             verify_password("dummy_password", "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$P5E338N/N6N98g==")
@@ -136,6 +149,21 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 locked_until_dt = locked_until_dt.replace(tzinfo=datetime.timezone.utc)
             if locked_until_dt > now:
                 remaining = int((locked_until_dt - now).total_seconds())
+                try:
+                    from backend.engine.audit_logger import log_audit_event
+                    log_audit_event(
+                        db,
+                        actor=user.name or user.email,
+                        actor_role=user.role,
+                        action="USER_LOGIN_FAILED",
+                        entity_type="USER_SESSION",
+                        entity_id=user.id,
+                        status="FAILED",
+                        org_id=user.org_id,
+                        metadata={"ip": client_ip, "reason": "ACCOUNT_LOCKED", "retryAfterSeconds": remaining},
+                    )
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail=f"Account locked due to consecutive failed attempts. Try again in {remaining} seconds.",
@@ -143,6 +171,21 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
 
         # 4. Check account active status
         if user.status != "ACTIVE":
+            try:
+                from backend.engine.audit_logger import log_audit_event
+                log_audit_event(
+                    db,
+                    actor=user.name or user.email,
+                    actor_role=user.role,
+                    action="USER_LOGIN_FAILED",
+                    entity_type="USER_SESSION",
+                    entity_id=user.id,
+                    status="FAILED",
+                    org_id=user.org_id,
+                    metadata={"ip": client_ip, "reason": f"ACCOUNT_{user.status}"},
+                )
+            except Exception:
+                pass
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Account is deactivated or suspended. Contact security administrator.",
@@ -183,13 +226,51 @@ def login(creds: LoginRequest, request: Request, db: Session = Depends(get_db)):
                 detail="Invalid credentials",
             )
 
-        # 5B. Enforce RFC 6238 TOTP MFA if enabled on user account
+        # 5B. Enforce RFC 6238 TOTP MFA (or single-use MFA recovery code) if enabled
         if user.mfa_enabled and user.mfa_secret:
-            if not creds.mfaCode or not _verify_totp(user.mfa_secret, creds.mfaCode):
+            used_recovery = False
+            totp_ok = bool(creds.mfaCode and _verify_totp(user.mfa_secret, creds.mfaCode))
+            if not totp_ok:
+                rec_candidate = creds.recoveryCode or (
+                    creds.mfaCode if (creds.mfaCode and "-" in creds.mfaCode) else None
+                )
+                if rec_candidate and _consume_recovery_code(db, user, rec_candidate):
+                    used_recovery = True
+                    try:
+                        from backend.engine.audit_logger import log_audit_event
+                        log_audit_event(
+                            db,
+                            actor=user.name or user.email,
+                            actor_role=user.role,
+                            action="MFA_RECOVERY_CODE_USED",
+                            entity_type="USER",
+                            entity_id=user.id,
+                            status="SUCCESS",
+                            org_id=user.org_id,
+                            metadata={"ip": client_ip},
+                        )
+                    except Exception:
+                        pass
+            if not totp_ok and not used_recovery:
                 record_failed_login(client_ip)
+                try:
+                    from backend.engine.audit_logger import log_audit_event
+                    log_audit_event(
+                        db,
+                        actor=user.name or user.email,
+                        actor_role=user.role,
+                        action="USER_LOGIN_FAILED",
+                        entity_type="USER_SESSION",
+                        entity_id=user.id,
+                        status="FAILED",
+                        org_id=user.org_id,
+                        metadata={"ip": client_ip, "reason": "INVALID_MFA_CODE"},
+                    )
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Valid MFA authenticator code required",
+                    detail="Valid MFA authenticator code or recovery code required",
                 )
 
         # 6. Reset failed attempts on success
@@ -478,6 +559,21 @@ def revoke_user_session(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot revoke another user's session")
     sess.is_revoked = True
     db.commit()
+    try:
+        from backend.engine.audit_logger import log_audit_event
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="USER_SESSION_REVOKED",
+            entity_type="USER_SESSION",
+            entity_id=session_id,
+            status="SUCCESS",
+            org_id=current_user.org_id,
+            metadata={"reason": "Self-service session revocation"},
+        )
+    except Exception:
+        pass
     return {"success": True, "message": "Session revoked."}
 
 @router.get("/trusted-devices")
@@ -501,6 +597,21 @@ def revoke_trusted_device(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot revoke another user's device")
     dev.is_revoked = True
     db.commit()
+    try:
+        from backend.engine.audit_logger import log_audit_event
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="USER_TRUSTED_DEVICE_REVOKED",
+            entity_type="TRUSTED_DEVICE",
+            entity_id=device_id,
+            status="SUCCESS",
+            org_id=current_user.org_id,
+            metadata={"reason": "Self-service trusted device revocation"},
+        )
+    except Exception:
+        pass
     return {"success": True, "message": "Trusted device revoked."}
 
 @router.post("/refresh")
@@ -676,6 +787,21 @@ def bootstrap_admin(req: BootstrapAdminRequest, db: Session = Depends(get_db)):
     )
     db.add(admin_user)
     db.commit()
+    try:
+        from backend.engine.audit_logger import log_audit_event
+        log_audit_event(
+            db,
+            actor=admin_user.name or admin_user.email,
+            actor_role="SUPER_ADMIN",
+            action="SUPER_ADMIN_BOOTSTRAPPED",
+            entity_type="USER",
+            entity_id=admin_user.id,
+            status="SUCCESS",
+            org_id=admin_user.org_id,
+            metadata={"email": admin_user.email, "reason": "Initial administrator bootstrap"},
+        )
+    except Exception:
+        pass
     return {"success": True, "message": "First administrator successfully created."}
 
 def _generate_totp_secret() -> str:
@@ -702,6 +828,36 @@ def _verify_totp(secret: str, code: str, window: int = 1) -> bool:
     now_step = int(time.time() // 30)
     return any(_compute_totp(secret, now_step + delta) == code.strip() for delta in range(-window, window + 1))
 
+
+def _generate_recovery_codes(count: int = 8) -> tuple[List[str], List[str]]:
+    import secrets
+    plain_codes: List[str] = []
+    hashed_codes: List[str] = []
+    for _ in range(count):
+        raw = secrets.token_hex(4).upper()
+        code = f"{raw[:4]}-{raw[4:]}"
+        plain_codes.append(code)
+        hashed_codes.append(hashlib.sha256(code.encode("utf-8")).hexdigest())
+    return plain_codes, hashed_codes
+
+
+def _consume_recovery_code(db: Session, user: UserModel, code: str) -> bool:
+    norm = (code or "").strip().upper()
+    if not norm:
+        return False
+    cand_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    try:
+        stored = json.loads(getattr(user, "mfa_recovery_codes_json", "[]") or "[]")
+    except Exception:
+        stored = []
+    if cand_hash not in stored:
+        return False
+    stored = [h for h in stored if h != cand_hash]
+    user.mfa_recovery_codes_json = json.dumps(stored)
+    db.commit()
+    return True
+
+
 class MFACodeRequest(BaseModel):
     code: str
 
@@ -721,9 +877,34 @@ def setup_mfa(current_user: UserModel = Depends(get_current_user), db: Session =
 def enable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
     if not current_user.mfa_secret or not _verify_totp(current_user.mfa_secret, req.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
+    plain_codes, hashed_codes = _generate_recovery_codes(8)
     current_user.mfa_enabled = True
+    current_user.mfa_recovery_codes_json = json.dumps(hashed_codes)
     log_audit_event(db,current_user.id,current_user.role,"MFA_ENABLED","USER",current_user.id,org_id=current_user.org_id)
-    return {"mfaEnabled": True}
+    return {"mfaEnabled": True, "recoveryCodes": plain_codes}
+
+
+@router.post("/mfa/recovery-codes/regenerate")
+def regenerate_mfa_recovery_codes(
+    req: MFACodeRequest,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not current_user.mfa_enabled or not current_user.mfa_secret or not _verify_totp(current_user.mfa_secret, req.code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Valid TOTP code required to regenerate recovery codes")
+    plain_codes, hashed_codes = _generate_recovery_codes(8)
+    current_user.mfa_recovery_codes_json = json.dumps(hashed_codes)
+    log_audit_event(
+        db,
+        current_user.id,
+        current_user.role,
+        "MFA_RECOVERY_CODES_REGENERATED",
+        "USER",
+        current_user.id,
+        org_id=current_user.org_id,
+    )
+    return {"recoveryCodes": plain_codes}
+
 
 @router.post("/mfa/disable")
 def disable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -731,6 +912,7 @@ def disable_mfa(req: MFACodeRequest, current_user: UserModel = Depends(get_curre
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP verification code")
     current_user.mfa_enabled = False
     current_user.mfa_secret = None
+    current_user.mfa_recovery_codes_json = "[]"
     log_audit_event(db,current_user.id,current_user.role,"MFA_DISABLED","USER",current_user.id,org_id=current_user.org_id)
     return {"mfaEnabled": False}
 

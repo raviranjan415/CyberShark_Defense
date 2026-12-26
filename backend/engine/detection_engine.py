@@ -784,7 +784,24 @@ class DetectionEngine:
                 return
             matched = True
         else:
-            ast = csql_engine.parse(logic_str)
+            eval_logic = logic_str
+            if r_type == "SIGMA":
+                try:
+                    cfg_meta = json.loads(getattr(rule, "rule_config_json", "{}") or "{}")
+                except Exception:
+                    cfg_meta = {}
+                if cfg_meta.get("compiledCsql"):
+                    eval_logic = str(cfg_meta["compiledCsql"])
+                elif "detection:" in logic_str or "title:" in logic_str:
+                    from backend.engine.sigma_compiler import validate_and_compile_sigma
+                    sig = validate_and_compile_sigma(logic_str)
+                    if not sig.get("valid"):
+                        return
+                    eval_logic = sig["compiledCsql"]
+                else:
+                    from backend.api.routers.detections import _legacy_expr_to_csql
+                    eval_logic = _legacy_expr_to_csql(logic_str)
+            ast = csql_engine.parse(eval_logic)
             if not ast.get("valid") or not ast.get("stages"):
                 return
             first_stage = ast["stages"][0]
@@ -1110,7 +1127,6 @@ class DetectionEngine:
         if now_epoch - last_fired < cooldown:
             return
 
-        self._dedup_cache[dedup_key] = now_epoch
         alert_id = f"ALT-{uuid.uuid4().hex[:8].upper()}"
 
         db = SessionLocal()
@@ -1119,6 +1135,28 @@ class DetectionEngine:
                 alert_id="ALT-"+hashlib.sha256(json.dumps([org_id,rule_id,entity_key,strict_evaluation.get()]).encode()).hexdigest()[:40]
                 if db.get(AlertModel,alert_id):
                     return
+            elif last_fired == 0 and cooldown > 0:
+                cutoff = now.replace(tzinfo=None) - datetime.timedelta(seconds=cooldown)
+                recent_alerts = db.query(AlertModel).filter(
+                    AlertModel.org_id == org_id,
+                    AlertModel.title == title,
+                    AlertModel.asset_hostname == host,
+                    AlertModel.timestamp >= cutoff,
+                ).limit(50).all()
+                ev_set = {str(x) for x in (evidence_ids or []) if x}
+                for existing in recent_alerts:
+                    try:
+                        existing_evs = {
+                            str(x)
+                            for x in (json.loads(existing.evidence_ids) if existing.evidence_ids else [])
+                            if x
+                        }
+                    except Exception:
+                        existing_evs = set()
+                    if (ev_set and (ev_set & existing_evs)) or (not ev_set and existing.description == description):
+                        self._dedup_cache[dedup_key] = now_epoch
+                        return
+            self._dedup_cache[dedup_key] = now_epoch
             alert = AlertModel(
                 id=alert_id,
                 org_id=org_id,

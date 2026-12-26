@@ -120,6 +120,14 @@ class CyberSharkWebSocketService {
             this.lastPongAt = Date.now();
             return;
           }
+          if (raw.type === 'permissions_updated') {
+            const payload = (raw as { payload?: { effective?: string[] } }).payload;
+            if (payload?.effective && !payload.effective.includes('VIEW_EVENTS')) {
+              this.activeFilter = '';
+              this.sendFilter('');
+            }
+            window.dispatchEvent(new CustomEvent('cybershark:permission_sync_required', { detail: payload }));
+          }
           this.notifySubscribers(raw as WebSocketMessage);
         } catch (e) {
           console.error('Failed to parse WebSocket message', e);

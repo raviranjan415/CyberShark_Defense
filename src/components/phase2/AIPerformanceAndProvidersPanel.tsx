@@ -38,6 +38,55 @@ export const AIPerformanceAndProvidersPanel: React.FC<{ canManageSettings: boole
     retry: false,
   });
 
+  const datasetsQ = useQuery({
+    queryKey: ['ai-datasets'],
+    queryFn: aiApi.listDatasets,
+    retry: false,
+  });
+
+  const snapshotMut = useMutation({
+    mutationFn: () =>
+      aiApi.createDatasetSnapshot({
+        name: `Eval Snapshot ${new Date().toISOString().slice(0, 10)}`,
+        version: '2.0.1',
+        datasetSplit: split === 'all' ? 'holdout' : split,
+      }),
+    onSuccess: (res) => {
+      setMsg(`Created versioned dataset ${res.id} (sha256=${String(res.sha256Manifest).slice(0, 12)}...).`);
+      setErr(null);
+      qc.invalidateQueries({ queryKey: ['ai-datasets'] });
+    },
+    onError: (e: any) => setErr(String(e?.response?.data?.detail || e?.message || 'Dataset snapshot failed')),
+  });
+
+  const compareMut = useMutation({
+    mutationFn: () =>
+      aiApi.compareCandidateModel({
+        candidateVersion: '2.1.0-candidate',
+        baselineVersion: '2.0.0',
+        datasetId: datasetsQ.data?.datasets?.[0]?.id,
+      }),
+    onSuccess: (res) => {
+      setMsg(`Evaluated candidate 2.1.0 vs 2.0.0: status=${res.status}.`);
+      setErr(null);
+      qc.invalidateQueries({ queryKey: ['ai-datasets'] });
+    },
+    onError: (e: any) => setErr(String(e?.response?.data?.detail || e?.message || 'Candidate comparison failed')),
+  });
+
+  const promoActionMut = useMutation({
+    mutationFn: ({ id, act }: { id: string; act: 'approve' | 'rollback' }) =>
+      act === 'approve'
+        ? aiApi.approvePromotion(id, 'Approved via SOC AI Governance Console')
+        : aiApi.rollbackPromotion(id, 'Rolled back to baseline via SOC AI Console'),
+    onSuccess: (res) => {
+      setMsg(`Model promotion ${res.id}: ${res.status}.`);
+      setErr(null);
+      qc.invalidateQueries({ queryKey: ['ai-datasets'] });
+    },
+    onError: (e: any) => setErr(String(e?.response?.data?.detail || e?.message || 'Promotion action failed')),
+  });
+
   const addProviderMut = useMutation({
     mutationFn: () =>
       aiApi.upsertProvider({
@@ -159,7 +208,7 @@ export const AIPerformanceAndProvidersPanel: React.FC<{ canManageSettings: boole
       )}
 
       {/* Confusion Matrix & Classification Metrics */}
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
+      <div className="grid grid-cols-2 md:grid-cols-7 gap-2.5">
         <div className="bg-[#080d17] border border-[#182235] rounded p-3">
           <div className="text-[10px] text-slate-400">PRECISION</div>
           <div className="text-lg font-bold text-cyan-300 mt-0.5">{fmtMetric(perf?.precision)}</div>
@@ -175,6 +224,10 @@ export const AIPerformanceAndProvidersPanel: React.FC<{ canManageSettings: boole
         <div className="bg-[#080d17] border border-[#182235] rounded p-3">
           <div className="text-[10px] text-slate-400">FALSE POSITIVE RATE</div>
           <div className="text-lg font-bold text-amber-300 mt-0.5">{fmtMetric(perf?.falsePositiveRate)}</div>
+        </div>
+        <div className="bg-[#080d17] border border-[#182235] rounded p-3">
+          <div className="text-[10px] text-slate-400">ABSTENTION RATE</div>
+          <div className="text-lg font-bold text-purple-300 mt-0.5">{fmtMetric(perf?.abstentionRate)}</div>
         </div>
         <div className="bg-[#080d17] border border-[#182235] rounded p-3">
           <div className="text-[10px] text-slate-400">CITATION ACCURACY</div>
@@ -227,7 +280,46 @@ export const AIPerformanceAndProvidersPanel: React.FC<{ canManageSettings: boole
         <Button variant="secondary" size="xs" isLoading={addEvalMut.isPending} onClick={() => addEvalMut.mutate()}>
           Add Eval Sample
         </Button>
+        <Button variant="secondary" size="xs" isLoading={snapshotMut.isPending} onClick={() => snapshotMut.mutate()}>
+          Snapshot Versioned Dataset
+        </Button>
+        <Button variant="secondary" size="xs" isLoading={compareMut.isPending} onClick={() => compareMut.mutate()}>
+          Compare Candidate vs Baseline
+        </Button>
       </div>
+
+      {/* Controlled Model Promotion & Rollback Gate */}
+      {(datasetsQ.data?.datasets?.length || datasetsQ.data?.promotions?.length) ? (
+        <div className="bg-[#080d17] border border-[#182235] rounded p-3 space-y-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-cyan-300">VERSIONED DATASETS &amp; CONTROLLED PROMOTIONS</span>
+            <span className="text-slate-400">
+              Datasets: {datasetsQ.data?.datasets?.length || 0} · Promotions require human review
+            </span>
+          </div>
+          {(datasetsQ.data?.promotions || []).slice(0, 4).map((pr: any) => (
+            <div key={pr.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-[#182235] pt-2">
+              <div>
+                <strong className="text-slate-100">{pr.candidateVersion}</strong> vs {pr.baselineVersion} ·{' '}
+                <span className="text-amber-300">{pr.status}</span>
+                {pr.decisionNote && <span className="text-slate-400 block">{pr.decisionNote}</span>}
+              </div>
+              <div className="flex gap-1.5">
+                {pr.status !== 'APPROVED_PROMOTED' && (
+                  <Button size="xs" variant="primary" isLoading={promoActionMut.isPending} onClick={() => promoActionMut.mutate({ id: pr.id, act: 'approve' })}>
+                    Approve Promotion
+                  </Button>
+                )}
+                {pr.status === 'APPROVED_PROMOTED' && (
+                  <Button size="xs" variant="secondary" isLoading={promoActionMut.isPending} onClick={() => promoActionMut.mutate({ id: pr.id, act: 'rollback' })}>
+                    Rollback Model
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {/* Multi-Provider Registry */}
       <div className="space-y-2">

@@ -115,6 +115,22 @@ export interface MitreLiveMatrixResponse {
   engine_error?: string | null;
   indexer_connected: boolean;
   indexer_error?: string | null;
+  provenance?: {
+    framework: string;
+    releaseVersion: string;
+    sourceUrl: string;
+    retrievedAt: string;
+    historicalVersions?: Array<{ version: string; released: string; notes: string }>;
+  };
+  coverage?: {
+    totalCatalogTechniques: number;
+    activelyMappedTechniques: number;
+    testedTechniques: number;
+    availableTelemetryTechniques: number;
+    observedDetectionsCount: number;
+    unclassifiedFindings: number;
+    coveragePercentage: number;
+  };
   tactics: Array<Record<string, any>>;
   techniques: Array<{
     id: string;
@@ -342,6 +358,19 @@ export const detectionEngineApi = {
       };
     }
     const response = await apiClient.get<MitreLiveMatrixResponse>('/mitre/live-matrix');
+    return response.data;
+  },
+
+  async getOwaspCatalogs(): Promise<any> {
+    const response = await apiClient.get('/mitre/owasp');
+    return response.data;
+  },
+
+  async exportFrameworks(format: 'csv' | 'pdf'): Promise<Blob> {
+    const response = await apiClient.get('/mitre/frameworks/export', {
+      params: { format },
+      responseType: 'blob',
+    });
     return response.data;
   },
 };

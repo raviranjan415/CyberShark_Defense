@@ -1,0 +1,155 @@
+{
+  "product": "CyberShark Defense",
+  "validationDate": "2026-12-26",
+  "gitBaseline": {
+    "branch": "main",
+    "localCheckpointCommit": "4a782971cd065a971dce36a44d33c945a213fc93",
+    "remoteOriginMainCommit": "517a4ee90b1f2187a0a38c79e8811a8d887f265d",
+    "pushedToOriginMain": false
+  },
+  "releaseArchive": {
+    "filename": "CyberShark_Defense_Lightweight_Final.zip",
+    "path": "C:\\Users\\acer\\.gemini\\antigravity\\brain\\4a260c1a-2427-4e57-adf0-e7cb433c17ef\\scratch\\clean_release_stage\\CyberShark_Defense_Lightweight_Final.zip",
+    "bytes": 2130659,
+    "sizeMb": 2.03,
+    "sha256": "94091d5d62e3537649a4614eb3a41fab88ae008affde4c6c641007bc5d326397",
+    "stagedFileCount": 508,
+    "sha256SumsVerifiedCount": 507,
+    "installedTreeSizeMb": 7.25,
+    "productionRequirementsCount": 18,
+    "excludedDevAndTestDirectories": [
+      "tests/",
+      "requirements-dev.txt",
+      "pytest.ini",
+      "src/mocks/",
+      "src/services/mock/",
+      "docs/",
+      "scripts/benchmark_phase3.py",
+      "scripts/build_phase3_pdf.py",
+      "scripts/generate_phase3_artifacts.py",
+      "scripts/smoke_forwarder_recovery.py",
+      "data/",
+      "*.db",
+      "*.db-shm",
+      "*.db-wal",
+      ".env"
+    ],
+    "forbiddenFilesInRelease": [],
+    "distMockHits": [],
+    "srcMockHits": [],
+    "wazuhUiHits": []
+  },
+  "externalCleanInstallVerification": {
+    "verdict": "PASS",
+    "blockedPythonModulesViaSitecustomize": [
+      "pytest",
+      "pyotp",
+      "apscheduler",
+      "sigma"
+    ],
+    "startupSeconds": 6.73,
+    "restartSeconds": 4.32,
+    "idleRssMb": 134.68,
+    "activeRssMb": 143.0,
+    "checks": {
+      "uiServedCleanly": true,
+      "forwarderIngestAndCsql": {
+        "hits": 1,
+        "csqlLatencyMs": 33.16
+      },
+      "permissionsDeltaRollback": true,
+      "soarTakeoverResume": true,
+      "removedDepsReplacements": {
+        "retention7d": true,
+        "stdlibScheduler": true,
+        "mfaRecoverySingleUse": true,
+        "sigmaYamlNative": true
+      },
+      "archiveListingAndSearchabilityVerified": true,
+      "complianceMitreAudit": {
+        "auditValid": true,
+        "checkedCount": 25
+      },
+      "restartPersistence": {
+        "persistedHits": 1,
+        "mfaEnforcedAfterRestart": true
+      }
+    }
+  },
+  "automatedSuiteSummary": {
+    "totalCollected": 320,
+    "passed": 319,
+    "failed": 0,
+    "skipped": 1,
+    "skippedTests": [
+      {
+        "nodeId": "tests/test_cybershark_full_production_e2e.py::test_stage7_live_engine_and_indexer_connectivity",
+        "reason": "External CyberShark Engine (:55000) / Indexer (:9200) offline on workstation"
+      }
+    ],
+    "sandboxPassCount": 318,
+    "unsandboxedLivePyPIInstallerE2E": "PASSED (test_windows_install_ps1_checksum_mismatch_and_fresh_powershell_e2e, 42.81s)",
+    "typeScriptBuild": "0 errors (tsc.cmd --noEmit exit 0)",
+    "runtimeWarningFilter": "-W error::RuntimeWarning (0 runtime warnings)"
+  },
+  "wave2PendingRequirementsSummary": {
+    "sixtyMinuteForwarderSoak": {
+      "measuredDurationSeconds": 3639.38,
+      "measuredDurationMinutes": 60.66,
+      "outageDurationSeconds": 302.07,
+      "windowsTraceableFileConfirmed": "238/238 (0 missing, 3 rotations)",
+      "windowsLiveOsChannelEvents": "135 events across 9 channels",
+      "wsl2JournaldTraceableConfirmed": "178/178 (0 missing, 580/580 delivered)",
+      "duplicateEventIdsFound": 0,
+      "reconnectedAndDrainedCleanly": true
+    },
+    "concurrencyBenchmark250": {
+      "beforeP50Ms": 2448.59,
+      "afterP50Ms": 306.2,
+      "beforeP95Ms": 5538.86,
+      "afterP95Ms": 1475.47,
+      "beforeRps": 41.53,
+      "afterRps": 257.68,
+      "errors": 0
+    },
+    "zeroLeakageAiValidation": {
+      "activeModel": "mlp_neural (unseen OTRF F1=0.7489, PR-AUC=0.7994, FP/1k=0.0)",
+      "autoencoderOtrfRecallImprovement": "0.0476 -> 0.6056 (Exp A) / 0.6620 (Exp B), kept EVALUATED_DISABLED",
+      "gruSequenceNumpyEval": "Unseen OTRF PR-AUC=0.8130 F1=0.7073; Unseen BOTS Time/Source F1=0.9630 FP/1k=0.056",
+      "datasetsIntegrated": [
+        "OTRF_SECURITY (21,277)",
+        "SPLUNK_BOTS (37,174 synced / 29,174 Exp A / 18,027 Exp B)"
+      ]
+    },
+    "searchableSevenDayArchives": {
+      "endpoints": [
+        "GET /api/v1/system-health/archives",
+        "GET /api/v1/system-health/archives/search",
+        "GET /api/v1/system-health/archives/{archive_id}/events"
+      ],
+      "sha256IntegrityVerified": true
+    }
+  },
+  "playwrightBrowserQaSummary": {
+    "passed": true,
+    "isolatedContextsUsed": true,
+    "personasVerifiedCount": 9,
+    "b11DynamicToggleModulesPassed": "8/8",
+    "interactiveRoutesVerified": "24/24",
+    "pageErrorsCount": 0,
+    "failed5xxCount": 0,
+    "responsiveViewportsClean": [
+      "desktop_1440 (1440===1440)",
+      "mobile_390 (390===390)"
+    ]
+  },
+  "honestBlockedOrUnavailableScopes": [
+    "External Engine (:55000), OpenSearch (:9200), & distributed PostgreSQL cluster (BLOCKED/OFFLINE)",
+    "Paid cloud LLM inference keys (OPENAI/GEMINI/ANTHROPIC) (UNTESTED)",
+    "PyTorch DLL import on host (`torch 2.16.0+cpu _C.pyd` blocked by Windows Application Control/WDAC; pure-NumPy BPTT GRU evaluated cleanly without runtime PyTorch)",
+    "Windows Sysmon channel (`Microsoft-Windows-Sysmon/Operational`, NOT APPLICABLE — Win32 error 15007) & non-admin `Security` channel (BLOCKED_PRIVILEGE)",
+    "Independent second physical hardware device (BLOCKED — WSL2 Ubuntu 6.18.58.1 shares physical laptop hardware)",
+    "Microsoft GUIDE (`AUTH_REQUIRED_KAGGLE`) & LANL Cyber1 (`GATED_PORTAL_TERMS` / `/data-fence/` + 12 GB); full 6.1 GB Splunk BOTS pre-indexed `.tgz` skipped in favor of official `botsv1` JSON-by-sourcetype feeds",
+    "Undefined acronym 'LCS'"
+  ]
+}

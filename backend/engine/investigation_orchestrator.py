@@ -483,7 +483,7 @@ class EvidenceAwareInvestigationOrchestrator:
             2,
         ) if completed_jobs else 0.0
 
-        failed_actions = sum(1 for a in actions if a.approval_status == "FAILED")
+        failed_actions = sum(1 for a in actions if a.approval_status in ("FAILED", "DISPATCH_FAILED"))
         failure_rate = round((failed_actions / max(len(actions), 1)) * 100, 2)
 
         return {

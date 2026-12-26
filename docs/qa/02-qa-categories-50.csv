@@ -1,0 +1,51 @@
+category_id,category_name,status,evidence_type,result_summary
+QA-01,Functional & Regression Unit Testing,PASS,PROJECT TESTS,"307 passed, 1 skipped (live_engine), 1 deselected in sandbox + 5/5 installer/FPFN unsandboxed"
+QA-02,Smoke & Health Readiness Testing,PASS,REAL SERVICE,"/health 200 (22.95ms p50), /ready 200 (schema compatible=true)"
+QA-03,Authentication & Fail-Closed Security,PASS,REAL SERVICE,"Unauth 401, wrong password 401, auto-seeded random production credential"
+QA-04,Password & Brute-Force Lockout Protection,PASS,PROJECT TESTS,Verified in test_rbac_and_lockout.py + auth.py Argon2id hashing
+QA-05,MFA & Trusted Device Lifecycle,PASS,PROJECT TESTS,Verified in test_rbac_and_lockout.py & test_master_qa_remediation.py
+QA-06,Role-Based Access Control (10 Canonical Roles),PASS,REAL SERVICE,Exact matrix tested in test_access_and_triage.py & live staging L1/L2/L3/Manager/Auditor
+QA-07,One-Click Access Editor & Delta Rollback,PASS,REAL SERVICE,Granted VIEW_PROVENANCE + denied SEARCH -> delta rollback kept THREAT_HUNTING & unrelated deny
+QA-08,Org Policy Restrictions & Privilege Escalation Guard,PASS,REAL SERVICE,Blocked granting MANAGE_USERS when org policy restricted permission
+QA-09,Temporary Expiring Permission Grants,PASS,REAL SERVICE,POST /users/{id}/temporary-access 201 verified in B10_B12
+QA-10,Real-Time Permission Sync (WebSocket),PASS,REAL SERVICE,ws://127.0.0.1:18080/ws delivered permissions_updated frame on REST access change
+QA-11,Multi-Tenant Data Isolation (Org A vs Org B),PASS,REAL SERVICE,"Cross-org incidents (403), SOAR runs (404), rules (0 leaked), chat (403), search (0 hits)"
+QA-12,Windows Native Event Log Collection,PASS,REAL SERVICE,50 live Windows PowerShell events collected & shipped post-cursor priming
+QA-13,Linux / FileTailer Real-Time Log Tailing,PASS,REAL SERVICE,FileTailerCollector captured appended syslog marker & indexed to CSQL
+QA-14,Forwarder Disk-Bounded Queue & Outage Recovery,PASS,REAL SERVICE,60 events queued while offline -> queue reopened -> 60/60 drained cleanly -> 60 CSQL hits
+QA-15,Single-Use Enrollment Token & Replay Prevention,PASS,REAL SERVICE,Token replay immediately rejected during B02 enrollment check
+QA-16,"Forwarder Suspend, Unsuspend & Revocation",PASS,REAL SERVICE,Suspend 403/reject -> unsuspend 200 resume -> revoke permanent 403
+QA-17,Silent Telemetry Source Alerting & Recovery,PASS,REAL SERVICE,PUT /collection-health/{id}/expectation + sweep opened 1 deduplicated GAP alert -> resolved on event
+QA-18,Wire Bandwidth & Gzip Telemetry Compression,PASS,REAL SERVICE,"43,300 raw bytes compressed to 5,211 wire bytes (88.0% reduction, 0.12 ratio)"
+QA-19,Event Normalization & DLQ Quarantine,PASS,PROJECT TESTS,Verified in test_stage7_fp_fn_and_pipeline_validation.py (malformed lines quarantined cleanly)
+QA-20,Database Schema Migration & Persistence Across Restart,PASS,REAL SERVICE,SQLite migrations idempotent; events & users persisted across staging & clean-release restarts
+QA-21,CSQL Lexical/AST Compiler & Field Aliasing,PASS,REAL SERVICE,"Stats, top, timechart, zero-hit, and invalid syntax HTTP 400 verified"
+QA-22,CSQL Export & Auditing,PASS,REAL SERVICE,CSV export 200 + audited in ledger
+QA-23,"Deterministic Single-Event, Threshold & Sequence Detections",PASS,REAL SERVICE,"SSH brute force threshold + sequence, -enc PowerShell, mimikatz, watchlist IOC fired on live server"
+QA-24,Detection Worker Restart Deduplication,PASS,REAL SERVICE,Verified DB evidence-overlap dedup after clearing _dedup_cache across simulated worker restart
+QA-25,Alert False-Positive & False-Negative Benchmark,PASS,REAL SERVICE,"Live labeled corpus: 3/3 attack groups detected, 0/10 benign baseline false positives"
+QA-26,Rule Versioning & Mandatory Backtest Gate,PASS,REAL SERVICE,"Rule 1.0.0->1.0.1; proposal apply blocked (400) before backtest, allowed (200) after + rollback"
+QA-27,Incident Lifecycle & Mandatory Closure Classification,PASS,REAL SERVICE,"L1 403 block, L2->L3->Manager escalation, True Positive closure & reopen verified"
+QA-28,SOAR 3 Execution Modes & 12 Controls,PASS,REAL SERVICE,"MANUAL, AI_ASSISTED, AUTO_EXECUTE + ask-ai/accept/edit/skip/retry/pause/resume/takeover/stop/rollback"
+QA-29,SOAR Mid-Flight Takeover & Non-Duplicating Resume,PASS,REAL SERVICE,Active step 2 reconciled to HUMAN takeover; resume skipped completed step 0 without re-execution
+QA-30,SOAR Compensation Failure & Irreversibility Honesty,PASS,REAL SERVICE,KILL_PROCESS rollback reported IRREVERSIBLE_NOT_REVERSED (reversed=False); failure->PARTIALLY_COMPLETED
+QA-31,Cryptographic SHA-256 Hash-Chained Audit Ledger,PASS,REAL SERVICE,337 Org A entries + Org B verified valid=True with zero tampered rows
+QA-32,Read-Only Auditor Reconstruction & Export,PASS,REAL SERVICE,"Auditor read 337 entries, exported CSV, and received 403 on user/SOAR mutation endpoints"
+QA-33,Secret Redaction in Audit Logs & AI Sanitization,PASS,CODE + TESTS,_sanitize_audit_metadata & AI context PII redaction verified in code & unit tests
+QA-34,MITRE ATT&CK v15.1 Provenance & Separated Coverage,PASS,REAL SERVICE,"Verified mapped (3/7), tested (0), telemetry (7), observed detections (3), unclassified (2)"
+QA-35,OWASP Web Top 10 & LLM Top 10 Mapping + Exports,PASS,REAL SERVICE,10 Web + 10 LLM items returned + valid %PDF binary & CSV exports
+QA-36,Multi-Jurisdiction Regulatory Compliance (India/EU/US),PASS,REAL SERVICE,"DPDPA/CERT-In 6h, GDPR/NIS2/DORA, CCPA/HIPAA/FTC Safeguards with autoSubmitted=false drafts"
+QA-37,AI Performance Matrix & Abstention Rate,PASS,REAL SERVICE,"Holdout precision=0.8, recall=0.8, specificity=0.75, F1=0.8, abstentionRate=0.1"
+QA-38,"AI Dataset Snapshots, Model Compare, Promote & Rollback",PASS,REAL SERVICE,Created dataset snapshot -> compare -> APPROVED_PROMOTED -> ROLLED_BACK
+QA-39,Per-Investigation Level-Gated AI Inventory Reports,PASS,REAL SERVICE,L2 request for L3 report blocked from self-allowing (403); L3 generated PDF zero Wazuh leak
+QA-40,Internal SOC Chat & Artifact Sharing Channels,PASS,REAL SERVICE,"War room created, dossier shared, L1 unread counter incremented, Org B blocked (403)"
+QA-41,Model Context Protocol (MCP) Server & RBAC Enforcement,PASS,REAL SERVICE,18 MCP tools listed via JSON-RPC; l2 denied admin collection-health; admin succeeded
+QA-42,API Latency Performance Profiling,PASS,REAL SERVICE,/health p50=22.44ms; /events p50=54.3ms; CSQL p50=84.91ms
+QA-43,Concurrent Load Stress Testing (10/100/250 reqs),PASS,REAL SERVICE,"250/250 requests succeeded in 3.92s (63.7 RPS, 0 errors)"
+QA-44,High-Volume Ingestion & 10k Query Benchmark,PASS,REAL SERVICE,"10,000 events ingested in 11.52s (868.2 EPS); 10k CSQL p50=1932.36ms"
+QA-45,Memory & Resource Consumption Profiling,PASS,REAL SERVICE,Clean server idle 133.21MB / active 140.78MB; Forwarder idle 43.32MB
+QA-46,Frontend TypeScript & Vite Bundle Verification,PASS,COMPILER,Dev tsc&&vite build exit 0; Clean release mock-free build exit 0
+QA-47,Zero Mock & Zero Third-Party Brand Hygiene,PASS,STATIC ANALYSIS,0 Wazuh strings in UI/dist; 0 mock references in Clean Release dist/assets/*.js & src/
+QA-48,Interactive Browser Two-Session DOM QA,BLOCKED,BLOCKED,Host Chrome lacked DevToolsActivePort (chrome://inspect/#remote-debugging not enabled)
+QA-49,External Wazuh Manager / OpenSearch Live Cluster,BLOCKED,BLOCKED,External hosts (:55000 / :9200) not deployed locally in test workstation; mocked/skipped cleanly
+QA-50,Clean Customer Release Packaging & Isolated Verification,PASS,REAL SERVICE,"Clean ZIP 1.98MB, 502 SHA256SUMS verified, pytest/pyotp blocked, all E2E PASS"

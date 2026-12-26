@@ -1,0 +1,29 @@
+{
+  "serverStartupSeconds": 5.41,
+  "serverIdleRssMb": 132.75,
+  "serverIdleCpuPct": 0.0,
+  "serverActiveRssMb": 136.75,
+  "serverActiveCpuPct": 0.0,
+  "standaloneForwarderRssMb": 50.84,
+  "standaloneForwarderCpuPct": 0.0,
+  "ingest50EventsLatencyMs": 59.96,
+  "csqlStatsQueryLatencyMs": 34.28,
+  "tokenRotation": {
+    "oldRejected": 401,
+    "newAccepted": 200
+  },
+  "lifecycle": {
+    "suspend": 200,
+    "hbWhileSuspended": 403,
+    "unsuspend": 200,
+    "hbAfterUnsuspend": 200,
+    "revoke": 200,
+    "hbAfterRevoke": 403
+  },
+  "wireCompression": {
+    "sentOk": true,
+    "rawBytes": 5690,
+    "gzipWireBytes": 467,
+    "compressionRatio": 12.18
+  }
+}

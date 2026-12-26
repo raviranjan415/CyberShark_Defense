@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { assetsApi } from '../../services/api/assets';
+import { incidentsApi } from '../../services/api/incidents';
+import { evidenceApi } from '../../services/api/evidence';
 import { RiskScoreBadge } from '../../components/security/RiskScoreBadge';
 import { StatusBadge } from '../../components/security/StatusBadge';
 import { Tabs } from '../../components/ui/Tabs';
@@ -60,6 +62,20 @@ export const AssetDetailsPage: React.FC = () => {
     queryKey: ['asset-fim', id, fimSearch],
     queryFn: () => assetsApi.getAssetFim(id || '', { limit: 200, search: fimSearch.trim() || undefined }),
     enabled: Boolean(id) && activeTab === 'fim',
+  });
+
+  const { data: assetIncidents } = useQuery({
+    queryKey: ['asset-incidents', id],
+    queryFn: incidentsApi.getIncidents,
+    enabled: Boolean(id) && activeTab === 'incidents',
+    retry: false,
+  });
+
+  const { data: assetEvidence } = useQuery({
+    queryKey: ['asset-evidence', id],
+    queryFn: evidenceApi.getEvidenceList,
+    enabled: Boolean(id) && (activeTab === 'evidence' || activeTab === 'history'),
+    retry: false,
   });
 
   const fimScanMutation = useMutation({
@@ -649,10 +665,48 @@ export const AssetDetailsPage: React.FC = () => {
             </div>
           )}
 
-          {/* OTHER TABS FALLBACK */}
-          {(activeTab === 'incidents' || activeTab === 'evidence' || activeTab === 'history') && (
-            <div className="bg-[#0e1526] border border-[#1f2d47] rounded-lg p-4 text-xs font-mono text-slate-300">
-              Correlated forensic telemetry and provenance hashes synchronized for {asset.hostname}.
+          {activeTab === 'incidents' && (
+            <div className="bg-[#0e1526] border border-[#1f2d47] rounded-lg p-4 space-y-2 text-xs font-mono">
+              <h3 className="font-bold text-slate-200 uppercase">Correlated Incidents for {asset.hostname}</h3>
+              {(() => {
+                const matched = (assetIncidents || []).filter(
+                  (inc: any) =>
+                    (inc.affectedAssetIds || []).includes(asset.id) ||
+                    (inc.affectedAssetNames || []).includes(asset.hostname) ||
+                    String(inc.summary || '').toLowerCase().includes(asset.hostname.toLowerCase()),
+                );
+                return matched.length === 0 ? (
+                  <p className="text-slate-400">0 incidents correlated for {asset.hostname}.</p>
+                ) : (
+                  matched.map((inc: any) => (
+                    <Link key={inc.id} to={`/incidents/${inc.id}`} className="block p-2.5 bg-[#080d17] border border-[#182235] rounded hover:border-cyan-700">
+                      <span className="text-cyan-300 font-bold">{inc.id}</span> · {inc.title} ({inc.status})
+                    </Link>
+                  ))
+                );
+              })()}
+            </div>
+          )}
+
+          {(activeTab === 'evidence' || activeTab === 'history') && (
+            <div className="bg-[#0e1526] border border-[#1f2d47] rounded-lg p-4 space-y-2 text-xs font-mono">
+              <h3 className="font-bold text-slate-200 uppercase">Forensic Evidence &amp; Custody Records</h3>
+              {(() => {
+                const matched = ((assetEvidence as any[]) || []).filter(
+                  (ev: any) =>
+                    String(ev.source || ev.assetId || '').toLowerCase().includes(asset.hostname.toLowerCase()) ||
+                    String(ev.assetId || '') === asset.id,
+                );
+                return matched.length === 0 ? (
+                  <p className="text-slate-400">0 forensic evidence artifacts recorded for {asset.hostname}.</p>
+                ) : (
+                  matched.map((ev: any) => (
+                    <Link key={ev.id} to={`/evidence/${ev.id}`} className="block p-2.5 bg-[#080d17] border border-[#182235] rounded hover:border-cyan-700">
+                      <span className="text-cyan-300 font-bold">{ev.id}</span> · {ev.title} (SHA-256: {String(ev.contentHashSha256 || '').slice(0, 16)}...)
+                    </Link>
+                  ))
+                );
+              })()}
             </div>
           )}
         </div>

@@ -12,15 +12,27 @@ import uuid
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.api.deps import get_current_tenant_id, get_current_user, require_permission, verify_tenant_access
 from backend.config import settings
-from backend.database.models import AlertModel, AssetModel, ConnectorModel, EvidenceModel, IncidentModel, ReportRecordModel, SOARActionModel, UserModel
+from backend.database.models import (
+    AlertModel,
+    AssetModel,
+    ConnectorModel,
+    DetectionRuleModel,
+    EvidenceModel,
+    IncidentModel,
+    OrganizationModel,
+    ReportRecordModel,
+    SOARActionModel,
+    UserModel,
+)
 from backend.database.session import SessionLocal, get_db
-from backend.engine.audit_logger import log_audit_event
+from backend.engine.audit_logger import log_audit_event, verify_audit_chain
+from backend.engine.compliance_catalog import evaluate_compliance_center
 from backend.engine.event_store import event_store
 from backend.infrastructure.opensearch import opensearch_service
 from backend.inventory.base import sanitize_engine_brand
@@ -61,6 +73,8 @@ REPORT_CATALOG = [
     {"type": "INCIDENT", "name": "Incident Detail & Timeline Dossier", "description": "Correlated incident status, MITRE techniques, affected hosts, and worknotes."},
     {"type": "SEARCH_EXPORT", "name": "Telemetry Search Export Report", "description": "Recent normalized events and CSQL search evidence export."},
     {"type": "DETECTION", "name": "Detection Rule Quality & Coverage", "description": "Triggered rules, precision metrics, and severity breakdowns."},
+    {"type": "MITRE_COVERAGE", "name": "MITRE ATT&CK Coverage Report", "description": "Mapped vs tested vs telemetry vs observed ATT&CK techniques & gaps."},
+    {"type": "OWASP_COVERAGE", "name": "OWASP Web & LLM Top 10 Coverage Report", "description": "OWASP Top 10 Web and LLM risk alignment and mapped security controls."},
     {"type": "COMPLIANCE", "name": "Regulatory Compliance & Audit Provenance", "description": "Tamper-evident ledger verification and RBAC posture."},
 ]
 
@@ -192,13 +206,13 @@ def _render_report_pdf_bytes(title: str, rep_id: str, org_id: str, generated_by:
 
 def _aggregate_compliance_frameworks(db: Session, org_id: str) -> Dict[str, Any]:
     """Compute live compliance posture across PCI-DSS, GDPR, HIPAA, NIST 800-53, TSC (SOC 2), and ISO 27001."""
-    frameworks = {
-        "pci_dss": {"framework": "PCI-DSS v4.0", "alertHits": 0, "topControls": {}},
-        "gdpr": {"framework": "GDPR", "alertHits": 0, "topControls": {}},
-        "hipaa": {"framework": "HIPAA", "alertHits": 0, "topControls": {}},
-        "nist_800_53": {"framework": "NIST 800-53", "alertHits": 0, "topControls": {}},
-        "tsc": {"framework": "SOC 2 / TSC", "alertHits": 0, "topControls": {}},
-        "iso_27001": {"framework": "ISO/IEC 27001", "alertHits": 0, "topControls": {}},
+    frameworks: Dict[str, Dict[str, Any]] = {
+        "pci_dss": {"framework": "PCI-DSS v4.0", "alertHits": 0, "topControls": []},
+        "gdpr": {"framework": "GDPR", "alertHits": 0, "topControls": []},
+        "hipaa": {"framework": "HIPAA", "alertHits": 0, "topControls": []},
+        "nist_800_53": {"framework": "NIST 800-53", "alertHits": 0, "topControls": []},
+        "tsc": {"framework": "SOC 2 / TSC", "alertHits": 0, "topControls": []},
+        "iso_27001": {"framework": "ISO/IEC 27001", "alertHits": 0, "topControls": []},
     }
     indexer_connected = False
     indexer_error = None
@@ -215,23 +229,26 @@ def _aggregate_compliance_frameworks(db: Session, org_id: str) -> Dict[str, Any]
             raw_aggs = res.get("aggregations") or {}
             for fw_key, fw_data in frameworks.items():
                 buckets = (raw_aggs.get(fw_key) or {}).get("buckets", [])
+                ctrl_list = []
                 for b in buckets:
                     ctrl = str(b.get("key") or "")
                     cnt = int(b.get("doc_count") or 0)
                     if ctrl:
-                        fw_data["topControls"][ctrl] = cnt
+                        ctrl_list.append({"control": ctrl, "count": cnt})
                         fw_data["alertHits"] += cnt
+                ctrl_list.sort(key=lambda item: -item["count"])
+                fw_data["topControls"] = ctrl_list
         except Exception as exc:
             indexer_error = sanitize_engine_brand(exc)
 
-    assets = db.query(AssetModel).filter(AssetModel.org_id == org_id).all()
+    assets_count = db.query(AssetModel).filter(AssetModel.org_id == org_id).count()
     alerts_count = db.query(AlertModel).filter(AlertModel.org_id == org_id).count()
     return {
         "orgId": org_id,
         "brand": "CyberShark Defense — Security Operations Report",
         "indexer_connected": indexer_connected,
         "indexer_error": indexer_error,
-        "monitoredAssets": len(assets),
+        "monitoredAssets": assets_count,
         "databaseAlerts": alerts_count,
         "frameworks": frameworks,
     }
@@ -325,6 +342,17 @@ def _complete_report_worker(rep_id: str, org_id: str, rep_type: str, params: Dic
         rep.job_status = "COMPLETED"
         rep.progress_pct = 100
         db.commit()
+        log_audit_event(
+            db,
+            actor=rep.generated_by or "SYSTEM",
+            actor_role="SYSTEM",
+            action="REPORT_GENERATED",
+            entity_type="REPORT",
+            entity_id=rep_id,
+            status="SUCCESS",
+            org_id=org_id,
+            metadata={"reportType": rep_type, "format": rep.file_format, "asyncWorker": True},
+        )
     except Exception as exc:
         try:
             rep = db.query(ReportRecordModel).filter(ReportRecordModel.id == rep_id).first()
@@ -333,6 +361,17 @@ def _complete_report_worker(rep_id: str, org_id: str, rep_type: str, params: Dic
                 rep.job_status = "FAILED"
                 rep.summary = f"Report worker failed: {str(exc)[:240]}"
                 db.commit()
+                log_audit_event(
+                    db,
+                    actor=rep.generated_by or "SYSTEM",
+                    actor_role="SYSTEM",
+                    action="REPORT_GENERATION_FAILED",
+                    entity_type="REPORT",
+                    entity_id=rep_id,
+                    status="FAILED",
+                    org_id=org_id,
+                    metadata={"reportType": rep_type, "reason": str(exc)[:240]},
+                )
         except Exception:
             db.rollback()
     finally:
@@ -367,6 +406,114 @@ def get_compliance_summary(
 ):
     """Live regulatory compliance framework summary (PCI-DSS, GDPR, HIPAA, NIST 800-53, SOC 2/TSC, ISO 27001)."""
     return _aggregate_compliance_frameworks(db, tenant_id)
+
+
+def _compute_tenant_compliance_center(db: Session, tenant_id: str, jurisdiction_override: Optional[str] = None) -> Dict[str, Any]:
+    org = db.query(OrganizationModel).filter(OrganizationModel.id == tenant_id).first()
+    cfg = json.loads(org.settings_json or "{}") if org and org.settings_json else {}
+    jur = jurisdiction_override or cfg.get("jurisdiction") or "GLOBAL"
+    retention_days = int(cfg.get("retentionDays") or 365)
+    mfa_enforced = bool(cfg.get("mfaRequired", True))
+    audit_res = verify_audit_chain(db, tenant_id)
+    assets_count = db.query(AssetModel).filter(AssetModel.org_id == tenant_id).count()
+    active_rules = db.query(DetectionRuleModel).filter(DetectionRuleModel.org_id == tenant_id, DetectionRuleModel.status == "ENABLED").count()
+    incidents = [i.to_dict() for i in db.query(IncidentModel).filter(IncidentModel.org_id == tenant_id).order_by(IncidentModel.created_at.desc()).limit(25).all()]
+    evidence_count = db.query(EvidenceModel).filter(EvidenceModel.org_id == tenant_id).count()
+    return evaluate_compliance_center(
+        org_id=tenant_id,
+        org_name=org.name if org else tenant_id,
+        jurisdiction=jur,
+        retention_days=retention_days,
+        mfa_enforced=mfa_enforced,
+        audit_valid=bool(audit_res.get("valid", True)),
+        monitored_assets=assets_count,
+        active_rules=active_rules,
+        incidents=incidents,
+        evidence_count=evidence_count,
+    )
+
+
+@router.get("/compliance-center")
+def get_compliance_center(
+    jurisdiction: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("GENERATE_REPORTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Configurable Regulatory Compliance Center (India DPDPA/CERT-In, EU GDPR/NIS2/DORA, US CCPA-CPRA/HIPAA/FTC Safeguards)."""
+    return _compute_tenant_compliance_center(db, tenant_id, jurisdiction_override=jurisdiction)
+
+
+@router.get("/compliance-center/export")
+def export_compliance_center(
+    format: str = Query(default="json"),
+    jurisdiction: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("GENERATE_REPORTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Export tenant Compliance Center readiness dossier & draft notifications (audited; never auto-submits)."""
+    data = _compute_tenant_compliance_center(db, tenant_id, jurisdiction_override=jurisdiction)
+    fmt = (format or "json").strip().lower()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="COMPLIANCE_REPORT_EXPORTED",
+        entity_type="COMPLIANCE_CENTER",
+        entity_id=tenant_id,
+        org_id=tenant_id,
+        metadata={"format": fmt, "jurisdiction": data["jurisdiction"], "autoSubmitted": False},
+    )
+    if fmt == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["jurisdiction", "regulation", "version", "effectiveDate", "provision", "applicability", "result", "controlOwner", "missingEvidence", "reviewDate"])
+        for fw in data["frameworks"]:
+            for p in fw["provisions"]:
+                w.writerow([
+                    fw["jurisdiction"], fw["regulation"], fw["version"], fw["effectiveDate"],
+                    p["code"], p["applicability"], p["assessmentResult"], p["controlOwner"],
+                    ";".join(p["missingEvidence"]), p["reviewDate"],
+                ])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=cybershark-compliance-{tenant_id}.csv"},
+        )
+    if fmt == "pdf":
+        sections = [
+            ("Compliance Assessment Scope & Legal Disclaimer", [
+                f"Organization: {data['orgName']} ({data['orgId']}) | Jurisdiction: {data['jurisdiction']}",
+                f"Retention Configured: {data['retentionDays']} days | Disclaimer: {data['disclaimer']}",
+            ]),
+            ("Regulatory Framework Readiness", [
+                f"{fw['jurisdiction']} | {fw['regulation']} ({fw['version']}) — {fw['applicability']}: {fw['evidenceReadinessCount']}/{fw['totalProvisions']} evidence-backed provisions"
+                for fw in data["frameworks"]
+            ]),
+            ("Missing Evidence & Gap Findings", data["missingEvidenceGaps"] or ["No missing evidence gaps recorded in active jurisdiction."]),
+            ("Regulatory Notification Drafts (Pending Human Submission)", [
+                f"{d['incidentId']} [{d['severity']}]: {d['title']} — {d['status']} (autoSubmitted={d['autoSubmitted']})"
+                for d in data["incidentReportingDrafts"]
+            ] or ["No high/critical open incident notification drafts."]),
+        ]
+        pdf_bytes = _render_report_pdf_bytes(
+            f"Regulatory Compliance Readiness ({data['jurisdiction']})",
+            "COMP-CTR",
+            tenant_id,
+            current_user.name or current_user.email,
+            sections,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename=cybershark-compliance-{tenant_id}.pdf"},
+        )
+    return Response(
+        content=json.dumps(data, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename=cybershark-compliance-{tenant_id}.json"},
+    )
 
 
 @router.post("/generate")

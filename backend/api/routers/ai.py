@@ -10,14 +10,19 @@ from backend.api.deps import get_current_tenant_id, require_permission, verify_t
 from backend.database.models import (
     AIProviderConfigModel,
     AIUsageMetricModel,
+    DatasetRegistryModel,
     EvaluationSampleModel,
+    MLModelArtifactModel,
     UserModel,
 )
 from backend.database.session import get_db
 from backend.engine.ai_analyst import ai_analyst_engine
 from backend.engine.ai_evaluation import (
     compute_ai_performance_dashboard,
+    create_versioned_dataset,
+    evaluate_candidate_vs_baseline,
     record_evaluation_sample,
+    transition_model_promotion,
 )
 from backend.engine.ai_providers import (
     SUPPORTED_PROVIDERS,
@@ -79,6 +84,22 @@ class EvaluationSampleRequest(BaseModel):
 
 class RedactPreviewRequest(BaseModel):
     payload: Any
+
+
+class DatasetSyncRequest(BaseModel):
+    allowDownload: bool = False
+
+
+class ModelTrainRequest(BaseModel):
+    includeRealOtrf: bool = True
+    minBenign: int = Field(default=20500, ge=100, le=60000)
+    minPositive: int = Field(default=2200, ge=20, le=20000)
+    models: Optional[List[str]] = None
+
+
+class ModelScoreRequest(BaseModel):
+    events: List[Dict[str, Any]]
+    modelName: Optional[str] = None
 
 
 @router.post("/search", dependencies=[Depends(require_permission("SEARCH")), Depends(require_permission("VIEW_EVENTS"))])
@@ -361,3 +382,261 @@ def get_ai_performance_metrics(
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     return compute_ai_performance_dashboard(db, tenant_id, dataset_split=datasetSplit)
+
+
+class CreateDatasetRequest(BaseModel):
+    name: str
+    version: str = "1.0.0"
+    datasetSplit: str = "holdout"
+
+
+class CompareModelsRequest(BaseModel):
+    candidateVersion: str
+    baselineVersion: str = "2.0.0"
+    datasetId: Optional[str] = None
+
+
+class PromotionDecisionRequest(BaseModel):
+    note: str = ""
+
+
+@router.get("/evaluation/datasets")
+def list_evaluation_datasets(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("VIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.database.models import EvaluationDatasetModel, ModelPromotionModel
+    datasets = (
+        db.query(EvaluationDatasetModel)
+        .filter(EvaluationDatasetModel.org_id == tenant_id)
+        .order_by(EvaluationDatasetModel.created_at.desc())
+        .all()
+    )
+    promotions = (
+        db.query(ModelPromotionModel)
+        .filter(ModelPromotionModel.org_id == tenant_id)
+        .order_by(ModelPromotionModel.created_at.desc())
+        .all()
+    )
+    return {
+        "orgId": tenant_id,
+        "datasets": [d.to_dict() for d in datasets],
+        "promotions": [p.to_dict() for p in promotions],
+    }
+
+
+@router.post("/evaluation/datasets", status_code=status.HTTP_201_CREATED)
+def snapshot_evaluation_dataset(
+    req: CreateDatasetRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("REVIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        res = create_versioned_dataset(
+            db,
+            tenant_id,
+            name=req.name,
+            version=req.version,
+            dataset_split=req.datasetSplit,
+            created_by=current_user.name or current_user.id,
+        )
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+    log_audit_event(
+        db,
+        current_user.name or current_user.id,
+        current_user.role,
+        "AI_EVALUATION_DATASET_SNAPSHOT",
+        "AI_DATASET",
+        res["id"],
+        org_id=tenant_id,
+        metadata={"version": res["version"], "split": res["datasetSplit"], "sampleCount": res["sampleCount"]},
+    )
+    return res
+
+
+@router.post("/evaluation/compare")
+def compare_ai_candidate_model(
+    req: CompareModelsRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("REVIEW_ALERTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        res = evaluate_candidate_vs_baseline(
+            db,
+            tenant_id,
+            candidate_version=req.candidateVersion,
+            baseline_version=req.baselineVersion,
+            dataset_id=req.datasetId,
+        )
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+    log_audit_event(
+        db,
+        current_user.name or current_user.id,
+        current_user.role,
+        "AI_CANDIDATE_EVALUATED",
+        "AI_MODEL_PROMOTION",
+        res["id"],
+        org_id=tenant_id,
+        metadata={"candidate": req.candidateVersion, "baseline": req.baselineVersion, "status": res["status"]},
+    )
+    return res
+
+
+@router.get("/datasets")
+def list_ai_datasets(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("BASIC_AI_QUERY")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.dataset_hub import sync_all_datasets
+
+    return sync_all_datasets(db, org_id=tenant_id, allow_download=False)
+
+
+@router.post("/datasets/sync")
+def sync_ai_datasets(
+    req: Optional[DatasetSyncRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.dataset_hub import sync_all_datasets
+
+    res = sync_all_datasets(db, org_id=tenant_id, allow_download=bool(req and req.allowDownload))
+    log_audit_event(
+        db, current_user.id, current_user.role,
+        "AI_DATASETS_SYNCED", "AI_DATASET_HUB", tenant_id, org_id=tenant_id,
+        metadata={"allowDownload": bool(req and req.allowDownload), "count": len(res.get("datasets", []))},
+    )
+    return res
+
+
+@router.get("/models/artifacts")
+def list_ml_model_artifacts(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("BASIC_AI_QUERY")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.ml_detector import ml_detector_service
+
+    rows = (
+        db.query(MLModelArtifactModel)
+        .filter(MLModelArtifactModel.org_id == tenant_id)
+        .order_by(MLModelArtifactModel.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return {
+        "orgId": tenant_id,
+        "artifacts": [r.to_dict() for r in rows],
+        "capabilities": ml_detector_service.get_capability_matrix(),
+    }
+
+
+@router.post("/models/train")
+def train_ml_models_endpoint(
+    req: Optional[ModelTrainRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.ml_detector import ml_detector_service
+
+    body = req or ModelTrainRequest()
+    res = ml_detector_service.train_and_evaluate_suite(
+        db,
+        org_id=tenant_id,
+        include_real_otrf=body.includeRealOtrf,
+        min_benign=body.minBenign,
+        min_positive=body.minPositive,
+        models_to_train=body.models,
+    )
+    log_audit_event(
+        db, current_user.id, current_user.role,
+        "AI_ML_MODELS_TRAINED", "AI_MODEL_ARTIFACT", tenant_id, org_id=tenant_id,
+        metadata={"trained": [a["modelName"] for a in res.get("trainedArtifacts", [])]},
+    )
+    return res
+
+
+@router.post("/models/score")
+def score_events_with_ml_model(
+    req: ModelScoreRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("BASIC_AI_QUERY")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.ml_detector import ml_detector_service
+
+    try:
+        return ml_detector_service.score_events_from_artifact(
+            db, tenant_id, req.events, model_name=req.modelName
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
+
+
+@router.post("/models/{promotion_id}/approve")
+def approve_candidate_promotion(
+    promotion_id: str,
+    req: Optional[PromotionDecisionRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("APPROVE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        res = transition_model_promotion(
+            db, tenant_id, promotion_id, action="approve",
+            actor=current_user.name or current_user.id,
+            note=(req.note if req else "Human review approved model promotion"),
+        )
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+    if not res:
+        raise HTTPException(404, "Model promotion candidate not found")
+    log_audit_event(
+        db,
+        current_user.name or current_user.id,
+        current_user.role,
+        "AI_MODEL_PROMOTED",
+        "AI_MODEL_PROMOTION",
+        promotion_id,
+        org_id=tenant_id,
+        metadata={"candidateVersion": res["candidateVersion"], "reason": res.get("decisionNote")},
+    )
+    return res
+
+
+@router.post("/models/{promotion_id}/rollback")
+def rollback_model_promotion(
+    promotion_id: str,
+    req: Optional[PromotionDecisionRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("APPROVE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    res = transition_model_promotion(
+        db, tenant_id, promotion_id, action="rollback",
+        actor=current_user.name or current_user.id,
+        note=(req.note if req else "Rolled back promoted model to baseline"),
+    )
+    if not res:
+        raise HTTPException(404, "Model promotion record not found")
+    log_audit_event(
+        db,
+        current_user.name or current_user.id,
+        current_user.role,
+        "AI_MODEL_ROLLED_BACK",
+        "AI_MODEL_PROMOTION",
+        promotion_id,
+        org_id=tenant_id,
+        metadata={"baselineVersion": res["baselineVersion"], "reason": res.get("decisionNote")},
+    )
+    return res

@@ -5,6 +5,7 @@ import { soarApi, SoarDryRunPreview } from '../../services/api/soar';
 import { incidentsApi } from '../../services/api/incidents';
 import { useAuthStore } from '../../store/authStore';
 import { SoarPlaybookDesignerPanel } from '../../components/phase2/SoarPlaybookDesignerPanel';
+import { PlaybookExecutionWorkbench } from '../../components/soar/PlaybookExecutionWorkbench';
 import { Button } from '../../components/ui/Button';
 import { LoadingSpinner } from '../../components/ui/LoadingStates';
 import { BookOpen, PlayCircle, RotateCcw, CheckCircle2, ChevronDown, ChevronUp, Terminal, Zap } from 'lucide-react';
@@ -229,6 +230,9 @@ export const PlaybooksPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Interactive Manual / AI-Assisted / Auto Playbook Workbench (B13-B15) */}
+      <PlaybookExecutionWorkbench defaultIncidentId={incidentsList?.[0]?.id || 'INC-LIVE-SOAR'} />
 
       {/* Phase 2 SOAR Emergency Kill-Switch, Visual DAG Designer & Outcome Verifier */}
       <SoarPlaybookDesignerPanel

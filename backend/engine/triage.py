@@ -53,6 +53,24 @@ def build_queue(db, tenant, hours, limit):
     )
     rows = query.order_by(AlertModel.timestamp.desc(), AlertModel.id).limit(limit + 1).all()
     alerts = rows[:limit]
+    if not alerts:
+        return dict(
+            groups=[],
+            hours=hours,
+            scanned=0,
+            grouped=0,
+            truncated=False,
+            duplicates=0,
+            deferredGroups=0,
+            tp=0,
+            fp=0,
+            uncertain=0,
+            reviewedPrecision=None,
+            training={},
+            scored=0,
+            provider=os.getenv("TRIAGE_PROVIDER", "off"),
+            model=os.getenv("TRIAGE_MODEL", ""),
+        )
     reviews = {
         r.alert_id: r
         for r in db.query(TriageReviewModel).filter(

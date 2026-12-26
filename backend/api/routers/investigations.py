@@ -10,6 +10,7 @@ from backend.database.session import get_db
 from backend.database.models import InvestigationModel, IncidentModel, AlertModel, EvidenceModel, UserModel
 from backend.api.deps import get_current_user, get_current_tenant_id, verify_tenant_access
 from backend.engine import ai_inventory_report_service as inv_report_svc
+from backend.engine.audit_logger import log_audit_event
 
 router = APIRouter(prefix="/investigations", tags=["Investigations"])
 
@@ -65,6 +66,16 @@ def create_investigation(
     db.add(new_inv)
     db.commit()
     db.refresh(new_inv)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="INVESTIGATION_CREATED",
+        entity_type="INVESTIGATION",
+        entity_id=inv_id,
+        org_id=tenant_id,
+        metadata={"title": req.title, "priority": req.priority},
+    )
     return new_inv.to_dict()
 
 @router.get("/{inv_id}")
@@ -96,6 +107,7 @@ def update_investigation(
     inv_id: str,
     req: InvestigationUpdateRequest,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     inv = db.query(InvestigationModel).filter(InvestigationModel.id == inv_id).first()
@@ -103,6 +115,7 @@ def update_investigation(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Investigation workspace not found")
     verify_tenant_access(inv.org_id, tenant_id)
 
+    before = {"status": inv.status, "priority": inv.priority, "assignedAnalyst": inv.assigned_analyst}
     if req.status:
         inv.status = req.status
     if req.priority:
@@ -112,6 +125,19 @@ def update_investigation(
 
     db.commit()
     db.refresh(inv)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="INVESTIGATION_UPDATED",
+        entity_type="INVESTIGATION",
+        entity_id=inv_id,
+        org_id=tenant_id,
+        metadata={
+            "before": before,
+            "after": {"status": inv.status, "priority": inv.priority, "assignedAnalyst": inv.assigned_analyst},
+        },
+    )
     return inv.to_dict()
 
 @router.post("/{inv_id}/notes")
@@ -142,6 +168,7 @@ def add_investigation_note(
 def export_investigation_package(
     inv_id: str,
     db: Session = Depends(get_db),
+    current_user: UserModel = Depends(get_current_user),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     """
@@ -178,6 +205,17 @@ def export_investigation_package(
             f"{inv.id}|{tenant_id}|{len(evidence_manifest)}".encode("utf-8")
         ).hexdigest(),
     }
+
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="INVESTIGATION_PACKAGE_EXPORTED",
+        entity_type="INVESTIGATION",
+        entity_id=inv_id,
+        org_id=tenant_id,
+        metadata={"evidenceCount": len(evidence_manifest), "integritySeal": package["cryptographicIntegritySeal"]},
+    )
 
     return Response(
         content=json.dumps(package, indent=2),
@@ -330,6 +368,17 @@ def export_investigation_inventory_report(
         file_format=format,
         current_user=current_user,
     )
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="INVESTIGATION_INVENTORY_REPORT_EXPORTED",
+        entity_type="INVESTIGATION",
+        entity_id=investigation_id,
+        org_id=tenant_id,
+        metadata={"reportId": report_id, "format": format, "sha256": sha256_hex},
+    )
+
     return Response(
         content=content,
         media_type=media_type,

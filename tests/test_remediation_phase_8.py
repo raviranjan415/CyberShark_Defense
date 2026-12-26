@@ -214,3 +214,53 @@ def test_analyst_playbooks_checklist_and_pdf():
     pdf = client.get(f"/api/v1/analyst-playbooks/{pb_id}/export-pdf", headers=hdrs)
     assert pdf.status_code == 200
     assert pdf.content.startswith(b"%PDF-1.4")
+
+
+def test_windows_collector_initial_backfill_and_closed_buffer_safety(tmp_path):
+    from cybershark_forwarder.buffer import DiskBoundedQueue
+
+    # 1. Closed DiskBoundedQueue must return 0 safely on get_pending_count()
+    q = DiskBoundedQueue(buffer_dir=str(tmp_path / "buf_safe"))
+    q.enqueue({"id": "EVT-SAFE-1", "timestamp": "2026-12-26T00:00:00Z", "rawLog": "test"})
+    assert q.get_pending_count() == 1
+    q.close()
+    assert q.get_pending_count() == 0
+
+    # 2. Fresh WindowsEventLogCollector caps initial historical backfill near live tail (default 5)
+    win_col = WindowsEventLogCollector(
+        channels=["Application"],
+        bookmark_file=str(tmp_path / "win_tail_bm.json"),
+        max_events_per_poll=50,
+    )
+    assert win_col.initial_backfill == 5
+    if os.name == "nt":
+        evs = win_col.collect()
+        assert len(evs) <= 5
+
+
+def test_file_tailer_preserves_lines_across_os_replace_rotation(tmp_path):
+    from cybershark_forwarder.collectors.file_tailer import FileTailerCollector
+    from cybershark_forwarder.buffer import DiskBoundedQueue
+
+    log_file = tmp_path / "rot_soak.log"
+    rot_bak = tmp_path / "rot_soak.log.1"
+    q = DiskBoundedQueue(buffer_dir=str(tmp_path / "buf_rot"))
+    tailer = FileTailerCollector(str(log_file), source_name="RotTest", queue=q)
+
+    log_file.write_text("seq=1\nseq=2\n", encoding="utf-8")
+    ev1 = tailer.collect()
+    assert [e["rawLog"] for e in ev1] == ["seq=1", "seq=2"]
+
+    # Append seq=3 right before os.replace rotation AND write seq=4 to newly created inode
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write("seq=3\n")
+    os.replace(log_file, rot_bak)
+    log_file.write_text("seq=4\n", encoding="utf-8")
+
+    ev2 = tailer.collect()
+    logs = [e["rawLog"] for e in ev2]
+    assert "seq=3" in logs and "seq=4" in logs, f"Expected rotated sibling + new file lines without loss, got {logs}"
+    assert len({e["id"] for e in ev1 + ev2}) == 4
+    q.close()
+
+

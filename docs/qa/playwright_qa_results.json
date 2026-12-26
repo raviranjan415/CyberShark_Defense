@@ -1,0 +1,746 @@
+{
+  "startedAt": "2026-12-26T08:03:12.501Z",
+  "environment": {
+    "uiBase": "http://127.0.0.1:13000",
+    "apiBase": "http://127.0.0.1:18080/api/v1",
+    "isolatedContexts": true
+  },
+  "b11Modules": [
+    {
+      "module": "SEARCH",
+      "analyst": "BETA_L1_A",
+      "permsToggled": [
+        "SEARCH"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "Threat Intelligence",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "THREAT_HUNTING"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "Incident Management",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "INVESTIGATE_INCIDENTS",
+        "CREATE_INCIDENTS"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "Evidence",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "VIEW_PROVENANCE",
+        "INVESTIGATE_INCIDENTS"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "Reporting",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "GENERATE_REPORTS"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "AI Investigation",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "BASIC_AI_QUERY"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "SOAR",
+      "analyst": "BETA_L2_A",
+      "permsToggled": [
+        "SOAR_EXECUTE_ACTION",
+        "EXECUTE_PLAYBOOKS",
+        "SOAR_APPROVE_ACTION",
+        "SOAR_REQUEST_ACTION",
+        "MANAGE_POLICIES"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    },
+    {
+      "module": "Administration",
+      "analyst": "BETA_ADMIN_A",
+      "permsToggled": [
+        "MANAGE_USERS"
+      ],
+      "navVisibleWhenGranted": true,
+      "apiGrantedStatus": 200,
+      "navRemovedWithoutLogout": true,
+      "apiRevokedStatus": 403,
+      "restrictedDeniedInUi": true,
+      "auditRecorded": true,
+      "navRestoredWithoutLogout": true,
+      "apiRestoredStatus": 200,
+      "passed": true
+    }
+  ],
+  "personaLogins": [
+    {
+      "persona": "adminA",
+      "userId": "BETA_ADMIN_A",
+      "role": "ORG_ADMIN",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "l1A",
+      "userId": "BETA_L1_A",
+      "role": "L1_ANALYST",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "l2A",
+      "userId": "BETA_L2_A",
+      "role": "L2_ANALYST",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "l3A",
+      "userId": "BETA_L3_A",
+      "role": "L3_ANALYST",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "mgrA",
+      "userId": "BETA_MGR_A",
+      "role": "SOC_MANAGER",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "audA",
+      "userId": "BETA_AUD_A",
+      "role": "AUDITOR",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "empA",
+      "userId": "BETA_EMP_A",
+      "role": "EMPLOYEE",
+      "orgId": "ORG-328C8FF1",
+      "landedPath": "/account",
+      "loggedInOk": true
+    },
+    {
+      "persona": "l1B",
+      "userId": "BETA_L1_B",
+      "role": "L1_ANALYST",
+      "orgId": "ORG-6AF808AE",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    },
+    {
+      "persona": "superAdmin",
+      "userId": "CSDSADMIN_1011",
+      "role": "SUPER_ADMIN",
+      "orgId": "ORG-CYBERSHARK",
+      "landedPath": "/dashboard",
+      "loggedInOk": true
+    }
+  ],
+  "interactivePages": [
+    {
+      "persona": "adminA",
+      "route": "/dashboard",
+      "label": "Dashboard",
+      "renderedChars": 2660,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/search",
+      "label": "Search CSQL",
+      "renderedChars": 2077,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/logs",
+      "label": "Logs Explorer",
+      "renderedChars": 4631,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/triage",
+      "label": "AI Triage Queue",
+      "renderedChars": 5388,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/ai-analyst",
+      "label": "AI Investigation",
+      "renderedChars": 2173,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/incidents",
+      "label": "Incidents List",
+      "renderedChars": 4737,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/investigations",
+      "label": "Investigations",
+      "renderedChars": 2282,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/soc-chat",
+      "label": "SOC Chat & Sharing",
+      "renderedChars": 1472,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/threat-hunting",
+      "label": "Threat Hunting",
+      "renderedChars": 3786,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/threat-intelligence",
+      "label": "Threat Intelligence",
+      "renderedChars": 1353,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/detection-engineering",
+      "label": "Detection Engineering",
+      "renderedChars": 1660,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/assets-vulnerabilities",
+      "label": "Assets & Vulnerabilities",
+      "renderedChars": 2540,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/posture",
+      "label": "Security Posture",
+      "renderedChars": 2597,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/evidence",
+      "label": "Evidence Intelligence",
+      "renderedChars": 1294,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/evidence-graph",
+      "label": "Evidence Graph",
+      "renderedChars": 16724,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "adminA",
+      "route": "/data-sources",
+      "label": "Data Sources",
+      "renderedChars": 1203,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "adminA",
+      "route": "/forwarders",
+      "label": "Forwarder Management",
+      "renderedChars": 6416,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "mgrA",
+      "route": "/soar",
+      "label": "SOAR & Active Response",
+      "renderedChars": 3007,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "mgrA",
+      "route": "/playbooks",
+      "label": "Playbooks",
+      "renderedChars": 8448,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "l2A",
+      "route": "/reports",
+      "label": "Reports & Compliance",
+      "renderedChars": 4138,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "audA",
+      "route": "/audit",
+      "label": "Auditor Audit Trail",
+      "renderedChars": 126687,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "empA",
+      "route": "/soc-chat",
+      "label": "Employee Chat Access",
+      "renderedChars": 1072,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "adminA",
+      "route": "/account",
+      "label": "Account Security & MFA",
+      "renderedChars": 1243,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    },
+    {
+      "persona": "adminA",
+      "route": "/system-health",
+      "label": "System Health & Storage",
+      "renderedChars": 2321,
+      "notBlankOrCrash": true,
+      "zeroWazuhLeak": true,
+      "keptSessionOnRefresh": true
+    }
+  ],
+  "tenantIsolationUi": {
+    "orgAStatus": 200,
+    "orgBStatus": 403,
+    "orgBPageOk": true
+  },
+  "responsiveChecks": [
+    {
+      "viewport": "desktop_1440",
+      "scrollW": 1440,
+      "clientW": 1440,
+      "fitsCleanly": true
+    },
+    {
+      "viewport": "mobile_390",
+      "scrollW": 390,
+      "clientW": 390,
+      "fitsCleanly": true
+    }
+  ],
+  "screenshots": [
+    "b11_search_granted.png",
+    "b11_search_revoked.png",
+    "b11_search_restored.png",
+    "b11_threat_intelligence_granted.png",
+    "b11_threat_intelligence_revoked.png",
+    "b11_threat_intelligence_restored.png",
+    "b11_incident_management_granted.png",
+    "b11_incident_management_revoked.png",
+    "b11_incident_management_restored.png",
+    "b11_evidence_granted.png",
+    "b11_evidence_revoked.png",
+    "b11_evidence_restored.png",
+    "b11_reporting_granted.png",
+    "b11_reporting_revoked.png",
+    "b11_reporting_restored.png",
+    "b11_ai_investigation_granted.png",
+    "b11_ai_investigation_revoked.png",
+    "b11_ai_investigation_restored.png",
+    "b11_soar_granted.png",
+    "b11_soar_revoked.png",
+    "b11_soar_restored.png",
+    "b11_administration_granted.png",
+    "b11_administration_revoked.png",
+    "b11_administration_restored.png",
+    "dashboard_desktop_1440.png",
+    "dashboard_mobile_390.png",
+    "auditor_audit_trail.png"
+  ],
+  "consoleErrors": [
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "adminA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l2A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l3A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l3A",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "mgrA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "mgrA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "audA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "audA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "empA",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1B",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1B",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1B",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1B",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    },
+    {
+      "persona": "l1B",
+      "msg": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+    }
+  ],
+  "pageErrors": [],
+  "failed5xx": [],
+  "passed": true,
+  "finishedAt": "2026-12-26T08:05:16.270Z"
+}

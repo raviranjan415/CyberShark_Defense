@@ -13,7 +13,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from backend.api.deps import get_current_tenant_id, require_permission, require_role, verify_tenant_access
+from backend.api.deps import (
+    get_current_tenant_id,
+    require_any_permission,
+    require_permission,
+    require_role,
+    verify_tenant_access,
+)
 from backend.config import settings
 from backend.database.models import AlertModel, IncidentModel, UserModel
 from backend.database.session import get_db
@@ -30,9 +36,13 @@ from backend.infrastructure.opensearch import opensearch_service
 router = APIRouter(prefix="/incidents", tags=["Incidents Management"])
 
 
-def _serialize_incident(db: Session, inc: IncidentModel) -> Dict[str, Any]:
+def _serialize_incident(
+    db: Session,
+    inc: IncidentModel,
+    preloaded_assets: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     out = inc.to_dict()
-    out["riskScore"] = get_incident_risk_score(db, inc)
+    out["riskScore"] = get_incident_risk_score(db, inc, preloaded_assets=preloaded_assets)
     return out
 
 
@@ -126,13 +136,55 @@ class CorrelateLiveRequest(BaseModel):
 @router.get("")
 def get_incidents(
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    current_user: UserModel = Depends(require_any_permission("INVESTIGATE_INCIDENTS", "CREATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
+    from backend.database.models import AssetModel
     incidents = db.query(IncidentModel).filter(
         IncidentModel.org_id == tenant_id
     ).order_by(IncidentModel.created_at.desc()).all()
-    return [_serialize_incident(db, i) for i in incidents]
+    if not incidents:
+        return []
+    asset_map: Dict[str, AssetModel] = {}
+    for a in db.query(AssetModel).filter(AssetModel.org_id == tenant_id).all():
+        asset_map[a.id] = a
+        if a.hostname:
+            asset_map[a.hostname] = a
+    return [_serialize_incident(db, i, preloaded_assets=asset_map) for i in incidents]
+
+
+@router.get("/readonly-summary")
+def get_incidents_readonly_summary(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(
+        require_any_permission("INVESTIGATE_INCIDENTS", "CREATE_INCIDENTS", "VIEW_AUDIT", "VIEW_PROVENANCE")
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Limited read-only summary for governance & Auditor inspection (excludes raw payloads/notes)."""
+    incidents = (
+        db.query(IncidentModel)
+        .filter(IncidentModel.org_id == tenant_id)
+        .order_by(IncidentModel.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    return [
+        {
+            "id": i.id,
+            "orgId": i.org_id,
+            "title": i.title,
+            "severity": i.severity,
+            "priority": i.priority,
+            "status": i.status,
+            "lifecyclePhase": getattr(i, "lifecycle_phase", "DETECTION"),
+            "escalationLevel": getattr(i, "escalation_level", "L1"),
+            "assignedAnalyst": i.assigned_analyst,
+            "slaDueAt": i.sla_due_at.isoformat() if i.sla_due_at else None,
+            "createdAt": i.created_at.isoformat() if i.created_at else None,
+        }
+        for i in incidents
+    ]
 
 
 @router.post("/correlate-live")
@@ -158,7 +210,7 @@ def correlate_live_incidents(
 def create_incident(
     req: CreateIncidentRequest,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    current_user: UserModel = Depends(require_any_permission("INVESTIGATE_INCIDENTS", "CREATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -206,7 +258,7 @@ def create_incident(
 def get_incident_by_id(
     incident_id: str,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(require_permission("INVESTIGATE_INCIDENTS")),
+    current_user: UserModel = Depends(require_any_permission("INVESTIGATE_INCIDENTS", "CREATE_INCIDENTS")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     incident = db.query(IncidentModel).filter(IncidentModel.id == incident_id).first()
@@ -609,7 +661,52 @@ def acknowledge_escalation(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
 
-@router.post("/{incident_id}/tasks")
+class ReturnEscalationRequest(BaseModel):
+    reason: str
+
+
+@router.post("/escalations/{escalation_id}/return")
+@router.post("/{incident_id}/escalations/{escalation_id}/return")
+def return_escalation(
+    escalation_id: str,
+    req: ReturnEscalationRequest,
+    incident_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_role(["L2_ANALYST", "L3_ANALYST", "SOC_MANAGER", "SUPER_ADMIN", "ORG_ADMIN"])),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        return escalation_engine.return_escalation(
+            db=db,
+            escalation_id=escalation_id,
+            org_id=tenant_id,
+            actor_id=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            reason=req.reason,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
+@router.post("/escalations/{escalation_id}/sla-remind")
+@router.post("/{incident_id}/escalations/{escalation_id}/sla-remind")
+def remind_escalation_sla(
+    escalation_id: str,
+    incident_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_any_permission("INVESTIGATE_INCIDENTS", "CREATE_INCIDENTS", "ASSIGN_INCIDENTS")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    try:
+        return escalation_engine.send_sla_reminder(
+            db=db,
+            escalation_id=escalation_id,
+            org_id=tenant_id,
+            actor_id=current_user.name or current_user.email,
+            actor_role=current_user.role,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
 def add_incident_task(
     incident_id: str,
     req: AddTaskRequest,
@@ -622,13 +719,24 @@ def add_incident_task(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
     verify_tenant_access(incident.org_id, tenant_id)
     try:
-        return incident_lifecycle_engine.add_incident_task(
+        res = incident_lifecycle_engine.add_incident_task(
             db=db,
             incident_id=incident_id,
             title=req.title,
             assigned_to=req.assignedTo,
             due_in_hours=req.dueInHours,
         )
+        log_audit_event(
+            db,
+            actor=current_user.name or current_user.email,
+            actor_role=current_user.role,
+            action="INCIDENT_TASK_ADDED",
+            entity_type="INCIDENT",
+            entity_id=incident_id,
+            org_id=tenant_id,
+            metadata={"title": req.title, "assignedTo": req.assignedTo},
+        )
+        return res
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
 

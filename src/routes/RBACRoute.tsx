@@ -6,12 +6,14 @@ import { Permission, UserRole } from '../types';
 export interface RBACRouteProps {
   children: React.ReactNode;
   requiredPermission?: Permission;
+  anyPermissions?: Permission[];
   allowedRoles?: UserRole[];
 }
 
 export const RBACRoute: React.FC<RBACRouteProps> = ({
   children,
   requiredPermission,
+  anyPermissions,
   allowedRoles,
 }) => {
   const { user, hasPermission, hasRole } = useAuthStore();
@@ -21,6 +23,10 @@ export const RBACRoute: React.FC<RBACRouteProps> = ({
   }
 
   if (requiredPermission && !hasPermission(requiredPermission)) {
+    return <Navigate to="/unauthorized" replace />;
+  }
+
+  if (anyPermissions && anyPermissions.length > 0 && !anyPermissions.some((p) => hasPermission(p))) {
     return <Navigate to="/unauthorized" replace />;
   }
 

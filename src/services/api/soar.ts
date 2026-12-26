@@ -118,6 +118,98 @@ export const soarApi = {
     return response.data;
   },
 
+  async retryAction(actionId: string): Promise<SOARActionRequest> {
+    const response = await apiClient.post<SOARActionRequest>(`/soar/actions/${encodeURIComponent(actionId)}/retry`, {});
+    return response.data;
+  },
+
+  async listRuns(): Promise<any[]> {
+    const response = await apiClient.get<any[]>('/soar/runs');
+    return response.data;
+  },
+
+  async startRun(payload: {
+    playbookId?: string;
+    incidentId: string;
+    targetEntity: string;
+    mode: 'MANUAL' | 'AI_ASSISTED' | 'AUTO_EXECUTE';
+    pauseAfterStep?: number;
+  }): Promise<any> {
+    const response = await apiClient.post('/soar/runs', payload);
+    return response.data;
+  },
+
+  async askAiOnRun(runId: string, stepIndex?: number): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/ask-ai`, null, {
+      params: stepIndex !== undefined ? { stepIndex } : undefined,
+    });
+    return response.data;
+  },
+
+  async runStep(runId: string, stepIndex: number, manualNote?: string): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/steps/${stepIndex}/run`, {
+      manualNote,
+    });
+    return response.data;
+  },
+
+  async aiDecisionOnStep(
+    runId: string,
+    stepIndex: number,
+    decision: 'accept' | 'reject' | 'edit' | 'skip',
+    reason = '',
+    editedNote = ''
+  ): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/steps/${stepIndex}/ai-decision`, {
+      decision,
+      reason,
+      editedNote,
+    });
+    return response.data;
+  },
+
+  async skipStep(runId: string, stepIndex: number, reason: string): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/steps/${stepIndex}/skip`, {
+      reason,
+    });
+    return response.data;
+  },
+
+  async retryStep(runId: string, stepIndex: number): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/steps/${stepIndex}/retry`, {});
+    return response.data;
+  },
+
+  async pauseRun(runId: string, reason = 'Operator paused automation'): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/pause`, { reason });
+    return response.data;
+  },
+
+  async resumeRun(runId: string, reason = 'Resumed remaining automation steps'): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/resume`, { reason });
+    return response.data;
+  },
+
+  async takeManualControl(runId: string, reason = 'Operator took manual control'): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/takeover`, { reason });
+    return response.data;
+  },
+
+  async investigateManually(runId: string, reason = 'Analyst manual investigation started'): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/investigate-manually`, { reason });
+    return response.data;
+  },
+
+  async rollbackRun(runId: string): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/rollback`, {});
+    return response.data;
+  },
+
+  async stopRun(runId: string, reason = 'Operator halted execution'): Promise<any> {
+    const response = await apiClient.post(`/soar/runs/${encodeURIComponent(runId)}/stop`, { reason });
+    return response.data;
+  },
+
   async getPlaybooks(): Promise<Playbook[]> {
     if (USE_MOCK_API) {
       await new Promise((r) => setTimeout(r, 200));

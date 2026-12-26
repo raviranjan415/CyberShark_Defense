@@ -174,7 +174,11 @@ def compute_dynamic_risk_score(
     return round(min(100.0, max(1.0, raw)), 1)
 
 
-def get_incident_risk_score(db: Session, incident: IncidentModel) -> float:
+def get_incident_risk_score(
+    db: Session,
+    incident: IncidentModel,
+    preloaded_assets: Optional[Dict[str, AssetModel]] = None,
+) -> float:
     """Return persisted correlation risk score if present in timeline, else compute dynamically from DB state."""
     try:
         timeline = json.loads(incident.timeline or "[]")
@@ -188,11 +192,17 @@ def get_incident_risk_score(db: Session, incident: IncidentModel) -> float:
     try:
         aids = json.loads(incident.affected_asset_ids or "[]") + json.loads(incident.affected_asset_names or "[]")
         if aids:
-            asset = (
-                db.query(AssetModel)
-                .filter(AssetModel.org_id == incident.org_id, (AssetModel.id.in_(aids)) | (AssetModel.hostname.in_(aids)))
-                .first()
-            )
+            if preloaded_assets is not None:
+                for k in aids:
+                    if k in preloaded_assets:
+                        asset = preloaded_assets[k]
+                        break
+            else:
+                asset = (
+                    db.query(AssetModel)
+                    .filter(AssetModel.org_id == incident.org_id, (AssetModel.id.in_(aids)) | (AssetModel.hostname.in_(aids)))
+                    .first()
+                )
     except Exception:
         asset = None
 

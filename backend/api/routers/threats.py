@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from backend.database.session import get_db
-from backend.database.models import ThreatIntelligenceModel as ThreatIndicatorModel, UserModel
+from backend.database.models import CTIFeedSyncModel, ThreatIntelligenceModel as ThreatIndicatorModel, UserModel
 from backend.api.deps import get_current_user, require_permission, get_current_tenant_id, verify_tenant_access
 from backend.engine.audit_logger import log_audit_event
 
@@ -56,7 +56,7 @@ class STIXBundleRequest(BaseModel):
 @router.get("/threat-intelligence")
 def get_threats(
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     items = db.query(ThreatIndicatorModel).filter(
@@ -102,6 +102,7 @@ def create_threat_indicator(
         action="THREAT_IOC_CREATED",
         entity_type="THREAT_INDICATOR",
         entity_id=tid,
+        org_id=tenant_id,
         metadata={"indicator": item.indicator, "type": item.indicator_type, "orgId": tenant_id},
     )
     return item.to_dict()
@@ -155,12 +156,157 @@ def import_stix_bundle(
     db.commit()
     return {"importedCount": len(imported), "importedIds": imported}
 
+class CTIKevSyncRequest(BaseModel):
+    limit: int = 100
+    sourceUrl: Optional[str] = None
+    payloadOverride: Optional[Dict[str, Any]] = None
+
+
+class CTIEpssSyncRequest(BaseModel):
+    cves: Optional[List[str]] = None
+    sourceUrl: Optional[str] = None
+    payloadOverride: Optional[Dict[str, Any]] = None
+
+
+class CTITaxiiSyncRequest(BaseModel):
+    collectionUrl: str = ""
+    stixBundleOverride: Optional[Dict[str, Any]] = None
+
+
+class CTISigmaFeedRequest(BaseModel):
+    yamlDocuments: Optional[List[str]] = None
+    feedUrl: Optional[str] = None
+
+
+@router.get("/threats/cti/status")
+@router.get("/threat-intelligence/cti/status")
+def get_cti_sync_status(
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    """Return latest continuous Threat Intelligence sync records, LKG fallbacks, and IOC counts."""
+    history = (
+        db.query(CTIFeedSyncModel)
+        .filter(CTIFeedSyncModel.org_id == tenant_id)
+        .order_by(CTIFeedSyncModel.synced_at.desc())
+        .limit(40)
+        .all()
+    )
+    latest_by_provider: Dict[str, Any] = {}
+    for row in history:
+        if row.provider not in latest_by_provider:
+            latest_by_provider[row.provider] = row.to_dict()
+    return {
+        "orgId": tenant_id,
+        "totalIndicators": db.query(ThreatIndicatorModel).filter(ThreatIndicatorModel.org_id == tenant_id).count(),
+        "providers": latest_by_provider,
+        "history": [r.to_dict() for r in history],
+    }
+
+
+@router.post("/threats/cti/sync/kev")
+@router.post("/threat-intelligence/cti/sync/kev")
+def trigger_cisa_kev_sync(
+    req: Optional[CTIKevSyncRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.cti_sync import CISA_KEV_URL, cti_sync_service
+
+    body = req or CTIKevSyncRequest()
+    return cti_sync_service.sync_cisa_kev(
+        db,
+        org_id=tenant_id,
+        limit=body.limit,
+        source_url=body.sourceUrl or CISA_KEV_URL,
+        payload_override=body.payloadOverride,
+        actor=current_user.name or current_user.id,
+    )
+
+
+@router.post("/threats/cti/sync/epss")
+@router.post("/threat-intelligence/cti/sync/epss")
+def trigger_first_epss_sync(
+    req: Optional[CTIEpssSyncRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.cti_sync import FIRST_EPSS_URL, cti_sync_service
+
+    body = req or CTIEpssSyncRequest()
+    return cti_sync_service.sync_first_epss(
+        db,
+        org_id=tenant_id,
+        cves=body.cves,
+        source_url=body.sourceUrl or FIRST_EPSS_URL,
+        payload_override=body.payloadOverride,
+        actor=current_user.name or current_user.id,
+    )
+
+
+@router.post("/threats/cti/sync/taxii")
+@router.post("/threat-intelligence/cti/sync/taxii")
+def trigger_taxii_sync(
+    req: CTITaxiiSyncRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.cti_sync import cti_sync_service
+
+    try:
+        return cti_sync_service.sync_taxii_stix(
+            db,
+            org_id=tenant_id,
+            collection_url=req.collectionUrl,
+            stix_bundle_override=req.stixBundleOverride,
+            actor=current_user.name or current_user.id,
+        )
+    except ValueError as ve:
+        raise HTTPException(400, str(ve))
+
+
+@router.post("/threats/cti/sync/sigma")
+@router.post("/threat-intelligence/cti/sync/sigma")
+def trigger_quarantined_sigma_ingest(
+    req: CTISigmaFeedRequest,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("MANAGE_RULES")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.cti_sync import cti_sync_service
+
+    return cti_sync_service.ingest_sigma_feed_quarantined(
+        db,
+        org_id=tenant_id,
+        yaml_documents=req.yamlDocuments,
+        feed_url=req.feedUrl,
+        actor=current_user.name or current_user.id,
+    )
+
+
+@router.post("/threats/cti/retromatch")
+@router.post("/threat-intelligence/cti/retromatch")
+def run_cti_retromatch(
+    limit: int = 1000,
+    db: Session = Depends(get_db),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
+    tenant_id: str = Depends(get_current_tenant_id),
+):
+    from backend.engine.cti_sync import cti_sync_service
+
+    return cti_sync_service.match_retained_events(db, org_id=tenant_id, limit=limit)
+
+
 @router.get("/threats/{threat_id}")
 @router.get("/threat-intelligence/{threat_id}")
 def get_threat_by_id(
     threat_id: str,
     db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user),
+    current_user: UserModel = Depends(require_permission("THREAT_HUNTING")),
     tenant_id: str = Depends(get_current_tenant_id),
 ):
     item = db.query(ThreatIndicatorModel).filter(ThreatIndicatorModel.id == threat_id).first()

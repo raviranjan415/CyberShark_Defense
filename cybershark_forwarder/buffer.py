@@ -183,6 +183,8 @@ class DiskBoundedQueue:
 
     def get_pending_count(self) -> int:
         with self.lock:
+            if self._conn is None:
+                return 0
             row = self._conn.execute("SELECT COUNT(*) FROM event_queue").fetchone()
             return int(row[0]) if row else 0
 

@@ -176,8 +176,8 @@ export const searchApi = {
     return response.data;
   },
 
-  async executeQuery(payload: SearchQueryRequest): Promise<SearchQueryResponse> {
-    const response = await apiClient.post<SearchQueryResponse>('/search/query', payload);
+  async executeQuery(payload: SearchQueryRequest, signal?: AbortSignal): Promise<SearchQueryResponse> {
+    const response = await apiClient.post<SearchQueryResponse>('/search/query', payload, { signal });
     return response.data;
   },
 
@@ -189,8 +189,8 @@ export const searchApi = {
     timeRange?: string;
     startTime?: string;
     endTime?: string;
-  }): Promise<SearchQueryResponse> {
-    const response = await apiClient.get<SearchQueryResponse>('/search/query', { params });
+  }, signal?: AbortSignal): Promise<SearchQueryResponse> {
+    const response = await apiClient.get<SearchQueryResponse>('/search/query', { params, signal });
     return response.data;
   },
 

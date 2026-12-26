@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { useAuthStore } from '../../store/authStore';
 import {
   searchApi,
   CsqlFieldSpec,
@@ -82,6 +83,8 @@ function normalizeFacetGroups(
 }
 
 export const SearchAndReportingPage: React.FC = () => {
+  const hasSearchPerm = useAuthStore((s) => s.hasPermission('SEARCH'));
+  const abortRef = useRef<AbortController | null>(null);
   const [searchParams] = useSearchParams();
   const urlQuery = searchParams.get('q') || searchParams.get('query') || '';
   const urlBatchId = searchParams.get('batch_id') || '';
@@ -137,6 +140,9 @@ export const SearchAndReportingPage: React.FC = () => {
     source: '',
     eventType: '',
   });
+  const [visualGroupBy, setVisualGroupBy] = useState('');
+  const [visualAggFunction, setVisualAggFunction] = useState<'count' | 'dc'>('count');
+  const [visualLimit, setVisualLimit] = useState(50);
 
   // Pre-built CSQL Templates
   const templates = [
@@ -192,10 +198,24 @@ export const SearchAndReportingPage: React.FC = () => {
     batchIdParam?: string,
     cursorParam?: string | null,
   ) => {
+    if (!useAuthStore.getState().hasPermission('SEARCH')) {
+      setResults([]);
+      setErrorMessage('SEARCH permission required to execute queries.');
+      return;
+    }
     const qToRun = overrideQuery ?? query;
     const mToRun = overrideMode ?? mode;
     const rangeToRun = overrideTimeRange ?? timeRange;
     const qid = `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    if (abortRef.current) {
+      try {
+        abortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setActiveQueryId(qid);
     setLoading(true);
     setErrorMessage(null);
@@ -208,7 +228,7 @@ export const SearchAndReportingPage: React.FC = () => {
           batch_id: batchIdParam,
           mode: 'CSQL',
           timeRange: rangeToRun,
-        });
+        }, ctrl.signal);
       } else {
         const payload: any = {
           mode: mToRun,
@@ -226,16 +246,30 @@ export const SearchAndReportingPage: React.FC = () => {
         }
         if (mToRun === 'VISUAL') {
           payload.filters = visualFilters;
+          if (visualGroupBy) payload.groupBy = visualGroupBy;
+          if (visualAggFunction) payload.aggFunction = visualAggFunction;
+          payload.limit = visualLimit;
         }
-        res = await searchApi.executeQuery(payload);
+        res = await searchApi.executeQuery(payload, ctrl.signal);
       }
 
       applySearchResponse(res, Boolean(cursorParam));
       fetchMetadata();
     } catch (err: any) {
-      console.error('CSQL search error:', err);
-      setErrorMessage(err?.response?.data?.detail || err?.message || 'Search query execution failed');
+      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        setStatusNotice(`Query ${qid} cancelled.`);
+      } else {
+        console.error('CSQL search error:', err);
+        if (err?.response?.status === 403) {
+          setResults([]);
+          setTimeline([]);
+          setRawFacets({});
+          setFieldFacets({});
+        }
+        setErrorMessage(err?.response?.data?.detail || err?.message || 'Search query execution failed');
+      }
     } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
       setLoading(false);
       setActiveQueryId(null);
     }
@@ -267,18 +301,48 @@ export const SearchAndReportingPage: React.FC = () => {
   };
 
   const handleCancelActiveQuery = async () => {
+    if (abortRef.current) {
+      try {
+        abortRef.current.abort();
+      } catch {
+        /* ignore */
+      }
+      abortRef.current = null;
+    }
     if (!activeQueryId) return;
     try {
       await searchApi.cancelQuery(activeQueryId);
-      setStatusNotice(`Requested cooperative cancellation for ${activeQueryId}`);
+      setStatusNotice(`Cancelled active query ${activeQueryId}`);
     } catch {
       /* ignore cancel race */
     }
   };
 
   useEffect(() => {
-    fetchMetadata();
-  }, []);
+    const clearRestricted = () => {
+      setResults([]);
+      setTimeline([]);
+      setRawFacets({});
+      setFieldFacets({});
+      setCompiledDsl(null);
+      setExplain(null);
+      setGeneratedCsql(null);
+      setNlExplanation(null);
+      setHistory([]);
+      setSavedSearches([]);
+      setPlanPreview(null);
+      setSelectedEvent(null);
+    };
+    if (!hasSearchPerm) {
+      clearRestricted();
+    }
+    window.addEventListener('cybershark:clear_restricted_cache', clearRestricted);
+    return () => window.removeEventListener('cybershark:clear_restricted_cache', clearRestricted);
+  }, [hasSearchPerm]);
+
+  useEffect(() => {
+    if (hasSearchPerm) fetchMetadata();
+  }, [hasSearchPerm]);
 
   useEffect(() => {
     const nextQ = searchParams.get('q') || searchParams.get('query') || '';
@@ -527,7 +591,7 @@ export const SearchAndReportingPage: React.FC = () => {
             <span className="font-bold text-cyan-300">STRUCTURED VISUAL FILTERS</span>
             <span className="text-[10px] text-slate-500">Auto-generates validated CSQL AST</span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <div>
               <label className="text-[10px] text-slate-400 block mb-1">Host / Asset:</label>
               <input
@@ -575,6 +639,52 @@ export const SearchAndReportingPage: React.FC = () => {
                 <option value="Linux/Syslog">Linux Syslog</option>
                 <option value="Firewall">Firewall / Network</option>
               </select>
+            </div>
+            <div>
+              <label className="text-[10px] text-slate-400 block mb-1">Event Type:</label>
+              <input
+                type="text"
+                placeholder="e.g. B07_TEST"
+                value={visualFilters.eventType}
+                onChange={(e) => setVisualFilters({ ...visualFilters, eventType: e.target.value })}
+                className="w-full bg-[#060a12] border border-[#1e2d47] rounded px-2.5 py-1.5 text-xs text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] text-slate-400 block mb-1">Group By:</label>
+              <select
+                value={visualGroupBy}
+                onChange={(e) => setVisualGroupBy(e.target.value)}
+                className="w-full bg-[#060a12] border border-[#1e2d47] rounded px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="">None (Raw Events)</option>
+                <option value="host">host</option>
+                <option value="severity">severity</option>
+                <option value="user">user</option>
+                <option value="src_ip">src_ip</option>
+                <option value="source">source</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[10px] text-slate-400 block mb-1">Aggregate / Limit:</label>
+              <div className="flex gap-1.5">
+                <select
+                  value={visualAggFunction}
+                  onChange={(e) => setVisualAggFunction(e.target.value as 'count' | 'dc')}
+                  className="bg-[#060a12] border border-[#1e2d47] rounded px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="count">count</option>
+                  <option value="dc">dc</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={visualLimit}
+                  onChange={(e) => setVisualLimit(Math.max(1, Math.min(500, Number(e.target.value) || 50)))}
+                  className="w-20 bg-[#060a12] border border-[#1e2d47] rounded px-2 py-1.5 text-xs text-slate-100"
+                />
+              </div>
             </div>
             <div>
               <label className="text-[10px] text-slate-400 block mb-1">Action:</label>

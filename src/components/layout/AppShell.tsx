@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { Outlet } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { Sidebar } from './Sidebar';
 import { TopHeader } from './TopHeader';
 import { GlobalSearchModal } from './GlobalSearchModal';
@@ -9,9 +10,11 @@ import { useSoarStore } from '../../store/soarStore';
 import { socketService } from '../../services/websocket/socketService';
 import { useLiveStreamStore } from '../../store/liveStreamStore';
 import { useNotificationStore } from '../../store/notificationStore';
+import { useAuthStore } from '../../store/authStore';
 import { NotificationItem, Severity } from '../../types';
 
 export const AppShell: React.FC = () => {
+  const queryClient = useQueryClient();
   const {
     activeModalAction,
     isApprovalModalOpen,
@@ -23,8 +26,27 @@ export const AppShell: React.FC = () => {
   const { setWsStatus, setCurrentEps, addEvent } = useLiveStreamStore();
   const { addNotification } = useNotificationStore();
 
-  // Initialize WebSocket Lifecycle & Subscriptions
+  // Initialize WebSocket Lifecycle, Subscriptions & Live RBAC Permission Sync
   useEffect(() => {
+    const purgeStaleAuthorizedCaches = () => {
+      queryClient.removeQueries({
+        predicate: (q) => {
+          const head = String(q.queryKey?.[0] || '');
+          return !['system-health', 'unread-chat-count'].includes(head);
+        },
+      });
+    };
+
+    const runPermissionSync = async (forcePurge = false) => {
+      const prevPerms = [...(useAuthStore.getState().user?.permissions || [])].sort().join(',');
+      await useAuthStore.getState().syncPermissions();
+      const nextPerms = [...(useAuthStore.getState().user?.permissions || [])].sort().join(',');
+      if (forcePurge || (prevPerms && nextPerms !== prevPerms)) {
+        purgeStaleAuthorizedCaches();
+        queryClient.invalidateQueries();
+      }
+    };
+
     // Subscribe to status changes
     const unsubStatus = socketService.subscribeStatus((status) => {
       setWsStatus(status);
@@ -36,6 +58,12 @@ export const AppShell: React.FC = () => {
         addEvent(msg.payload.event as never);
       } else if (msg.type === 'eps_pulse' && typeof msg.payload?.eps === 'number') {
         setCurrentEps(msg.payload.eps);
+      } else if (msg.type === 'permissions_updated') {
+        const currentUser = useAuthStore.getState().user;
+        const targetId = String(msg.payload?.userId || '');
+        if (!targetId || (currentUser && currentUser.id === targetId)) {
+          void runPermissionSync(true);
+        }
       } else if (msg.type === 'approval_required' || msg.type === 'new_alert') {
         const notif: NotificationItem = {
           id: `NOTIF-${Date.now()}`,
@@ -51,14 +79,35 @@ export const AppShell: React.FC = () => {
       }
     });
 
+    const onPermSyncReq = () => {
+      void runPermissionSync(true);
+    };
+    const onFocus = () => {
+      if (useAuthStore.getState().isAuthenticated) {
+        void runPermissionSync(false);
+      }
+    };
+    window.addEventListener('cybershark:permission_sync_required', onPermSyncReq);
+    window.addEventListener('focus', onFocus);
+
+    // Lightweight periodic RBAC sync (4s) ensures immediate revocation parity even if WS drops
+    const syncTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && useAuthStore.getState().isAuthenticated) {
+        void runPermissionSync(false);
+      }
+    }, 4000);
+
     // Initiate connection
     socketService.connect();
 
     return () => {
       unsubStatus();
       unsubMsg();
+      window.removeEventListener('cybershark:permission_sync_required', onPermSyncReq);
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(syncTimer);
     };
-  }, [setWsStatus, setCurrentEps, addEvent, addNotification]);
+  }, [setWsStatus, setCurrentEps, addEvent, addNotification, queryClient]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#070b14] text-slate-200">

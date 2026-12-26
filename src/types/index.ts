@@ -20,6 +20,7 @@ export type Permission =
   | 'VIEW_ALERTS'
   | 'VIEW_LOGS'
   | 'BASIC_AI_QUERY'
+  | 'CREATE_INCIDENTS'
   | 'INVESTIGATE_INCIDENTS'
   | 'ASSIGN_INCIDENTS'
   | 'THREAT_HUNTING'
@@ -539,6 +540,7 @@ export interface PolicySimulationScenario {
 
 export interface AuditEntry {
   id: string;
+  chainSeq?: number | null;
   timestamp: string;
   actor: string;
   actorRole: string;
@@ -548,8 +550,12 @@ export interface AuditEntry {
   evidenceId: string;
   hashSha256: string;
   prevHashSha256?: string;
-  status: 'VERIFIED' | 'TAMPERED_CHECK_PASSED' | 'TAMPERED';
+  status: 'VERIFIED' | 'SUCCESS' | 'FAILED' | 'REJECTED' | 'PENDING' | 'COMPROMISED' | 'TAMPERED_CHECK_PASSED' | 'TAMPERED' | string;
   chainValid?: boolean;
+  traceId?: string;
+  reason?: string;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
   metadata?: Record<string, unknown>;
 }
 
@@ -609,6 +615,7 @@ export type WSMessageType =
   | 'scan_progress' 
   | 'automation_status' 
   | 'approval_required'
+  | 'permissions_updated'
   | 'eps_pulse';
 
 export interface WebSocketMessage {

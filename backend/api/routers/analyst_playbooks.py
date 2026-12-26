@@ -189,6 +189,7 @@ def update_playbook_checklist(
         action="ANALYST_PLAYBOOK_UPDATED",
         entity_type="INCIDENT",
         entity_id=req.incidentId,
+        org_id=tenant_id,
         metadata={"playbookId": playbook_id, "completedSteps": len(req.completedStepIds)},
     )
     return PLAYBOOK_CHECKLIST_STATE[state_key]

@@ -542,7 +542,6 @@ def execute_search(
                 result_count=exec_res["count"],
                 execution_time_ms=exec_res["took_ms"],
             ))
-            db.commit()
             log_audit_event(
                 db,
                 actor=current_user.name or current_user.email,
@@ -837,6 +836,16 @@ def create_saved_search(
     db.add(new_s)
     db.commit()
     db.refresh(new_s)
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="SAVED_SEARCH_CREATED",
+        entity_type="SAVED_SEARCH",
+        entity_id=new_s.id,
+        org_id=tenant_id,
+        metadata={"title": req.title, "mode": req.mode},
+    )
     return new_s.to_dict()
 
 
@@ -851,8 +860,19 @@ def delete_saved_search(
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Saved search not found")
     verify_tenant_access(row.org_id, tenant_id)
+    title = row.title
     db.delete(row)
     db.commit()
+    log_audit_event(
+        db,
+        actor=current_user.name or current_user.email,
+        actor_role=current_user.role,
+        action="SAVED_SEARCH_DELETED",
+        entity_type="SAVED_SEARCH",
+        entity_id=saved_id,
+        org_id=tenant_id,
+        metadata={"title": title},
+    )
     return {"deleted": True, "id": saved_id}
 
 

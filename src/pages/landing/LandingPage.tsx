@@ -41,11 +41,11 @@ const FEATURES: FeatureItem[] = [
   { icon: Server, title: 'Policy Lab', desc: 'Codify compliance rules, simulate policy impact, and auto-generate audit-ready evidence packages.', accent: 'border-rose-500/40', glow: 'shadow-rose-500/20' },
 ];
 
-const LIVE_THREATS: ThreatItem[] = [
-  { label: 'APT-41 Lateral Movement', origin: 'CN → US', severity: 'CRITICAL' },
-  { label: 'Ransomware C2 Beacon', origin: 'RU → DE', severity: 'HIGH' },
-  { label: 'Credential Spray Attack', origin: 'BR → JP', severity: 'MEDIUM' },
-  { label: 'Supply Chain Injection', origin: 'NK → GB', severity: 'CRITICAL' },
+const CAPABILITY_SCENARIOS: ThreatItem[] = [
+  { label: 'Lateral Movement Detection Scenario', origin: 'Sample Capability', severity: 'CRITICAL' },
+  { label: 'Ransomware C2 Beacon Detection', origin: 'Sample Capability', severity: 'HIGH' },
+  { label: 'Credential Spray Correlation', origin: 'Sample Capability', severity: 'MEDIUM' },
+  { label: 'Supply Chain Anomaly Detection', origin: 'Sample Capability', severity: 'CRITICAL' },
 ];
 
 const SEVERITY_MAP = {
@@ -201,7 +201,7 @@ function LiveThreatFeed() {
   const [active, setActive] = useState(0);
   const [blink, setBlink] = useState(true);
   useEffect(() => {
-    const t = setInterval(() => setActive(a => (a + 1) % LIVE_THREATS.length), 2600);
+    const t = setInterval(() => setActive(a => (a + 1) % CAPABILITY_SCENARIOS.length), 2600);
     const b = setInterval(() => setBlink(v => !v), 650);
     return () => { clearInterval(t); clearInterval(b); };
   }, []);
@@ -212,11 +212,11 @@ function LiveThreatFeed() {
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75" />
           <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red-500" />
         </span>
-        <span className="text-xs font-mono font-semibold text-slate-200 uppercase tracking-wider">Live Threat Intelligence</span>
-        <span className="ml-auto text-[10px] font-mono text-slate-500">{new Date().toISOString().slice(11, 19)} UTC</span>
+        <span className="text-xs font-mono font-semibold text-slate-200 uppercase tracking-wider">Detection Capability Preview</span>
+        <span className="ml-auto text-[10px] font-mono text-slate-500">SAMPLE CATALOG</span>
       </div>
       <div className="divide-y divide-[#182035]">
-        {LIVE_THREATS.map((threat, i) => {
+        {CAPABILITY_SCENARIOS.map((threat, i) => {
           const c = SEVERITY_MAP[threat.severity];
           return (
             <div key={i} className={`flex items-center gap-3 px-4 py-3 transition-all duration-500 ${i === active ? c.bg : 'hover:bg-[#0a1220]'}`}>
@@ -232,7 +232,7 @@ function LiveThreatFeed() {
       </div>
       <div className="px-4 py-2.5 bg-[#040910] border-t border-[#182035] flex items-center gap-2 text-[10px] font-mono text-slate-500">
         <Radar className="w-3 h-3 text-cyan-500" />
-        <span>Global threat scan active — 38 sensor clusters</span>
+        <span>Illustrative scenarios — sign in to view live tenant telemetry</span>
       </div>
     </div>
   );
